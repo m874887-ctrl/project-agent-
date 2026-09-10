@@ -19,6 +19,49 @@
 このツールの主目的は**AIの並列実行や完全自動化ではありません**。主目的は
 トークン消費と人間のコピペ作業を減らすことです。
 
+## 既知の正常動作チェックポイント（ロールバック基準点）
+
+Token Optimization実験（`experiment/token-optimization-v0.2`ブランチ以降）を
+開始する前に、agent-flow v0.1 + HEX FRONTの動作確認済み状態を以下として
+固定しています。
+
+```
+Known-good baseline (tag):  agent-flow-v0.1-e2e-baseline
+Checkpoint commit:          1cab82ff6f87251f2b9146a6e97bb773b2a345f7
+Experiment branch:          experiment/token-optimization-v0.2
+```
+
+このタグの時点で確認済みの内容:
+- `./tools/agent-flow selftest`: 55/55 PASS
+- HEX FRONT `npm test`: 81/81 PASS
+- 実際の`claude` CLIを使ったE2E（Request Packet → plan → implement →
+  test → QA → Review Packet）が、使い捨てリポジトリ上で人間の介入なしに完走
+
+### このタグへ戻る方法（安全な手順）
+
+実験用ブランチでの作業中に問題が起きた場合、まず**現在の作業を保存してから**
+baselineへ戻ってください。作業内容を無条件に破棄するコマンドをここに
+自動実行手順として書くことはしません。
+
+```bash
+# 1. 現在の状態を確認する（何を残すべきか把握する）
+git status --short
+git diff --stat
+
+# 2. 残したい変更があれば、まず保存する（例: 別ブランチへコミット、
+#    または git stash push -u で退避。stashは元のブランチに戻れば
+#    いつでも git stash pop で復元できる）
+git switch -c wip/before-rollback   # 例: 一時ブランチへ逃がす
+git add -A && git commit -m "wip: before rollback to baseline"
+
+# 3. 保存を確認したうえで、確認済みの状態を新しい作業ブランチとして再開する
+git switch main
+git switch -c <新しい作業ブランチ名> agent-flow-v0.1-e2e-baseline
+```
+`experiment/token-optimization-v0.2`ブランチ自体を削除・上書きする必要は
+ありません（`agent-flow-v0.1-e2e-baseline`はタグとして独立して残るため、
+実験ブランチをいくつ作っても基準点は不変です）。
+
 **ゲーム機能の追加ではありません。** このツール自体はゲームロジック・UI・
 `GAME_RULES.md`/`DESIGN.md`の内容を一切変更しません。
 
