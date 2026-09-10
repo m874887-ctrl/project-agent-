@@ -1,0 +1,1332 @@
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import time
+from typing import Optional
+
+from . import classify, clipboard, config as config_mod, fingerprint, gitutil, lock, packet, runstore, status_sync, templates
+from .logging_util import run_logged
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from agents import claude_adapter, codex_adapter  # noqa: E402
+
+DIFF_INLINE_LIMIT = 20000
+
+
+def find_repo_root() -> str:
+    try:
+        return gitutil.toplevel(os.getcwd())
+    except gitutil.GitError as exc:
+        raise SystemExit(f"gitリポジトリの中で実行してください: {exc}")
+
+
+def _run_dir_rel(run_id: str) -> str:
+    return f"docs/agent_runs/{run_id}"
+
+
+def _parse_test_counts_from_text(text: str) -> Optional[dict]:
+    """Best-effort count extraction for a couple of known test-runner output
+    shapes. Returns None (not a failure) when the format isn't recognized --
+    `_test_counts` below always falls back to the process exit code, which
+    is the one signal every test framework provides, so an unparseable
+    summary never means "assume success"."""
+    # node --test (this project's own runner)
+    tests = re.search(r"ℹ tests (\d+)", text)
+    passed = re.search(r"ℹ pass (\d+)", text)
+    failed = re.search(r"ℹ fail (\d+)", text)
+    if tests and passed and failed:
+        return {"total": int(tests.group(1)), "passed": int(passed.group(1)), "failed": int(failed.group(1))}
+    # python -m unittest [-v]
+    m = re.search(r"Ran (\d+) tests?", text)
+    if m:
+        total = int(m.group(1))
+        fail_m = re.search(r"FAILED \(([^)]*)\)", text)
+        if fail_m:
+            failed = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d+)", fail_m.group(1)))
+        else:
+            failed = 0
+        return {"total": total, "passed": total - failed, "failed": failed}
+    return None
+
+
+def _test_counts(combined_output: str, exit_code: Optional[int]) -> dict:
+    """Always returns usable counts. `total`/`passed`/`failed` are the
+    parsed numbers when a known format matched, else None; `failed_bool`
+    (used for pass/fail decisions everywhere else) prefers the parsed
+    count but falls back to the exit code -- every test command has one,
+    even ones this parser has never seen before."""
+    parsed = _parse_test_counts_from_text(combined_output)
+    if parsed:
+        return {**parsed, "exit_code": exit_code, "failed_bool": parsed["failed"] > 0}
+    return {
+        "total": None, "passed": None, "failed": None,
+        "exit_code": exit_code, "failed_bool": bool(exit_code),
+    }
+
+
+def _test_summary(counts: dict) -> str:
+    if counts["total"] is not None:
+        return f"総数 {counts['total']} / 成功 {counts['passed']} / 失敗 {counts['failed']}"
+    status = "失敗" if counts["failed_bool"] else "成功"
+    return f"(件数は解析できませんでした。exit_code={counts['exit_code']} から{status}と判定。tests.log参照)"
+
+
+def _run_tests(repo_root: str, log_path: str, config: dict) -> tuple[str, str, dict]:
+    result = run_logged(config_mod.test_command(config), cwd=repo_root, log_path=log_path, timeout=300)
+    combined = result.stdout + "\n" + result.stderr
+    counts = _test_counts(combined, result.exit_code)
+    return _test_summary(counts), combined, counts
+
+
+def _print(msg: str) -> None:
+    print(msg)
+
+
+def _read_text_source(
+    *, inline: Optional[str], file_path: Optional[str], use_clipboard: bool, label: str
+) -> str:
+    """Shared input resolution for `new` and `resume`: --file > --clipboard
+    > inline positional > stdin, in that precedence order."""
+    if file_path:
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.read()
+    if use_clipboard:
+        try:
+            return clipboard.read_clipboard()
+        except clipboard.ClipboardUnavailableError as exc:
+            raise SystemExit(str(exc))
+    if inline:
+        return inline
+    if sys.stdin.isatty():
+        _print(f"{label}を標準入力から読み込みます。入力後 Ctrl+D で終了してください。")
+    return sys.stdin.read()
+
+
+def _load_config(repo_root: str) -> dict:
+    try:
+        return config_mod.load_config(repo_root)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
+
+def _record_token_usage(repo_root: str, run_id: str, role: str, invocation) -> None:
+    """Best-effort: `claude -p --output-format json` reports real token/cost
+    figures when the call succeeds. Never invent a number -- if the field
+    isn't in the JSON, it's simply omitted from the record, and the
+    summary metric stays "unknown" until at least one real record exists."""
+    pj = getattr(invocation, "parsed_json", None)
+    if not pj:
+        return
+    usage = pj.get("usage") or {}
+    record = {"role": role, "cost_usd": pj.get("total_cost_usd")}
+    for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        if key in usage:
+            record[key] = usage[key]
+    runstore.append_metric_record(repo_root, run_id, "token_usage_by_call", record)
+
+    meta = runstore.load_metadata(repo_root, run_id)
+    calls = meta.get("metrics", {}).get("token_usage_by_call", [])
+    total_cost = sum(c["cost_usd"] for c in calls if c.get("cost_usd") is not None)
+    total_in = sum(c["input_tokens"] for c in calls if c.get("input_tokens") is not None)
+    total_out = sum(c["output_tokens"] for c in calls if c.get("output_tokens") is not None)
+    runstore.set_metric(
+        repo_root, run_id, "token_usage",
+        {"total_cost_usd": round(total_cost, 6), "input_tokens": total_in, "output_tokens": total_out, "calls": len(calls)},
+    )
+
+
+def _resolve_profile(args: argparse.Namespace, config: dict) -> str:
+    try:
+        return config_mod.resolve_profile(getattr(args, "profile", None), config)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
+
+EXTERNAL_CHANGE_EXIT_CODE = 4
+
+
+def _snapshot(repo_root: str, run_id: str) -> dict:
+    return fingerprint.build_snapshot(repo_root, run_dir_rel=_run_dir_rel(run_id))
+
+
+def _idle_drift_check(repo_root: str, run_id: str, config: dict, meta: dict, phase: str) -> Optional[int]:
+    """Compare current state against the last saved baseline, i.e. detect
+    anything that changed *while agent-flow was not running at all* (the
+    gap between the previous command exiting and this one starting). This
+    is the check that would have caught an unrelated Codex/human session
+    editing the worktree between two agent-flow invocations."""
+    before = runstore.load_latest_baseline_snapshot(repo_root, run_id)
+    if before is None:
+        return None
+    after = _snapshot(repo_root, run_id)
+    drift = fingerprint.diff_snapshots(before, after)
+    if drift.is_clean:
+        return None
+    return _handle_external_change(repo_root, run_id, config, meta, phase, drift, moment="idle")
+
+
+def _active_drift_check(
+    repo_root: str, run_id: str, config: dict, meta: dict, phase: str, before: dict
+) -> Optional[int]:
+    """Compare state immediately before/after a sub-step that should never
+    touch anything outside this run's own directory (the planner's AI call,
+    or running the test command). Any difference here cannot reasonably be
+    attributed to agent-flow itself."""
+    after = _snapshot(repo_root, run_id)
+    drift = fingerprint.diff_snapshots(before, after)
+    if drift.is_clean:
+        return None
+    return _handle_external_change(repo_root, run_id, config, meta, phase, drift, moment="during")
+
+
+def _handle_external_change(
+    repo_root: str, run_id: str, config: dict, meta: dict, phase: str,
+    drift: "fingerprint.DriftResult", moment: str, resume_command: Optional[str] = None,
+) -> int:
+    run_dir_rel = _run_dir_rel(run_id)
+    resume_command = resume_command or phase
+    report_filename = runstore.next_indexed_filename(repo_root, run_id, "external_change", ".md")
+    when = "agent-flowが何も実行していない待機中" if moment == "idle" else f"{phase}フェーズの実行中"
+    report = f"""# EXTERNAL_CHANGE_DETECTED — {run_id}
+
+## 検出タイミング
+{phase}フェーズ開始前後の比較（{when}に発生）
+
+## 検出された変更
+{chr(10).join(f"- {d}" for d in drift.describe())}
+
+## 対応
+自動処理をここで停止しました。以下は行っていません（今後も行いません）。
+- git reset / git checkout -- . / git restore . / git clean -fd 等による復元
+- 検出した変更の削除・上書き
+
+## 次にすること
+1. 上記の変更内容を人間が確認する。
+2. 変更を維持してよければ:
+   `agent-flow resume {run_id} --accept-baseline`
+   を実行し、この状態を新しいbaselineとして承認してから
+   `agent-flow {resume_command} --run {run_id}` をやり直してください。
+3. 変更が問題（意図しない上書き等）であれば、
+   agent-flowの外でその変更自体の扱いを人間が判断してください。
+   agent-flowは既存の未コミット差分を破壊しないため、
+   このrunのbaseline化を待つ以外の自動処理は行いません。
+"""
+    runstore.write_run_file(repo_root, run_id, report_filename, report)
+
+    counts = meta.get("tests_after_qa_counts") or meta.get("tests_after_implement_counts")
+    review = packet.render_review_packet(
+        run_id=run_id, status="EXTERNAL_CHANGE_DETECTED",
+        request_title=meta.get("request_title") or meta.get("request", ""),
+        implemented=["(一時停止中)"], tests_command=config["commands"]["test"],
+        tests_passed=counts["passed"] if counts else None,
+        tests_failed=counts["failed"] if counts else None,
+        tests_note="" if counts else "unknown",
+        qa=[], changed=[], remaining=[f"{report_filename}を確認"],
+        design_questions=[], regressions=[],
+        recommended_next=[f"agent-flow resume {run_id} --accept-baseline"],
+        detected=drift.describe(), phase=phase, action="automation paused",
+        question="別プロセスによる変更が存在します。この変更を維持した状態でbaselineを更新して再開するか確認してください。",
+    )
+    runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
+
+    runstore.bump_metric(repo_root, run_id, "external_change_detected_count")
+    runstore.update_metadata(
+        repo_root, run_id, external_change_detected=True,
+        external_change_phase=phase, external_change_moment=moment,
+        external_change_resume_command=resume_command,
+    )
+    runstore.mark_step(repo_root, run_id, phase, "halted_external_change")
+
+    _print(f"EXTERNAL_CHANGE_DETECTED（{when}）。自動処理を停止しました: {run_dir_rel}/{report_filename}")
+    _print(f"ChatGPT Review Packet: {run_dir_rel}/chatgpt_review_packet.md")
+    return EXTERNAL_CHANGE_EXIT_CODE
+
+
+def _handle_reverted_changes(
+    repo_root: str, run_id: str, config: dict, meta: dict, phase: str, reverted: set,
+) -> int:
+    """A path that was dirty before this phase's AI call is no longer dirty
+    afterward -- either the AI (or something else) ran a destructive git
+    operation, or it legitimately rewrote a file back to match HEAD. Either
+    way this is exactly the "existing changes may have been lost" stop
+    condition: halt and let a human look, never guess and continue."""
+    run_dir_rel = _run_dir_rel(run_id)
+    report_filename = runstore.next_indexed_filename(repo_root, run_id, "reverted_changes", ".md")
+    report = f"""# REVERTED_CHANGES_DETECTED — {run_id}
+
+## 検出タイミング
+{phase}フェーズの実行後
+
+## 消失したパス
+実装開始前から未コミットの変更として存在していたが、{phase}実行後に
+`git status`から消えた（＝HEADの内容と一致する状態に戻った）パス:
+
+{chr(10).join(f"- {p}" for p in sorted(reverted))}
+
+## 対応
+自動処理をここで停止しました。以下は行っていません（今後も行いません）。
+- git reset / git checkout -- . / git restore . / git clean -fd 等による復元
+
+## 次にすること
+1. 上記パスの現在の内容を人間が直接確認する（意図した変更か、データ消失か）。
+2. 問題なければ `agent-flow resume {run_id} --accept-baseline` を実行してから
+   `agent-flow {phase} --run {run_id}` をやり直してください。
+3. データ消失であれば、agent-flowの外（git reflog等）で復旧を検討してください。
+"""
+    runstore.write_run_file(repo_root, run_id, report_filename, report)
+
+    counts = meta.get("tests_after_qa_counts") or meta.get("tests_after_implement_counts")
+    review = packet.render_review_packet(
+        run_id=run_id, status="REVERTED_CHANGES_DETECTED",
+        request_title=meta.get("request_title") or meta.get("request", ""),
+        implemented=["(一時停止中)"], tests_command=config["commands"]["test"],
+        tests_passed=counts["passed"] if counts else None,
+        tests_failed=counts["failed"] if counts else None,
+        tests_note="" if counts else "unknown",
+        qa=[], changed=[], remaining=[f"{report_filename}を確認"],
+        design_questions=[], regressions=[f"{p} が消失した可能性" for p in sorted(reverted)],
+        recommended_next=[f"agent-flow resume {run_id} --accept-baseline"],
+        detected=[f"{p} reverted to HEAD (was dirty before this phase)" for p in sorted(reverted)],
+        phase=phase, action="automation paused",
+        question="実装開始前から存在した未コミット変更が消えています。データ消失の可能性があるため、"
+                  "現在の内容を確認し、問題なければbaselineを更新して再開してください。",
+    )
+    runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
+
+    runstore.bump_metric(repo_root, run_id, "external_change_detected_count")
+    runstore.update_metadata(
+        repo_root, run_id, external_change_detected=True,
+        external_change_phase=phase, external_change_moment="reverted",
+        external_change_resume_command=phase,
+    )
+    _print(f"REVERTED_CHANGES_DETECTED。自動処理を停止しました: {run_dir_rel}/{report_filename}")
+    _print(f"ChatGPT Review Packet: {run_dir_rel}/chatgpt_review_packet.md")
+    return EXTERNAL_CHANGE_EXIT_CODE
+
+
+def _run_tests_with_drift_guard(
+    repo_root: str, run_id: str, config: dict, log_path: str
+) -> tuple[str, str, Optional[dict], "fingerprint.DriftResult"]:
+    before = _snapshot(repo_root, run_id)
+    summary, combined, counts = _run_tests(repo_root, log_path, config)
+    after = _snapshot(repo_root, run_id)
+    return summary, combined, counts, fingerprint.diff_snapshots(before, after)
+
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+def cmd_status(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    branch = gitutil.branch(repo_root)
+    head = gitutil.head(repo_root)
+    status_short = gitutil.status_short(repo_root)
+    lock_status = lock.status(repo_root)
+    current = runstore.get_current(repo_root)
+
+    _print(f"repo root : {repo_root}")
+    _print(f"branch    : {branch}")
+    _print(f"HEAD      : {head}")
+    _print(f"git status:\n{status_short or '  (クリーン)'}")
+    _print(f"lock      : {lock_status}")
+    _print(f"claude CLI: {'あり' if claude_adapter.is_available() else 'なし'}")
+    _print(f"codex CLI : {'あり' if codex_adapter.is_available() else 'なし'}")
+    _print(f"clipboard : read={clipboard.available_read_backend() or 'なし'} write={clipboard.available_write_backend() or 'なし'}")
+    if current:
+        try:
+            meta = runstore.load_metadata(repo_root, current)
+            steps = meta.get("steps", {})
+            phase = list(steps.keys())[-1] if steps else "(未着手)"
+            title = meta.get("request_title") or meta.get("request")
+            human_required = meta.get("executor") == "HUMAN_REQUIRED" or bool(meta.get("halted_human_required"))
+            test_status = meta.get("tests_after_qa") or meta.get("tests_after_implement") or "(未実施)"
+            _print(f"active run    : {current}")
+            _print(f"  request title : {title}")
+            _print(f"  current phase : {phase} ({steps.get(phase, {}).get('status') if steps else '-'})")
+            _print(f"  executor      : {meta.get('executor')}")
+            _print(f"  baseline HEAD : {meta.get('start_head')}")
+            _print(f"  current HEAD  : {head}")
+            _print(f"  test status   : {test_status}")
+            _print(f"  HUMAN_REQUIRED: {'はい' if human_required else 'いいえ'}")
+            _print(f"  EXTERNAL_CHANGE_DETECTED: {'はい (' + str(meta.get('external_change_phase')) + ')' if meta.get('external_change_detected') else 'いいえ'}")
+            _print(f"  baseline履歴    : {meta.get('current_baseline_index', 0)}件 ({', '.join(runstore.list_baseline_snapshots(repo_root, current)) or 'なし'})")
+            review = runstore.read_run_file(repo_root, current, "chatgpt_review_packet.md")
+            _print(f"  review packet : {'あり (' + _run_dir_rel(current) + '/chatgpt_review_packet.md)' if review else 'なし'}")
+        except FileNotFoundError:
+            _print(f"active run: {current} (メタデータ読み込み失敗)")
+    else:
+        _print("active run: (なし)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# new
+# ---------------------------------------------------------------------------
+
+def cmd_new(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    raw_text = _read_text_source(
+        inline=getattr(args, "request", None), file_path=args.file,
+        use_clipboard=args.clipboard, label="Request Packet",
+    )
+    if not raw_text.strip():
+        raise SystemExit("要求が空です。stdin/--file/--clipboard/引数のいずれかで内容を渡してください。")
+
+    req_packet = packet.parse_request_packet(raw_text)
+    slug_source = req_packet.title or req_packet.goal or raw_text
+    short_request = req_packet.title or (req_packet.goal[:80] if req_packet.goal else raw_text.strip()[:80])
+
+    run_id = runstore.create_run(repo_root, slug_source)
+
+    branch = gitutil.branch(repo_root)
+    head = gitutil.head(repo_root)
+    status_short = gitutil.status_short(repo_root)
+    diff_stat = gitutil.diff_stat(repo_root)
+
+    runstore.write_run_file(repo_root, run_id, "request_original.md", raw_text)
+    normalized = packet.render_normalized_md(req_packet, run_id=run_id)
+    runstore.write_run_file(repo_root, run_id, "request_normalized.md", normalized)
+    runstore.write_run_file(
+        repo_root, run_id, "baseline.md",
+        templates.render_baseline_md(
+            run_id=run_id, branch=branch, head=head,
+            status_short=status_short, diff_stat=diff_stat,
+        ),
+    )
+    runstore.update_metadata(
+        repo_root, run_id,
+        request=short_request,
+        request_normalized_text=normalized,
+        request_title=req_packet.title,
+        request_priority=req_packet.priority,
+        request_design_status=req_packet.design_status,
+        request_is_structured=req_packet.is_structured,
+        start_branch=branch, start_head=head,
+        baseline_status_short=status_short, baseline_diff_stat=diff_stat,
+        metrics={
+            "start_time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "ai_invocation_count": 0,
+            "test_invocation_count": 0,
+            "human_required_count": 0,
+            "context_files": [],
+            "token_usage": "unknown",
+        },
+    )
+    initial_snapshot = _snapshot(repo_root, run_id)
+    runstore.save_baseline_snapshot(repo_root, run_id, initial_snapshot)
+    runstore.mark_step(repo_root, run_id, "new", "completed")
+
+    _print(f"run作成: {run_id}")
+    _print(f"  {runstore.run_dir(repo_root, run_id)}")
+    if req_packet.is_structured:
+        _print(f"  Request Packetを認識しました（title: {req_packet.title or '(なし)'}）")
+    else:
+        _print("  Request Packet形式ではないため、全文をgoalとして扱いました。")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# plan
+# ---------------------------------------------------------------------------
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    run_id = runstore.resolve_run(repo_root, args.run)
+    meta = runstore.load_metadata(repo_root, run_id)
+    config = _load_config(repo_root)
+    request_text = meta.get("request_normalized_text") or meta["request"]
+    run_dir_rel = _run_dir_rel(run_id)
+
+    halt = _idle_drift_check(repo_root, run_id, config, meta, "plan")
+    if halt is not None:
+        return halt
+
+    prompt = templates.render_planner_prompt(
+        run_id=run_id, request_text=request_text, repo_root=repo_root, run_dir_rel=run_dir_rel,
+    )
+    runstore.write_run_file(repo_root, run_id, "claude_plan_prompt.md", prompt)
+
+    if args.dry_run:
+        dry_plan_text = (
+            "# Claude Plan (dry-run)\n\n--dry-run のためAIは実行していません。\n"
+            "## 推奨executor\nHUMAN_REQUIRED\n"
+            "(dry-runのため実際には未判定。人間が明示的に選び直すまで安全側に倒しています)\n"
+        )
+        runstore.write_run_file(repo_root, run_id, "claude_plan.md", dry_plan_text)
+        decision = classify.parse_executor(dry_plan_text)
+        runstore.update_metadata(
+            repo_root, run_id, executor=decision.executor,
+            executor_matched_via="dry_run_placeholder",
+        )
+        runstore.mark_step(repo_root, run_id, "plan", "dry_run", executor=decision.executor)
+        _print("dry-run: plannerは実行していません（claude_plan_prompt.mdのみ生成）")
+        _print(f"dry-run executor placeholder: {decision.executor}（実行するには --dry-run なしでplanをやり直してください）")
+        return 0
+
+    profile = _resolve_profile(args, config)
+    log_path = runstore.run_path(repo_root, run_id, "claude_plan_invoke.log")
+    before_call = _snapshot(repo_root, run_id)
+    try:
+        invocation = claude_adapter.invoke(
+            role="planner", prompt=prompt, repo_root=repo_root, log_path=log_path,
+            profile=profile, config=config, model=args.model,
+        )
+    except claude_adapter.ClaudeUnavailableError as exc:
+        runstore.mark_step(repo_root, run_id, "plan", "failed", error=str(exc))
+        _print(f"claude CLIが利用できません: {exc}")
+        _print(f"手動でこのプロンプトをClaude Codeへ渡してください: {run_dir_rel}/claude_plan_prompt.md")
+        return 1
+    runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+    _record_token_usage(repo_root, run_id, "planner", invocation)
+
+    # planner has Read/Grep/Glob/Write only, scoped to writing its own plan
+    # file -- it should never touch anything outside the run directory.
+    halt = _active_drift_check(repo_root, run_id, config, meta, "plan", before_call)
+    if halt is not None:
+        return halt
+
+    if not invocation.result.ok:
+        runstore.mark_step(repo_root, run_id, "plan", "failed", exit_code=invocation.result.exit_code)
+        _print(f"planner呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
+        return 1
+
+    plan_text = runstore.read_run_file(repo_root, run_id, "claude_plan.md")
+    if not plan_text:
+        runstore.mark_step(repo_root, run_id, "plan", "failed", error="claude_plan.md not written")
+        _print(f"claude_plan.mdが作成されませんでした。ログを確認してください: {log_path}")
+        return 1
+
+    decision = classify.parse_executor(plan_text)
+    runstore.update_metadata(repo_root, run_id, executor=decision.executor, executor_matched_via=decision.matched_via)
+    runstore.mark_step(repo_root, run_id, "plan", "completed", executor=decision.executor)
+
+    _print(f"plan完了。推奨executor: {decision.executor} (判定方法: {decision.matched_via})")
+
+    if decision.executor == "HUMAN_REQUIRED":
+        halt = _handle_human_required(repo_root, run_id, config, meta, plan_text)
+        if halt is not None:
+            return halt
+    runstore.save_baseline_snapshot(repo_root, run_id, _snapshot(repo_root, run_id))
+    return 0
+
+
+def _handle_human_required(repo_root: str, run_id: str, config: dict, meta: dict, plan_text: str) -> Optional[int]:
+    run_dir_rel = _run_dir_rel(run_id)
+    sections = templates.extract_markdown_sections(plan_text)
+    questions_block = sections.get("仕様上の不明点", "(記載なし)")
+    needs_human = (
+        f"# Human確認が必要 — {run_id}\n\n"
+        f"plannerが HUMAN_REQUIRED と判定したため、自動実装を停止しています。\n\n"
+        f"## 仕様上の不明点\n{questions_block}\n\n"
+        f"## 要求の解釈\n{sections.get('要求の解釈', '(記載なし)')}\n"
+    )
+    runstore.write_run_file(repo_root, run_id, "needs_human.md", needs_human)
+    runstore.bump_metric(repo_root, run_id, "human_required_count")
+    runstore.update_metadata(repo_root, run_id, halted_human_required=True)
+    _print(f"人間の確認が必要です: {run_dir_rel}/needs_human.md")
+
+    baseline_tests_log = runstore.run_path(repo_root, run_id, "tests.log")
+    with open(baseline_tests_log, "w", encoding="utf-8") as f:
+        f.write(f"=== {config['commands']['test']} (plan/HUMAN_REQUIRED時点のbaseline確認) ===\n")
+    summary, combined, counts, drift = _run_tests_with_drift_guard(repo_root, run_id, config, baseline_tests_log + ".tmp")
+    with open(baseline_tests_log, "a", encoding="utf-8") as f:
+        f.write(combined + f"\n\nsummary: {summary}\n")
+    os.remove(baseline_tests_log + ".tmp")
+    runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+    if not drift.is_clean:
+        return _handle_external_change(repo_root, run_id, config, meta, "test", drift, moment="during", resume_command="plan")
+
+    review = packet.render_review_packet(
+        run_id=run_id, status="HUMAN_REQUIRED",
+        request_title=meta.get("request_title") or meta.get("request", ""),
+        implemented=["not started"],
+        tests_command=config["commands"]["test"],
+        tests_passed=counts["passed"] if counts else None,
+        tests_failed=counts["failed"] if counts else None,
+        tests_note="baseline" if counts else summary,
+        qa=[], changed=[],
+        remaining=["仕様確認待ちのため未着手"],
+        design_questions=_bullets_from_block(questions_block),
+        regressions=[], recommended_next=[f"design_questionsに回答の上 `agent-flow resume {run_id}` を実行"],
+    )
+    runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
+    _print(f"ChatGPTへ渡すReview Packetを生成しました: {run_dir_rel}/chatgpt_review_packet.md")
+
+
+def _bullets_from_block(block: str) -> list[str]:
+    items = [line.strip("- ").strip() for line in block.splitlines() if line.strip()]
+    return items or ["(記載なし)"]
+
+
+# ---------------------------------------------------------------------------
+# implement
+# ---------------------------------------------------------------------------
+
+def _resolve_executor(meta: dict, args: argparse.Namespace) -> tuple[str, Optional[str]]:
+    executor = meta.get("executor")
+    if executor is None:
+        raise SystemExit("先に `agent-flow plan` を実行してください。")
+    if executor == "HUMAN_REQUIRED":
+        return executor, None
+    if (args.no_codex or args.claude_only) and executor == "CODEX":
+        return "CLAUDE", "CODEX->CLAUDE (--no-codex/--claude-only)"
+    return executor, None
+
+
+def cmd_implement(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    run_id = runstore.resolve_run(repo_root, args.run)
+    meta = runstore.load_metadata(repo_root, run_id)
+    run_dir_rel = _run_dir_rel(run_id)
+
+    executor, override_note = _resolve_executor(meta, args)
+    if executor == "HUMAN_REQUIRED":
+        _print(f"HUMAN_REQUIRED のため自動実装を停止しています: {run_dir_rel}/needs_human.md")
+        return 2
+    if override_note:
+        runstore.update_metadata(repo_root, run_id, executor_override=override_note)
+        _print(f"executorを上書き: {override_note}")
+
+    config = _load_config(repo_root)
+    profile = _resolve_profile(args, config)
+    plan_filename = runstore.latest_plan_filename(repo_root, run_id)
+    plan_text = runstore.read_run_file(repo_root, run_id, plan_filename) or ""
+    plan_sections = templates.extract_markdown_sections(plan_text)
+    request_text = meta.get("request_normalized_text") or meta["request"]
+    test_cmd_str = config["commands"]["test"]
+    runstore.append_metric_list(repo_root, run_id, "context_files", plan_filename, "request_normalized.md")
+
+    halt = _idle_drift_check(repo_root, run_id, config, meta, "implement")
+    if halt is not None:
+        return halt
+
+    try:
+        lock_info = lock.acquire(repo_root, run_id, "implement")
+    except lock.LockHeldError as exc:
+        _print(f"ロック取得に失敗しました: {exc}")
+        return 3
+
+    try:
+        before_paths = gitutil.status_paths(repo_root)
+        codex_used = False
+
+        if executor == "CODEX":
+            codex_prompt = templates.render_codex_prompt(
+                run_id=run_id, request_text=request_text, plan_sections=plan_sections,
+                repo_root=repo_root, run_dir_rel=run_dir_rel, test_command=test_cmd_str,
+            )
+            runstore.write_run_file(repo_root, run_id, "codex_prompt.md", codex_prompt)
+            prompt_path = f"{run_dir_rel}/codex_prompt.md"
+
+            if args.dry_run:
+                post = f"# Post-implement (dry-run)\n\n実行者: CODEX (dry-run, 未実行)\n"
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
+            elif not codex_adapter.is_available():
+                post = (
+                    f"# Post-implement\n\n実行者: CODEX\n\n"
+                    f"`codex` CLIがこの環境で見つからないため自動実行していません。\n"
+                    f"このファイルをCodexへ渡してください: `{prompt_path}`\n"
+                )
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
+            else:
+                log_path = runstore.run_path(repo_root, run_id, "codex_output.log")
+                last_msg_path = runstore.run_path(repo_root, run_id, "codex_last_message.md")
+                invocation = codex_adapter.invoke(
+                    prompt=codex_prompt, repo_root=repo_root, log_path=log_path,
+                    last_message_path=last_msg_path, model=args.model,
+                )
+                codex_used = True
+                runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+                post = (
+                    f"# Post-implement\n\n実行者: CODEX\n\n"
+                    f"exit_code: {invocation.result.exit_code}\n\n"
+                    f"## 最終メッセージ\n{invocation.last_message or '(なし)'}\n"
+                )
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
+        else:  # CLAUDE
+            claude_prompt = templates.render_claude_implement_prompt(
+                run_id=run_id, request_text=request_text, plan_sections=plan_sections,
+                repo_root=repo_root, run_dir_rel=run_dir_rel, test_command=test_cmd_str,
+            )
+            runstore.write_run_file(repo_root, run_id, "claude_implement_prompt.md", claude_prompt)
+
+            if args.dry_run:
+                post = "# Post-implement (dry-run)\n\n実行者: CLAUDE (dry-run, 未実行)\n"
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
+            else:
+                log_path = runstore.run_path(repo_root, run_id, "claude_implement_invoke.log")
+                try:
+                    invocation = claude_adapter.invoke(
+                        role="implement", prompt=claude_prompt, repo_root=repo_root,
+                        log_path=log_path, profile=profile, config=config, model=args.model,
+                    )
+                    runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+                    _record_token_usage(repo_root, run_id, "implement", invocation)
+                    exit_note = f"exit_code: {invocation.result.exit_code}"
+                except claude_adapter.ClaudeUnavailableError as exc:
+                    exit_note = f"claude CLIが利用できません: {exc}"
+                existing_post = runstore.read_run_file(repo_root, run_id, "post_codex.md")
+                if not existing_post:
+                    runstore.write_run_file(
+                        repo_root, run_id, "post_codex.md",
+                        f"# Post-implement\n\n実行者: CLAUDE\n\n{exit_note}\n",
+                    )
+
+        after_paths = gitutil.status_paths(repo_root)
+        reverted = gitutil.detect_reverted_paths(before_paths, after_paths)
+
+        if reverted:
+            runstore.update_metadata(repo_root, run_id, codex_used=codex_used, reverted_baseline_paths=sorted(reverted))
+            runstore.mark_step(repo_root, run_id, "implement", "halted_reverted_changes", executor=executor)
+            return _handle_reverted_changes(repo_root, run_id, config, meta, "implement", reverted)
+
+        status_short = gitutil.status_short(repo_root)
+        diff_stat = gitutil.diff_stat(repo_root)
+        diff_full = gitutil.diff_full(repo_root)
+        diff_note = diff_full
+        if len(diff_full) > DIFF_INLINE_LIMIT:
+            runstore.write_run_file(repo_root, run_id, "full_diff.patch", diff_full)
+            diff_note = f"(差分が大きいため {run_dir_rel}/full_diff.patch へ保存)"
+
+        collected = [
+            "\n## 収集した差分情報（オーケストレーターによる自動収集）",
+            f"### git status --short\n```\n{status_short or '(クリーン)'}\n```",
+            f"### git diff --stat\n```\n{diff_stat or '(差分なし)'}\n```",
+            "### 実装開始前から存在した変更の消失チェック\n問題なし（消失したパスはありません）",
+        ]
+        if len(diff_full) <= DIFF_INLINE_LIMIT:
+            collected.append(f"### git diff\n```diff\n{diff_note}\n```")
+        else:
+            collected.append(f"### git diff\n{diff_note}")
+
+        with open(runstore.run_path(repo_root, run_id, "post_codex.md"), "a", encoding="utf-8") as f:
+            f.write("\n".join(collected) + "\n")
+
+        tests_log_path = runstore.run_path(repo_root, run_id, "tests.log")
+        with open(tests_log_path, "w", encoding="utf-8") as f:
+            f.write(f"=== {test_cmd_str} (実装直後, {time.strftime('%Y-%m-%dT%H:%M:%S%z')}) ===\n")
+        summary, combined, counts, test_drift = _run_tests_with_drift_guard(repo_root, run_id, config, tests_log_path + ".tmp")
+        with open(tests_log_path, "a", encoding="utf-8") as f:
+            f.write(combined + f"\n\nsummary: {summary}\n")
+        os.remove(tests_log_path + ".tmp")
+        runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+
+        runstore.update_metadata(
+            repo_root, run_id, codex_used=codex_used,
+            post_implement_head=gitutil.head(repo_root),
+            tests_after_implement=summary,
+            tests_after_implement_counts=counts,
+        )
+
+        if not test_drift.is_clean:
+            runstore.mark_step(repo_root, run_id, "implement", "halted_external_change", executor=executor)
+            return _handle_external_change(repo_root, run_id, config, meta, "test", test_drift, moment="during", resume_command="implement")
+
+        runstore.mark_step(repo_root, run_id, "implement", "dry_run" if args.dry_run else "completed", executor=executor)
+
+        if codex_used:
+            _sync_codex_report(repo_root, run_id)
+
+        # Baseline is taken last, after every write agent-flow itself makes
+        # this phase (including the docs/agent_reports/ sync above) -- that
+        # sync is expected and must not be mistaken for external drift by
+        # the *next* phase's idle-window check.
+        runstore.save_baseline_snapshot(repo_root, run_id, _snapshot(repo_root, run_id))
+
+        _print(f"implement完了 (executor={executor}). テスト: {summary}")
+        return 0
+    finally:
+        lock.release(repo_root, run_id)
+
+
+def _sync_codex_report(repo_root: str, run_id: str) -> None:
+    meta = runstore.load_metadata(repo_root, run_id)
+    template_path = os.path.join(repo_root, "docs", "agent_reports", "templates", "codex_report_template.md")
+    body = f"""# Codex Implementation Report
+
+## 対象
+- Date: {time.strftime('%Y-%m-%d')}
+- Branch: {meta.get('start_branch')}
+- Start HEAD: `{meta.get('start_head')}`
+- End HEAD: `{meta.get('post_implement_head')}`
+- Start git status:
+```
+{meta.get('baseline_status_short') or '(クリーン)'}
+```
+- End git status:
+```
+{gitutil.status_short(repo_root) or '(クリーン)'}
+```
+
+## 今回の依頼
+{meta.get('request')}
+
+## テスト
+- 実行したコマンド: `npm test`
+- 結果: {meta.get('tests_after_implement')}
+
+## 変更ファイル
+`git diff --stat` を参照: `docs/agent_runs/{run_id}/post_codex.md`
+
+## 既知の問題
+`docs/agent_runs/{run_id}/post_codex.md` の警告セクションを参照
+
+(このレポートは agent-flow implement により自動生成されました。
+テンプレート: {template_path})
+"""
+    status_sync.update_codex_latest(repo_root, run_id=run_id, body=body)
+
+
+# ---------------------------------------------------------------------------
+# qa
+# ---------------------------------------------------------------------------
+
+def cmd_qa(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    run_id = runstore.resolve_run(repo_root, args.run)
+    meta = runstore.load_metadata(repo_root, run_id)
+    run_dir_rel = _run_dir_rel(run_id)
+
+    implement_step = meta.get("steps", {}).get("implement", {})
+    if implement_step.get("status") not in ("completed", "dry_run"):
+        raise SystemExit("先に `agent-flow implement` を完了させてください（未完了または外部変更で停止中の可能性があります）。")
+
+    config = _load_config(repo_root)
+    profile = _resolve_profile(args, config)
+    executor = meta.get("executor", "?")
+    tests_before = meta.get("tests_after_implement", "(不明)")
+    request_text = meta.get("request_normalized_text") or meta["request"]
+    round_num = getattr(args, "qa_round", 1)
+    suffix = "" if round_num == 1 else f"_{round_num:03d}"
+
+    halt = _idle_drift_check(repo_root, run_id, config, meta, "qa")
+    if halt is not None:
+        return halt
+
+    try:
+        lock.acquire(repo_root, run_id, "qa")
+    except lock.LockHeldError as exc:
+        _print(f"ロック取得に失敗しました: {exc}")
+        return 3
+
+    try:
+        prompt = templates.render_claude_qa_prompt(
+            run_id=run_id, request_text=request_text, repo_root=repo_root,
+            run_dir_rel=run_dir_rel, executor=executor, test_summary_before=tests_before,
+        )
+        if round_num > 1:
+            prompt += (
+                f"\n# 追加コンテキスト（自動修正ラウンド {round_num}）\n"
+                f"前回のQA（`{run_dir_rel}/claude_qa{'' if round_num == 2 else f'_{round_num-1:03d}'}.md`）"
+                f"後もテストが失敗しています。`{run_dir_rel}/tests.log`の最新の失敗内容を確認し、修正してください。\n"
+            )
+        runstore.write_run_file(repo_root, run_id, f"claude_qa_prompt{suffix}.md", prompt)
+
+        if args.dry_run:
+            runstore.write_run_file(
+                repo_root, run_id, f"claude_qa{suffix}.md",
+                "# Claude QA Report (dry-run)\n\n--dry-run のためAIは実行していません。\n",
+            )
+            runstore.mark_step(repo_root, run_id, "qa", "dry_run")
+            _print("dry-run: QAは実行していません（claude_qa_prompt.mdのみ生成）")
+            return 0
+
+        log_path = runstore.run_path(repo_root, run_id, f"claude_qa_invoke{suffix}.log")
+        try:
+            invocation = claude_adapter.invoke(
+                role="qa", prompt=prompt, repo_root=repo_root, log_path=log_path,
+                profile=profile, config=config, model=args.model,
+            )
+            runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+            _record_token_usage(repo_root, run_id, "qa", invocation)
+        except claude_adapter.ClaudeUnavailableError as exc:
+            runstore.mark_step(repo_root, run_id, "qa", "failed", error=str(exc))
+            _print(f"claude CLIが利用できません: {exc}")
+            _print(f"手動でこのプロンプトをClaude Codeへ渡してください: {run_dir_rel}/claude_qa_prompt{suffix}.md")
+            return 1
+
+        if not invocation.result.ok:
+            runstore.mark_step(repo_root, run_id, "qa", "failed", exit_code=invocation.result.exit_code)
+            _print(f"QA呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
+            return 1
+
+        qa_text = runstore.read_run_file(repo_root, run_id, f"claude_qa{suffix}.md")
+        if not qa_text:
+            runstore.mark_step(repo_root, run_id, "qa", "failed", error=f"claude_qa{suffix}.md not written")
+            _print(f"claude_qa{suffix}.mdが作成されませんでした。ログを確認してください: {log_path}")
+            return 1
+
+        tests_log_path = runstore.run_path(repo_root, run_id, "tests.log")
+        with open(tests_log_path, "a", encoding="utf-8") as f:
+            f.write(f"\n\n=== {config['commands']['test']} (QA後 round{round_num}, {time.strftime('%Y-%m-%dT%H:%M:%S%z')}) ===\n")
+        summary, combined, counts, test_drift = _run_tests_with_drift_guard(repo_root, run_id, config, tests_log_path + ".tmp")
+        with open(tests_log_path, "a", encoding="utf-8") as f:
+            f.write(combined + f"\n\nsummary: {summary}\n")
+        os.remove(tests_log_path + ".tmp")
+        runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+
+        runstore.update_metadata(
+            repo_root, run_id, tests_after_qa=summary, tests_after_qa_counts=counts,
+            post_qa_head=gitutil.head(repo_root),
+        )
+
+        if not test_drift.is_clean:
+            runstore.mark_step(repo_root, run_id, "qa", "halted_external_change")
+            return _handle_external_change(repo_root, run_id, config, meta, "test", test_drift, moment="during", resume_command="qa")
+
+        runstore.mark_step(repo_root, run_id, "qa", "completed", round=round_num)
+        status_sync.update_claude_latest(repo_root, run_id=run_id, body=qa_text)
+        # Baseline last, after the docs/agent_reports/ sync above -- see the
+        # matching comment in cmd_implement for why the ordering matters.
+        runstore.save_baseline_snapshot(repo_root, run_id, _snapshot(repo_root, run_id))
+
+        _print(f"QA完了。テスト(QA後): {summary}")
+        return 0
+    finally:
+        lock.release(repo_root, run_id)
+
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+def cmd_report(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    run_id = runstore.resolve_run(repo_root, args.run)
+    meta = runstore.load_metadata(repo_root, run_id)
+
+    branch = gitutil.branch(repo_root)
+    head = gitutil.head(repo_root)
+    new_diff_stat = gitutil.diff_stat(repo_root)
+
+    config = _load_config(repo_root)
+    plan_filename = runstore.latest_plan_filename(repo_root, run_id)
+    plan_text = runstore.read_run_file(repo_root, run_id, plan_filename) or "(plan未実施)"
+    plan_sections = templates.extract_markdown_sections(plan_text)
+    post_codex = runstore.read_run_file(repo_root, run_id, "post_codex.md") or "(implement未実施)"
+    claude_qa = runstore.read_run_file(repo_root, run_id, "claude_qa.md") or "(qa未実施)"
+    qa_sections = templates.extract_markdown_sections(claude_qa)
+
+    final = templates.render_final_report(
+        run_id=run_id,
+        request_text=meta.get("request", ""),
+        executor=meta.get("executor") or "(未判定)",
+        start_head=meta.get("start_head", "?"),
+        end_head=meta.get("post_qa_head") or meta.get("post_implement_head") or head,
+        baseline_status=meta.get("baseline_status_short", ""),
+        baseline_diff_stat=meta.get("baseline_diff_stat", ""),
+        new_diff_stat=new_diff_stat,
+        plan_summary=plan_sections.get("要求の解釈", "(なし)"),
+        codex_used=bool(meta.get("codex_used")),
+        codex_summary=post_codex,
+        qa_summary=claude_qa,
+        tests_before=meta.get("tests_after_implement", "(未実施)"),
+        tests_after=meta.get("tests_after_qa", "(未実施)"),
+        changed_files=new_diff_stat or "(差分なし)",
+        unresolved=qa_sections.get("未解決", "(記載なし)"),
+        spec_questions=qa_sections.get("仕様確認が必要", "(記載なし)"),
+        next_steps=qa_sections.get("次回QA推奨", "(記載なし)"),
+    )
+    runstore.write_run_file(repo_root, run_id, "final_report.md", final)
+
+    counts = meta.get("tests_after_qa_counts") or meta.get("tests_after_implement_counts")
+    changed_files_list = [line.split("|")[0].strip() for line in new_diff_stat.splitlines() if "|" in line]
+    status = "HUMAN_REQUIRED" if meta.get("halted_human_required") else ("OK" if counts and not counts["failed_bool"] else "FAILED" if counts else "UNKNOWN")
+    review = packet.render_review_packet(
+        run_id=run_id, status=status,
+        request_title=meta.get("request_title") or meta.get("request", ""),
+        implemented=[plan_sections.get("要求の解釈") or meta.get("request_title") or meta.get("request", "")],
+        tests_command=config["commands"]["test"],
+        tests_passed=counts["passed"] if counts else None,
+        tests_failed=counts["failed"] if counts else None,
+        tests_note="" if counts else (meta.get("tests_after_qa") or meta.get("tests_after_implement") or "unknown"),
+        qa=_bullets_from_block(qa_sections.get("修正したファイル", "")) or ["claude_qa.md参照"],
+        changed=changed_files_list or ["(差分なし)"],
+        remaining=_bullets_from_block(qa_sections.get("未解決", "")),
+        design_questions=_bullets_from_block(qa_sections.get("仕様確認が必要", "")),
+        regressions=["なし（詳細はtests.log参照）"] if counts and not counts["failed_bool"] else ["tests.log参照"],
+        recommended_next=_bullets_from_block(qa_sections.get("次回QA推奨", "")),
+    )
+    runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
+
+    runstore.mark_step(repo_root, run_id, "report", "completed")
+    runstore.set_metric(repo_root, run_id, "end_time", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+    runstore.set_metric(repo_root, run_id, "changed_file_count", len(changed_files_list))
+
+    status_sync.update_status_minimal(repo_root, branch=branch, head=head)
+
+    if getattr(args, "chatgpt", False):
+        if getattr(args, "clipboard", False):
+            copied = clipboard.write_clipboard(review)
+            if copied:
+                _print("chatgpt_review_packet.md をクリップボードへコピーしました。")
+            else:
+                _print("(clipboard backendが使えないため標準出力します)")
+                _print(review)
+        else:
+            _print(review)
+    else:
+        _print(f"最終報告を作成しました: {_run_dir_rel(run_id)}/final_report.md")
+        _print(f"ChatGPT Review Packet: {_run_dir_rel(run_id)}/chatgpt_review_packet.md")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# resume
+# ---------------------------------------------------------------------------
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    run_id = args.run_id
+    if not os.path.isdir(runstore.run_dir(repo_root, run_id)):
+        raise SystemExit(f"runが見つかりません: {run_id}")
+    meta = runstore.load_metadata(repo_root, run_id)
+    config = _load_config(repo_root)
+    run_dir_rel = _run_dir_rel(run_id)
+
+    if getattr(args, "accept_baseline", False):
+        return _accept_baseline(repo_root, run_id, meta)
+
+    if meta.get("external_change_detected"):
+        raise SystemExit(
+            "このrunはEXTERNAL_CHANGE_DETECTEDで停止しています。\n"
+            f"内容を確認の上、`agent-flow resume {run_id} --accept-baseline` を実行してください\n"
+            "（人間からの回答を渡す通常のresumeは、HUMAN_REQUIREDで停止した場合に使うものです）。"
+        )
+
+    response_text = _read_text_source(
+        inline=None, file_path=args.file, use_clipboard=args.clipboard, label="人間からの回答",
+    )
+    if not response_text.strip():
+        raise SystemExit("回答が空です。stdin/--file/--clipboardのいずれかで内容を渡してください。")
+
+    response_filename = runstore.next_indexed_filename(repo_root, run_id, "human_response", ".md")
+    runstore.write_run_file(repo_root, run_id, response_filename, response_text)
+    _print(f"回答を保存しました: {run_dir_rel}/{response_filename}")
+
+    previous_plan = runstore.latest_plan_filename(repo_root, run_id)
+    all_responses = runstore.list_indexed_files(repo_root, run_id, "human_response", ".md")
+    # response_filename is already the newest and thus already included above.
+    n = len(runstore.list_indexed_files(repo_root, run_id, "claude_plan_resume", ".md")) + 1
+    new_plan_filename = f"claude_plan_resume_{n:03d}.md"
+
+    prompt = templates.render_resume_prompt(
+        run_id=run_id, repo_root=repo_root, run_dir_rel=run_dir_rel,
+        previous_plan_filename=previous_plan, human_response_filenames=all_responses,
+        new_plan_filename=new_plan_filename,
+    )
+    prompt_filename = f"claude_plan_resume_prompt_{n:03d}.md"
+    runstore.write_run_file(repo_root, run_id, prompt_filename, prompt)
+
+    if args.dry_run:
+        placeholder = (
+            f"# Claude Plan (resume, dry-run) — {run_id}\n\n--dry-run のためAIは実行していません。\n"
+            "## 推奨executor\nHUMAN_REQUIRED\n"
+        )
+        runstore.write_run_file(repo_root, run_id, new_plan_filename, placeholder)
+        decision = classify.parse_executor(placeholder)
+        runstore.update_metadata(repo_root, run_id, executor=decision.executor, executor_matched_via="dry_run_placeholder")
+        runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "dry_run")
+        _print("dry-run: plannerは実行していません（プロンプト生成のみ）")
+        return 0
+
+    log_path = runstore.run_path(repo_root, run_id, f"claude_plan_resume_invoke_{n:03d}.log")
+    try:
+        invocation = claude_adapter.invoke(
+            role="planner", prompt=prompt, repo_root=repo_root, log_path=log_path,
+            profile=_resolve_profile(args, config), config=config, model=args.model,
+        )
+        runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+        _record_token_usage(repo_root, run_id, "resume_planner", invocation)
+    except claude_adapter.ClaudeUnavailableError as exc:
+        runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "failed", error=str(exc))
+        _print(f"claude CLIが利用できません: {exc}")
+        _print(f"手動でこのプロンプトをClaude Codeへ渡してください: {run_dir_rel}/{prompt_filename}")
+        return 1
+
+    if not invocation.result.ok:
+        runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "failed", exit_code=invocation.result.exit_code)
+        _print(f"resume呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
+        return 1
+
+    new_plan_text = runstore.read_run_file(repo_root, run_id, new_plan_filename)
+    if not new_plan_text:
+        runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "failed", error=f"{new_plan_filename} not written")
+        _print(f"{new_plan_filename} が作成されませんでした。ログを確認してください: {log_path}")
+        return 1
+
+    decision = classify.parse_executor(new_plan_text)
+    runstore.update_metadata(repo_root, run_id, executor=decision.executor, executor_matched_via=decision.matched_via, halted_human_required=(decision.executor == "HUMAN_REQUIRED"))
+    runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "completed", executor=decision.executor)
+    _print(f"resume完了。推奨executor: {decision.executor} (判定方法: {decision.matched_via})")
+
+    if decision.executor == "HUMAN_REQUIRED":
+        meta = runstore.load_metadata(repo_root, run_id)
+        halt = _handle_human_required(repo_root, run_id, config, meta, new_plan_text)
+        if halt is not None:
+            return halt
+    else:
+        _print(f"実装を続けるには: agent-flow implement --run {run_id}")
+    return 0
+
+
+def _accept_baseline(repo_root: str, run_id: str, meta: dict) -> int:
+    """The EXTERNAL_CHANGE_DETECTED counterpart to the HUMAN_REQUIRED resume
+    flow: a human has reviewed the detected changes and wants to keep them.
+    This only ever *records* the current state as the new reference point
+    (baseline_NNN.json, additive, old baselines untouched) -- it never
+    modifies, stages, or commits any file."""
+    run_dir_rel = _run_dir_rel(run_id)
+    if not meta.get("external_change_detected"):
+        _print("このrunはEXTERNAL_CHANGE_DETECTEDで停止していません。--accept-baselineは不要です。")
+        return 0
+
+    snapshot = fingerprint.build_snapshot(repo_root, run_dir_rel=run_dir_rel)
+    filename = runstore.save_baseline_snapshot(repo_root, run_id, snapshot)
+    resume_command = meta.get("external_change_resume_command") or meta.get("external_change_phase", "plan")
+    runstore.update_metadata(
+        repo_root, run_id, external_change_detected=False,
+        external_change_phase=None, external_change_moment=None, external_change_resume_command=None,
+    )
+    _print(f"新しいbaselineを承認しました: {run_dir_rel}/{filename}")
+    _print(f"停止していたフェーズを再開してください: agent-flow {resume_command} --run {run_id}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# lock-status / unlock
+# ---------------------------------------------------------------------------
+
+def cmd_selftest(args: argparse.Namespace) -> int:
+    tools_dir = os.path.dirname(os.path.abspath(__file__)) + "/.."
+    import subprocess as _subprocess
+    proc = _subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+        cwd=os.path.abspath(tools_dir),
+    )
+    return proc.returncode
+
+
+def cmd_lock_status(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    _print(lock.status(repo_root))
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    try:
+        _print(lock.unlock(repo_root, force=args.force))
+        return 0
+    except lock.LockHeldError as exc:
+        _print(f"稼働中のプロセスが保持しているため解除できません: {exc}")
+        _print("本当に解除する場合は `--force` を付けてください。")
+        return 1
+
+
+# ---------------------------------------------------------------------------
+# run (orchestrates the whole pipeline)
+# ---------------------------------------------------------------------------
+
+def cmd_run(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    claude_only = args.claude_only or args.claude
+    # --auto is the only thing that upgrades the effective permission
+    # profile to "auto" -- without it, .agent-flow.json's configured
+    # profile (default "manual") is used, matching the requirement that
+    # auto-widened permissions only ever apply when explicitly requested.
+    profile = "auto" if args.auto else None
+
+    new_ns = argparse.Namespace(request=args.request, file=args.file, clipboard=args.clipboard)
+    if cmd_new(new_ns) != 0:
+        return 1
+    run_id = runstore.get_current(repo_root)
+
+    plan_ns = argparse.Namespace(run=run_id, dry_run=args.dry_run, model=args.model, profile=profile)
+    rc = cmd_plan(plan_ns)
+    if rc != 0:
+        return rc
+
+    meta = runstore.load_metadata(repo_root, run_id)
+    if meta.get("executor") == "HUMAN_REQUIRED":
+        _print("HUMAN_REQUIRED のためここで停止します。")
+        return 2
+
+    if args.stop_after_plan:
+        _print(f"--stop-after-plan のため停止します。続きは `agent-flow implement --run {run_id}` から。")
+        return 0
+
+    if not args.auto:
+        if not sys.stdin.isatty():
+            _print("非対話環境で --auto が指定されていません。安全のため停止します。")
+            _print(f"確認後 `agent-flow implement --run {run_id}` から再開してください。")
+            return 0
+        _print(f"推奨executor: {meta.get('executor')}")
+        answer = input("実装へ進みますか？ [y/N] ").strip().lower()
+        if answer != "y":
+            _print("中断しました。")
+            return 0
+
+    implement_ns = argparse.Namespace(
+        run=run_id, dry_run=args.dry_run, model=args.model, profile=profile,
+        no_codex=args.no_codex, claude_only=claude_only,
+    )
+    rc = cmd_implement(implement_ns)
+    if rc != 0:
+        return rc
+
+    config = _load_config(repo_root)
+    max_rounds = max(1, int(config.get("workflow", {}).get("max_auto_fix_rounds", 3)))
+    round_num = 1
+    while True:
+        qa_ns = argparse.Namespace(run=run_id, dry_run=args.dry_run, model=args.model, profile=profile)
+        qa_ns.qa_round = round_num
+        rc = cmd_qa(qa_ns)
+        if rc != 0:
+            return rc
+        meta = runstore.load_metadata(repo_root, run_id)
+        counts = meta.get("tests_after_qa_counts")
+        if args.dry_run or not counts or not counts.get("failed_bool", False):
+            break
+        if round_num >= max_rounds:
+            _print(f"自動修正の上限（{max_rounds}回）に達してもテストが失敗しています。FAILEDとして停止します。")
+            _write_failed_report(repo_root, run_id, config, meta, round_num)
+            return FAILED_EXIT_CODE
+        failed_desc = counts.get("failed") if counts.get("failed") is not None else f"exit_code={counts.get('exit_code')}"
+        _print(f"テストが失敗しています（{failed_desc}）。自動修正ラウンド {round_num + 1} へ進みます。")
+        round_num += 1
+
+    report_ns = argparse.Namespace(run=run_id)
+    return cmd_report(report_ns)
+
+
+FAILED_EXIT_CODE = 5
+
+
+def _write_failed_report(repo_root: str, run_id: str, config: dict, meta: dict, rounds_used: int) -> None:
+    run_dir_rel = _run_dir_rel(run_id)
+    counts = meta.get("tests_after_qa_counts") or {}
+    review = packet.render_review_packet(
+        run_id=run_id, status="FAILED",
+        request_title=meta.get("request_title") or meta.get("request", ""),
+        implemented=["自動修正を試行したが未解決"],
+        tests_command=config["commands"]["test"],
+        tests_passed=counts.get("passed"), tests_failed=counts.get("failed"),
+        tests_note=f"{rounds_used}回の自動修正ラウンド後も失敗",
+        qa=[f"{run_dir_rel}/tests.log と claude_qa*.md を参照"],
+        changed=[], remaining=["テスト失敗の原因調査"],
+        design_questions=[], regressions=["tests.log参照"],
+        recommended_next=["人間による原因調査、または仕様確認が必要か判断"],
+    )
+    runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.update_metadata(repo_root, run_id, failed=True, failed_after_rounds=rounds_used)
+    runstore.mark_step(repo_root, run_id, "qa", "failed_max_rounds")
+
+
+# ---------------------------------------------------------------------------
+# argument parser
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-flow", description="Local AI work orchestrator for HEX FRONT 1947")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="現在の状態を表示").set_defaults(func=cmd_status)
+
+    p_new = sub.add_parser("new", help="新しいrunを作成（Request Packet対応）")
+    p_new.add_argument("request", nargs="?", default=None, help="要求文またはRequest Packetを直接指定（省略時はstdin）")
+    p_new.add_argument("--file", default=None, help="Request Packetをファイルから読み込む")
+    p_new.add_argument("--clipboard", action="store_true", help="Request Packetをクリップボードから読み込む")
+    p_new.set_defaults(func=cmd_new)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--run", default=None, help="対象run ID（省略時は最新run）")
+        p.add_argument("--dry-run", action="store_true", help="AIを実行せずプロンプト生成のみ行う")
+        p.add_argument("--model", default=None, help="AI呼び出しに使うmodel（省略時はCLIのデフォルト）")
+        p.add_argument(
+            "--profile", choices=["safe", "manual", "auto"], default=None,
+            help="権限プロファイル（省略時は.agent-flow.jsonのpermissions.profile、既定はmanual）",
+        )
+
+    p_plan = sub.add_parser("plan", help="Claude plannerによる調査・振り分け")
+    add_common(p_plan)
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_impl = sub.add_parser("implement", help="Claude または Codex による実装")
+    add_common(p_impl)
+    p_impl.add_argument("--no-codex", action="store_true", help="CODEX判定でもCLAUDEで実装する")
+    p_impl.add_argument("--claude-only", action="store_true", help="--no-codexと同義")
+    p_impl.set_defaults(func=cmd_implement)
+
+    p_qa = sub.add_parser("qa", help="Claude QA")
+    add_common(p_qa)
+    p_qa.set_defaults(func=cmd_qa)
+
+    p_report = sub.add_parser("report", help="最終報告の作成")
+    p_report.add_argument("--run", default=None)
+    p_report.add_argument("--chatgpt", action="store_true", help="ChatGPT Review Packetを標準出力（またはclipboard）へ")
+    p_report.add_argument("--clipboard", action="store_true", help="--chatgptと併用: clipboardへコピー")
+    p_report.set_defaults(func=cmd_report)
+
+    p_resume = sub.add_parser("resume", help="HUMAN_REQUIREDで停止したrunに人間の回答を反映して再開")
+    p_resume.add_argument("run_id")
+    p_resume.add_argument("--file", default=None, help="回答をファイルから読み込む")
+    p_resume.add_argument("--clipboard", action="store_true", help="回答をクリップボードから読み込む")
+    p_resume.add_argument("--dry-run", action="store_true")
+    p_resume.add_argument("--model", default=None)
+    p_resume.add_argument("--profile", choices=["safe", "manual", "auto"], default=None)
+    p_resume.add_argument(
+        "--accept-baseline", action="store_true",
+        help="EXTERNAL_CHANGE_DETECTEDで停止したrunについて、現在の状態を新しいbaselineとして承認する",
+    )
+    p_resume.set_defaults(func=cmd_resume)
+
+    sub.add_parser("selftest", help="オーケストレーター自身のテストを実行").set_defaults(func=cmd_selftest)
+
+    sub.add_parser("lock-status", help="ロック状態を表示").set_defaults(func=cmd_lock_status)
+    p_unlock = sub.add_parser("unlock", help="ロックを解除")
+    p_unlock.add_argument("--force", action="store_true", help="稼働中プロセスのロックも強制解除")
+    p_unlock.set_defaults(func=cmd_unlock)
+
+    p_run = sub.add_parser("run", help="new -> plan -> implement -> qa -> report を一括実行")
+    p_run.add_argument("request", nargs="?", default=None)
+    p_run.add_argument("--file", default=None, help="Request Packetをファイルから読み込む")
+    p_run.add_argument("--clipboard", action="store_true", help="Request Packetをクリップボードから読み込む")
+    p_run.add_argument("--auto", action="store_true", help="承認ゲートを省略")
+    p_run.add_argument("--stop-after-plan", action="store_true")
+    p_run.add_argument("--no-codex", action="store_true")
+    p_run.add_argument("--claude-only", action="store_true")
+    p_run.add_argument("--claude", action="store_true", help="--claude-onlyと同義（Claude単独フロー）")
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--model", default=None)
+    p_run.set_defaults(func=cmd_run)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except FileNotFoundError as exc:
+        _print(str(exc))
+        return 1
+    except SystemExit:
+        raise
+    except gitutil.GitError as exc:
+        _print(f"gitエラー: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

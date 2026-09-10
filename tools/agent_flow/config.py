@@ -1,0 +1,91 @@
+"""Project-specific configuration, externalized so agent-flow's core stays
+project-agnostic. Reading `.agent-flow.json` (if present) at the repo root
+and merging it over defaults that happen to match this project (hex-front)
+is the only place project-specific values are allowed to live -- nothing
+in cli.py/templates.py should hardcode a project name, absolute path, or
+build/test command directly.
+
+No YAML dependency: JSON only, since it's stdlib and the shape needed here
+is simple (see docs/AGENT_FLOW.md for the full example).
+"""
+from __future__ import annotations
+
+import json
+import os
+from copy import deepcopy
+
+CONFIG_FILENAME = ".agent-flow.json"
+
+DEFAULT_CONFIG = {
+    "project": {"name": None},  # None -> derive from the repo directory name
+    "commands": {
+        "test": "npm test", "start": "npm start",
+        "build": None, "lint": None,  # optional; unset means "not offered" to the auto profile
+    },
+    "context": {
+        "rules": ["GAME_RULES.md", "DESIGN.md"],
+        "handoff": ["docs/AI_HANDOFF.md"],
+        "status": "docs/agent_reports/STATUS.md",
+        "latest_report": "docs/agent_reports/codex/latest.md",
+    },
+    "agents": {"default": "claude"},
+    "workflow": {"max_auto_fix_rounds": 3, "stop_on_external_change": True},
+    "permissions": {"profile": "manual"},  # safe | manual | auto -- only overridden by explicit --auto/--profile
+}
+
+VALID_PROFILES = ("safe", "manual", "auto")
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    result = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def load_config(repo_root: str) -> dict:
+    config = deepcopy(DEFAULT_CONFIG)
+    path = os.path.join(repo_root, CONFIG_FILENAME)
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            try:
+                user_config = json.load(f)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{CONFIG_FILENAME} の形式が不正です: {exc}")
+        config = _deep_merge(config, user_config)
+    if not config["project"].get("name"):
+        config["project"]["name"] = os.path.basename(os.path.abspath(repo_root))
+    return config
+
+
+def spec_reference_path(repo_root: str, config: dict) -> str:
+    for candidate in config["context"]["rules"]:
+        if os.path.exists(os.path.join(repo_root, candidate)):
+            return candidate
+    # None of the configured candidates exist yet -- report the last
+    # (most-fallback) one, matching the documented interim policy: while
+    # the canonical file doesn't exist, treat the last entry in the chain
+    # as the provisional stand-in (e.g. DESIGN.md before GAME_RULES.md
+    # exists), not the not-yet-created canonical name itself.
+    return config["context"]["rules"][-1]
+
+
+def test_command(config: dict) -> list[str]:
+    import shlex
+    return shlex.split(config["commands"]["test"])
+
+
+def resolve_profile(explicit_profile: str | None, config: dict) -> str:
+    """--profile (or --auto, mapped to "auto" by the caller) always wins;
+    otherwise falls back to .agent-flow.json's permissions.profile, and
+    finally to "manual" if even that is missing/invalid. Never silently
+    upgrades to "auto" -- that only ever happens via an explicit flag."""
+    if explicit_profile:
+        if explicit_profile not in VALID_PROFILES:
+            raise ValueError(f"invalid profile: {explicit_profile} (must be one of {VALID_PROFILES})")
+        return explicit_profile
+    configured = config.get("permissions", {}).get("profile", "manual")
+    return configured if configured in VALID_PROFILES else "manual"

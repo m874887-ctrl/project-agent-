@@ -1,0 +1,476 @@
+"""Markdown rendering for every file agent-flow writes into a run directory.
+
+Kept deliberately low-tech (plain string formatting, no template engine
+dependency) since these are short, fixed-shape documents.
+"""
+from __future__ import annotations
+
+import os
+import re
+from typing import Optional
+
+from . import config as _config
+
+
+def spec_reference_path(repo_root: str, config: Optional[dict] = None) -> str:
+    """The canonical spec file, per the project's .agent-flow.json
+    `context.rules` chain (first existing candidate wins; defaults to
+    GAME_RULES.md -> DESIGN.md, matching this project before any config
+    file existed). Never creates the file -- only reports which one to
+    reference."""
+    if config is None:
+        config = _config.load_config(repo_root)
+    return _config.spec_reference_path(repo_root, config)
+
+
+# ---------------------------------------------------------------------------
+# new: request.md / baseline.md
+# ---------------------------------------------------------------------------
+
+def render_request_md(*, run_id: str, request_text: str, created_at: str) -> str:
+    return f"""# Request — {run_id}
+
+## ユーザー要求
+{request_text}
+
+## 作成日時
+{created_at}
+"""
+
+
+def render_baseline_md(
+    *, run_id: str, branch: str, head: str, status_short: str, diff_stat: str
+) -> str:
+    status_block = status_short or "(クリーン)"
+    diff_block = diff_stat or "(差分なし)"
+    return f"""# Baseline — {run_id}
+
+このrun開始**前**の状態のスナップショット。以後の各段階が生成する差分は、
+ここに記録された内容との比較でのみ「このrunによる変更」と判断できる。
+
+## 開始branch
+{branch}
+
+## 開始HEAD
+{head}
+
+## 開始時 git status --short
+```
+{status_block}
+```
+
+## 開始時 git diff --stat
+```
+{diff_block}
+```
+"""
+
+
+# ---------------------------------------------------------------------------
+# plan: prompt fed to the Claude planner
+# ---------------------------------------------------------------------------
+
+PLAN_REQUIRED_HEADINGS = [
+    "要求の解釈",
+    "変更対象ファイル候補",
+    "関連関数",
+    "利用すべき既存API",
+    "変更してはいけない部分",
+    "追加すべきテスト",
+    "仕様上の不明点",
+    "実装難易度",
+    "推奨executor",
+]
+
+
+def render_planner_prompt(
+    *, run_id: str, request_text: str, repo_root: str, run_dir_rel: str
+) -> str:
+    spec_ref = spec_reference_path(repo_root)
+    headings = "\n".join(f"## {h}" for h in PLAN_REQUIRED_HEADINGS)
+    return f"""あなたはこのリポジトリの実装計画を立てる「planner / triage」役です。
+今は実装しないでください。調査と判断のみを行い、結果をファイルに書いてください。
+
+# 今回の要求
+{request_text}
+
+# 最初に読むべきファイル（この順で）
+1. `docs/AI_HANDOFF.md`
+2. `docs/agent_reports/STATUS.md`
+3. `docs/agent_reports/codex/latest.md`
+4. `{spec_ref}` （ゲーム仕様。正本として扱い、書き換えないこと）
+5. 上記から関連すると判断したコード・テスト（`dist/*.mjs`, `tests/*.test.mjs`）
+
+# あなたが行うこと
+1. 上記ファイルと関連コードを読む。
+2. 要求を実現するために必要な変更を調査する。
+3. 以下の見出し構成で `{run_dir_rel}/claude_plan.md` というファイルを
+   Writeツールで新規作成する（このファイル以外は一切変更しないこと）。
+
+```
+# Claude Plan — {run_id}
+
+{headings}
+```
+
+# 各見出しの内容
+- 要求の解釈: 要求を自分の言葉で言い換える
+- 変更対象ファイル候補: 実際に変更が必要そうなファイルパスの一覧
+- 関連関数: 変更に関わる既存の関数・クラス名
+- 利用すべき既存API: 新規実装せず再利用すべき既存の関数・データ構造
+- 変更してはいけない部分: ゲーム仕様・既存テスト・無関係な機能のうち触れてはいけない範囲
+- 追加すべきテスト: 今回の変更で追加すべき自動テストの観点
+- 仕様上の不明点: {spec_ref}や既存ドキュメントから判断できない点（なければ「なし」と書く）
+- 実装難易度: 小/中/大 の3段階と一言理由
+- 推奨executor: 見出し直後の1行に **CLAUDE** / **CODEX** / **HUMAN_REQUIRED** の
+  いずれか1語だけを書く（この後に判断理由を続けてよい）
+
+# executor判定の目安
+- CLAUDE: 明白なバグ修正・テスト追加・小規模UI修正・ドキュメント・既存関数の小さな変更・
+  単純なリファクタリング・Codex実装後の回帰バグ修正
+- CODEX: 新規ゲームシステム・複数モジュールを跨ぐ状態遷移・大規模UI構造変更・
+  ゲームロジックとUI双方に大きく影響する機能・新しいアルゴリズムやデータモデル
+- HUMAN_REQUIRED: 仕様が矛盾している・{spec_ref}から判断不能・
+  ゲームデザインを決めないと実装できない
+  （この場合、実装のための判断は書かず、人間に確認すべき質問を「仕様上の不明点」に
+  具体的に書くこと）
+
+# 制約
+- ゲームロジック・UI・{spec_ref}は変更しない（読むだけ）。
+- `{run_dir_rel}/claude_plan.md` 以外のファイルを作成・変更しない。
+- 無関係な長大ドキュメントの全文をclaude_plan.mdへ引用しない。要点のみ書く。
+"""
+
+
+def render_resume_prompt(
+    *,
+    run_id: str,
+    repo_root: str,
+    run_dir_rel: str,
+    previous_plan_filename: str,
+    human_response_filenames: list[str],
+    new_plan_filename: str,
+) -> str:
+    spec_ref = spec_reference_path(repo_root)
+    headings = "\n".join(f"## {h}" for h in PLAN_REQUIRED_HEADINGS)
+    responses_list = "\n".join(f"- `{run_dir_rel}/{f}`" for f in human_response_filenames)
+    return f"""前回、あなたはこのrunをHUMAN_REQUIREDと判定し、人間へ質問しました。
+人間（ChatGPT経由）から回答が届いたので、計画を見直してください。
+
+# 読むもの（この順で）
+1. `{run_dir_rel}/request_normalized.md`
+2. `{run_dir_rel}/{previous_plan_filename}`（前回の計画と、あなたが挙げた質問）
+3. 人間からの回答（新しい順、すべて確認すること）:
+{responses_list}
+4. `{spec_ref}`
+
+# あなたが行うこと
+1. 上記の回答を踏まえて計画を更新する。
+2. 以下の見出し構成で `{run_dir_rel}/{new_plan_filename}` を
+   Writeツールで新規作成する（**前回の計画ファイルは上書きしないこと**。
+   このファイル以外は変更しないこと）。
+
+```
+# Claude Plan (resume) — {run_id}
+
+{headings}
+```
+
+# 判定の指針
+回答によって仕様が確定したなら CLAUDE または CODEX を選び直してよい。
+まだ回答が不十分、または新たな矛盾がある場合は再び HUMAN_REQUIRED とし、
+「仕様上の不明点」に次に確認すべき質問を具体的に書くこと。
+
+# 制約
+- ゲームロジック・UI・{spec_ref}は変更しない（読むだけ）。
+- `{run_dir_rel}/{new_plan_filename}` 以外のファイルを作成・変更しない。
+"""
+
+
+# ---------------------------------------------------------------------------
+# implement: extracting sections from claude_plan.md, building codex prompt
+# ---------------------------------------------------------------------------
+
+def extract_markdown_sections(text: str) -> dict[str, str]:
+    """Split a markdown doc into {heading_text: body_text} on '## ' headings."""
+    sections: dict[str, str] = {}
+    current_heading: Optional[str] = None
+    current_lines: list[str] = []
+    for line in text.splitlines():
+        m = re.match(r"^#{2,6}\s+(.*)$", line)
+        if m:
+            if current_heading is not None:
+                sections[current_heading] = "\n".join(current_lines).strip()
+            current_heading = m.group(1).strip()
+            current_lines = []
+        else:
+            current_lines.append(line)
+    if current_heading is not None:
+        sections[current_heading] = "\n".join(current_lines).strip()
+    return sections
+
+
+def render_codex_prompt(
+    *,
+    run_id: str,
+    request_text: str,
+    plan_sections: dict[str, str],
+    repo_root: str,
+    run_dir_rel: str,
+    test_command: str = "npm test",
+) -> str:
+    spec_ref = spec_reference_path(repo_root)
+
+    def sec(name: str, default: str = "(claude_plan.mdに記載なし)") -> str:
+        return plan_sections.get(name, default) or default
+
+    return f"""# Codexへの実装依頼
+
+このプロンプトは`{run_dir_rel}/claude_plan.md`から自動生成されています。
+リポジトリ全体を最初から再調査する必要はありません。下記の「最初に読むべき
+ファイル」と、あなた自身の判断で必要になった箇所だけを読んでください。
+
+## 今回の要求
+{request_text}
+
+## 最初に読むべきファイル
+1. `docs/AI_HANDOFF.md`
+2. `{spec_ref}`
+3. 下記「変更対象候補」に挙げたファイル
+
+## 変更対象候補
+{sec("変更対象ファイル候補")}
+
+## 関連関数
+{sec("関連関数")}
+
+## 利用する既存API
+{sec("利用すべき既存API")}
+
+## 変更禁止範囲
+{sec("変更してはいけない部分")}
+（上記に加えて、恒久ルール: `{spec_ref}`の仕様内容そのもの・既存テストの意図・
+本オーケストレーター関連ファイル(`tools/`, `docs/agent_reports/`, `docs/agent_runs/`)は
+変更しないこと）
+
+## 仕様参照先
+`{spec_ref}` を正本として扱うこと。矛盾する変更をしないこと。
+仕様そのものが曖昧で判断できない場合は実装を止め、その旨を
+`docs/agent_reports/codex/latest.md`（このrunの報告）に明記すること。
+
+## 関連テスト
+{sec("追加すべきテスト")}
+
+## 完了条件
+- 上記「今回の要求」を満たす変更が実装されている
+- `npm test` がすべて成功する
+- 既存のゲーム仕様・既存テストの意図を壊していない
+
+## テスト方法
+```
+{test_command}
+```
+
+## 報告ファイル
+作業完了時に `docs/agent_reports/codex/latest.md` を
+`docs/agent_reports/templates/codex_report_template.md` の形式で更新すること。
+
+## 実装難易度（planner評価）
+{sec("実装難易度")}
+"""
+
+
+CLAUDE_IMPLEMENT_SYSTEM_NOTE = (
+    "あなたは今回、小規模な実装をplannerの計画に従って直接行う担当です。"
+    "計画にない変更や仕様変更は行わないでください。"
+)
+
+
+def render_claude_implement_prompt(
+    *,
+    run_id: str,
+    request_text: str,
+    plan_sections: dict[str, str],
+    repo_root: str,
+    run_dir_rel: str,
+    test_command: str = "npm test",
+) -> str:
+    spec_ref = spec_reference_path(repo_root)
+
+    def sec(name: str, default: str = "(claude_plan.mdに記載なし)") -> str:
+        return plan_sections.get(name, default) or default
+
+    return f"""{CLAUDE_IMPLEMENT_SYSTEM_NOTE}
+
+# 今回の要求
+{request_text}
+
+# 参照
+- 計画全文: `{run_dir_rel}/claude_plan.md`
+- 仕様正本: `{spec_ref}`
+
+# 変更対象候補
+{sec("変更対象ファイル候補")}
+
+# 利用する既存API
+{sec("利用すべき既存API")}
+
+# 変更してはいけない部分
+{sec("変更してはいけない部分")}
+（加えて `{spec_ref}` の仕様内容そのもの、および `tools/`・`docs/agent_reports/`・
+`docs/agent_runs/` は変更しないこと）
+
+# 追加すべきテスト
+{sec("追加すべきテスト")}
+
+# 作業手順
+1. 上記に従って実装する。
+2. `{test_command}` を実行し、全件成功することを確認する。
+3. `{run_dir_rel}/post_codex.md` に、実施した変更内容・変更ファイル一覧・
+   テスト結果を簡潔に書く（このファイルは実行者がCodexでなくCLAUDEであった
+   場合にも同名で使う運用になっている。冒頭に「実行者: CLAUDE」と明記すること）。
+
+# 制約
+- 仕様上の判断が必要になった場合は実装を止め、その旨と質問内容を
+  `{run_dir_rel}/post_codex.md` の末尾に「仕様確認が必要」として書き、
+  それ以上コードを変更しないこと。
+"""
+
+
+# ---------------------------------------------------------------------------
+# qa: prompt fed to the Claude QA pass
+# ---------------------------------------------------------------------------
+
+def render_claude_qa_prompt(
+    *,
+    run_id: str,
+    request_text: str,
+    repo_root: str,
+    run_dir_rel: str,
+    executor: str,
+    test_summary_before: str,
+) -> str:
+    spec_ref = spec_reference_path(repo_root)
+    return f"""あなたはこの変更のQA担当です。実装したのはあなた自身ではありません
+（今回の実装者: {executor}）。以下を確認してください。
+
+# 今回の要求
+{request_text}
+
+# 読むもの
+1. `{run_dir_rel}/request.md`
+2. `{run_dir_rel}/claude_plan.md`
+3. `{run_dir_rel}/codex_prompt.md`（存在する場合）
+4. `{run_dir_rel}/post_codex.md`
+5. `docs/agent_reports/codex/latest.md`（今回更新されていればそれを優先して読む）
+6. `{spec_ref}`
+7. `git diff` の内容（必要ならbashで確認してよい）
+8. `{run_dir_rel}/tests.log`（実装直後のテスト結果。参考: {test_summary_before}）
+
+# 確認すること
+- 要求どおり実装されているか
+- {spec_ref} と矛盾しないか
+- 既存機能を壊していないか（既存テストの意図が変わっていないか）
+- テストが十分か（不足があれば追加してよい）
+- 表示と内部判定が一致するか
+- 回帰バグがないか
+
+# 対応方針
+- 明白な小規模バグはあなた自身で修正してよい。修正したら再度 `npm test` を
+  実行し、全件成功することを確認すること。
+- **仕様変更が必要な問題は修正せず**、HUMAN_REQUIREDとして扱うこと
+  （{spec_ref} を書き換えない）。
+
+# 出力
+`{run_dir_rel}/claude_qa.md` を、
+`docs/agent_reports/templates/claude_report_template.md` の見出し構成で
+Writeツールにより新規作成すること。「仕様確認が必要」の節には、Claudeの
+判断だけで仕様変更せず人間/ChatGPTへ確認すべき項目のみを書くこと。
+"""
+
+
+# ---------------------------------------------------------------------------
+# final report
+# ---------------------------------------------------------------------------
+
+def render_final_report(
+    *,
+    run_id: str,
+    request_text: str,
+    executor: str,
+    start_head: str,
+    end_head: str,
+    baseline_status: str,
+    baseline_diff_stat: str,
+    new_diff_stat: str,
+    plan_summary: str,
+    codex_used: bool,
+    codex_summary: str,
+    qa_summary: str,
+    tests_before: str,
+    tests_after: str,
+    changed_files: str,
+    unresolved: str,
+    spec_questions: str,
+    next_steps: str,
+) -> str:
+    return f"""# Final Report — {run_id}
+
+## Run ID
+{run_id}
+
+## Request
+{request_text}
+
+## Executor
+{executor}
+
+## Start HEAD
+{start_head}
+
+## End HEAD
+{end_head}
+
+## 開始前から存在した変更
+```
+{baseline_status or "(クリーン)"}
+```
+```
+{baseline_diff_stat or "(差分なし)"}
+```
+
+## 今回追加された変更（diff --stat, run開始時点との比較）
+```
+{new_diff_stat or "(差分なし、またはbaseline取得前)"}
+```
+
+## Claude planner結果
+{plan_summary}
+
+## Codex使用有無
+{"はい" if codex_used else "いいえ"}
+
+## Codex作業概要
+{codex_summary}
+
+## Claude QA概要
+{qa_summary}
+
+## テスト結果（実装直後）
+{tests_before}
+
+## テスト結果（QA後）
+{tests_after}
+
+## 変更ファイル
+{changed_files}
+
+## 未解決問題
+{unresolved}
+
+## 仕様確認事項
+{spec_questions}
+
+## 次の推奨作業
+{next_steps}
+"""

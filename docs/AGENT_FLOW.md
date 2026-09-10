@@ -1,0 +1,514 @@
+# agent-flow — ローカルAI作業オーケストレーター
+
+`./tools/agent-flow` は、このリポジトリでの
+「人間+ChatGPT → Claude Code調査 → Codex実装 → Claude Code QA → 報告」
+というやり取りにおける、人手のコピー＆ペーストを減らすためのローカルCLIです。
+
+## 目的
+
+- Claude/Codex間の引き継ぎ（依頼文・調査結果・実装内容・QA結果）をファイルとして
+  リポジトリ内に残し、手作業のコピペを減らす。
+- Codexのトークン消費を抑えるため、Claudeで十分な小規模変更まで毎回Codexへ
+  丸投げしない（`plan`段階でexecutorを振り分ける）。
+- 何が起きたか（誰が・いつ・何を変更し・テストがどうだったか）を
+  `docs/agent_runs/`に時系列で必ず残す。
+- **ChatGPTとClaude Code間のやり取りも、短い「Packet」だけで往復させる。**
+  ChatGPTとの長い会話全文やClaudeの思考過程・全ログをコピペする必要をなくす
+  （後述「トークン効率の思想」）。
+
+このツールの主目的は**AIの並列実行や完全自動化ではありません**。主目的は
+トークン消費と人間のコピペ作業を減らすことです。
+
+**ゲーム機能の追加ではありません。** このツール自体はゲームロジック・UI・
+`GAME_RULES.md`/`DESIGN.md`の内容を一切変更しません。
+
+## 構成
+
+```
+tools/
+  agent-flow              # 実行エントリポイント（python3）
+  agent_flow/              # 本体ロジック（すべてプロジェクト非依存 = hex-front固有値を含まない）
+    cli.py                 # サブコマンド実装
+    gitutil.py              # git読み取り専用ヘルパー（破壊的操作は一切含まない）
+    runstore.py             # docs/agent_runs/<run_id>/ の作成・メタデータ・履歴保存管理
+    lock.py                 # .agent-flow.lock による排他制御
+    logging_util.py         # 外部コマンド実行とログ保存
+    classify.py              # claude_plan.md からexecutor判定を抽出
+    templates.py             # 各種Markdown（baseline/プロンプト/最終報告）の生成
+    packet.py                # ChatGPT Request Packet / Review Packet のparse・render
+    clipboard.py             # wl-copy/wl-paste, xclip, xsel によるclipboard入出力
+    config.py                # .agent-flow.json 読込（プロジェクト固有値の外部化）
+    status_sync.py           # docs/agent_reports/ への同期
+  agents/
+    base.py                  # AgentAdapterが満たすべき最小限の境界（Protocol）
+    claude_adapter.py        # `claude -p ...` 呼び出し（role別に権限を制限）
+    codex_adapter.py         # `codex exec ...` 呼び出し
+  tests/
+    test_agent_flow.py       # オーケストレーター自身のテスト（ゲーム本体のテストとは無関係）
+
+.agent-flow.json           # 任意。プロジェクト固有値の上書き（後述）
+
+docs/
+  agent_runs/
+    <YYYY-MM-DD_HHMMSS_slug>/   # 1回の作業単位。過去runは上書きしない
+      request_original.md       # ChatGPTから受け取った原文（絶対に上書きしない）
+      request_normalized.md     # agent-flowが内部処理用に正規化したもの
+      baseline.md
+      claude_plan_prompt.md / claude_plan.md
+      needs_human.md / chatgpt_review_packet.md          (HUMAN_REQUIREDの場合)
+      human_response_001.md, claude_plan_resume_001.md, ...  (resumeした場合。履歴として追加、上書きしない)
+      codex_prompt.md / codex_output.log / codex_last_message.md   (executor=CODEXの場合)
+      claude_implement_prompt.md / claude_implement_invoke.log      (executor=CLAUDEの場合)
+      post_codex.md            # 実行者に関わらずこのファイル名を使う（冒頭に実行者を明記）
+      claude_qa_prompt.md / claude_qa.md
+      tests.log                 # 実装直後・QA後（・HUMAN_REQUIRED時のbaseline確認）のテスト結果
+      final_report.md
+      chatgpt_review_packet.md  # ChatGPTへそのまま貼る短い要約（内容が変わるたび旧版は
+                                 # chatgpt_review_packet_001.md等へ退避してから上書き）
+      metadata.json              # steps / executor / metrics(トークン使用量等、実測できたものだけ)
+```
+
+## 通常の使い方
+
+```bash
+# 1. 現状確認
+./tools/agent-flow status
+
+# 2. 一括実行（承認ゲートあり、対話端末が必要）
+./tools/agent-flow run "移動プレビューを改善する"
+
+# 個別に進める場合
+./tools/agent-flow new "移動プレビューを改善する"
+./tools/agent-flow plan
+./tools/agent-flow implement
+./tools/agent-flow qa
+./tools/agent-flow report
+```
+
+`plan`以降の各コマンドは、`--run <run_id>`を省略すると直前に作成した
+（または最後に`--run`で明示した）runを自動的に対象にします
+（`docs/agent_runs/.current_run`で管理）。
+
+## ChatGPT Request Packet
+
+ChatGPTとの相談結果を、次のようなMarkdownブロックとしてコピーし、
+`agent-flow new` へそのまま渡せます（完全にこの形式へ固定する必要はなく、
+マーカーがなければ全文をgoalとして扱うfreeform fallbackもあります）。
+
+```
+--- AGENT-FLOW REQUEST ---
+title: movement-preview-improvement
+priority: normal
+
+goal:
+移動予定位置からの攻撃範囲を表示する。
+
+requirements:
+- 移動確定前にはゲーム状態を変更しない
+- 移動元と未来位置を表示
+
+do_not_change:
+- 戦闘計算
+
+design_status:
+confirmed
+
+notes:
+既存の移動プレビューを拡張する。
+--- END AGENT-FLOW REQUEST ---
+```
+
+扱えるフィールド: `title`, `priority`, `goal`, `requirements`, `do_not_change`,
+`design_status`, `notes`。未知のフィールドも破棄せず`request_normalized.md`へ
+保存されます。
+
+## Request入力（stdin / --file / --clipboard）
+
+```bash
+# 1) stdin（貼り付け → Ctrl+D）
+./tools/agent-flow new
+
+# 2) ファイル
+./tools/agent-flow new --file request.md
+
+# 3) クリップボード（wl-paste / xclip / xsel を自動検出）
+./tools/agent-flow new --clipboard
+
+# 4) 従来通り、引数に直接書く
+./tools/agent-flow new "軽微な修正の依頼など"
+```
+優先順位は `--file` > `--clipboard` > 引数 > stdin。クリップボードbackendが
+何も見つからない場合は「clipboard backendがありません。stdinまたは--fileを
+使用してください」と表示して終了します（stdin/--fileは常に使えるため、
+clipboard機能のためだけの追加の重い依存は入れていません）。
+
+受け取った原文は`request_original.md`へ**そのまま**保存され、以後どの処理
+からも書き換えられません。Claudeへ渡すのはそこから正規化した
+`request_normalized.md`の内容だけです。
+
+## Claude単独フロー
+
+```bash
+./tools/agent-flow run "軽微な修正の依頼" --claude
+# --claude-only は同義（既存の --no-codex 相当の強制指定と併用可）
+```
+plannerがCODEXを推奨していても、実装・QAともにClaudeだけで完結させます。
+実装とQAは別プロンプト（`claude_implement_prompt.md` / `claude_qa_prompt.md`）
+に分離されており、QAはRequest・baseline・`git diff`・テスト結果・
+仕様参照先・関連コードを基準に、実装したClaude自身とは独立した観点で
+レビューします。
+
+## HUMAN_REQUIRED → ChatGPT → resume
+
+plannerが以下のいずれかに該当すると判断した場合、自動実装を停止し
+`chatgpt_review_packet.md`（`status: HUMAN_REQUIRED`）を生成します。
+
+- 仕様が矛盾している / 不足している
+- 仕様書とRequestが矛盾する
+- ゲームデザイン上の判断が必要
+- 複数の実装案で挙動が変わり得る
+
+```bash
+./tools/agent-flow report --chatgpt --run <RUN_ID>   # ChatGPTへ貼る
+# ChatGPTで質問に回答してもらい、その回答を…
+./tools/agent-flow resume <RUN_ID>                    # stdinで回答を渡して再開
+```
+`resume`はplannerを再度呼び出し、既存の`claude_plan.md`は上書きせず
+`claude_plan_resume_001.md`（2回目以降は`_002.md`, ...）として新しい計画を
+保存します。人間の回答も`human_response_001.md`, `human_response_002.md`,
+... として蓄積され、過去のやり取りは一切失われません。再判定がCLAUDE/CODEXに
+変われば、`agent-flow implement`からそのまま続行できます。
+
+## ChatGPT Review Packet と report --chatgpt
+
+`report`は常に`final_report.md`（詳細）と`chatgpt_review_packet.md`
+（要約、ChatGPTへ貼る用）の両方を生成します。Review Packetには
+大量のstdout・全diff・全テストログ・Claudeの思考過程は含めません
+（詳細はrunディレクトリ側にあります）。
+
+```bash
+./tools/agent-flow report --chatgpt                 # 最新runの内容を標準出力
+./tools/agent-flow report --chatgpt --run <RUN_ID>  # 指定run
+./tools/agent-flow report --chatgpt --clipboard     # クリップボードへコピー（不可ならstdoutへfallback）
+```
+
+## プロジェクト設定の外部化（.agent-flow.json）
+
+`tools/agent_flow/`のコア部分にプロジェクト名・絶対パス・`npm test`等の
+コマンド・仕様書のファイル名を直接書き込むことはしていません。リポジトリ
+ルートに`.agent-flow.json`を置くと上書きできます（未設置の場合は
+hex-frontの現状に一致するデフォルト値を使用）。
+
+```json
+{
+  "project": { "name": "hex-front" },
+  "commands": { "test": "npm test", "start": "npm start" },
+  "context": {
+    "rules": ["GAME_RULES.md", "DESIGN.md"],
+    "handoff": ["docs/AI_HANDOFF.md"]
+  },
+  "agents": { "default": "claude" }
+}
+```
+`context.rules`は先頭から順に存在確認され、最初に見つかったファイルが
+仕様の正本として使われます（どれも存在しなければ最後の項目を暫定参照先と
+して報告します）。YAMLライブラリ等の新規依存は追加していません（標準の
+`json`のみ）。
+
+## AgentAdapterの拡張方法
+
+`tools/agents/base.py`に、将来Codex以外（Gemini CLI、ローカルLLM等）を
+追加する際に揃えるべき最小限の境界（`AdapterResult`: agent名・role・
+exit_code・stdout・stderr・metrics）を定義しています。実際の呼び出しは
+`claude_adapter.py`/`codex_adapter.py`のように、各CLIの`--help`を
+**実際に確認してから**実装してください。存在しないCLI仕様を推測して
+実装しないこと（本ドキュメントもその方針で書かれています）。現時点では
+Codex以外のアダプタは実装していません（優先度は低いため今回は見送り）。
+
+## トークン効率の思想
+
+このツールの目的はAIの並列実行ではありません。主目的は次の通りです。
+
+- ChatGPTとの長い会話全文をClaude Codeへ渡さない（Request Packetだけ渡す）
+- 同じリポジトリ探索を毎回Claudeにやり直させない（`docs/AI_HANDOFF.md`や
+  `docs/agent_reports/`の既存レポートを先に読ませる）
+- 高価なAI（Codex）へは必要な部分だけを渡す（`codex_prompt.md`は
+  `claude_plan.md`から抽出した要点のみで、無関係な長大ドキュメントの全文は
+  含めない）
+- 既知の情報をレポートとして再利用する（`docs/agent_reports/`との連携）
+- 人間のAI間コピペを減らす（Request Packet / Review Packetの往復）
+- トークン上限による開発停止を減らす
+
+## 承認ゲート
+
+```
+REQUEST → new
+    ↓
+Claude PLAN（実行者振り分け: CLAUDE / CODEX / HUMAN_REQUIRED）
+    ↓
+[--auto でなければ、対話端末でy/N確認]
+    ↓
+ClaudeまたはCodex IMPLEMENT
+    ↓
+npm test
+    ↓
+Claude QA（必要なら小規模バグ修正 → 再テスト）
+    ↓
+FINAL REPORT
+```
+
+- `HUMAN_REQUIRED`と判定された場合、`--auto`を付けていても自動実装は**必ず停止**します
+  （`needs_human.md`を確認してください）。これは承認ゲートではなく明確な停止条件です。
+- 非対話環境（CIなど、標準入力がTTYでない）で`--auto`なしに`run`を実行すると、
+  ハングを避けるため`plan`の後で安全に停止します。
+
+## Claudeだけを使う方法（Codexのトークン節約）
+
+```bash
+./tools/agent-flow run "テスト追加や小さな修正" --no-codex
+# または
+./tools/agent-flow run "..." --claude-only
+```
+plannerがCODEXを推奨していても、Claudeでの実装に強制的に切り替えます
+（`HUMAN_REQUIRED`は上書きされません）。
+
+## Codexを使う方法
+
+`plan`がCODEXと判定した場合、`implement`段階で自動的に
+`codex_prompt.md`を生成し、`codex exec`を非対話実行します。
+`codex` CLIがこの環境に存在しない場合は、自動実行の代わりに
+「このファイルをCodexへ渡してください」というメッセージと
+`codex_prompt.md`のパスを表示して停止します（段階的フォールバック）。
+
+## dry-run
+
+```bash
+./tools/agent-flow run "..." --dry-run
+```
+`claude`/`codex`の実際の呼び出しを一切行わず、各段階のプロンプトファイル
+生成とディレクトリ構造の作成だけを行います（`npm test`自体は無害なので
+実行します）。オーケストレーターの動作確認や、実際にAIを呼ぶ前の
+プロンプト内容の確認に使ってください。
+
+## 失敗時の復旧
+
+- 各外部コマンド（`claude`, `codex`, `npm test`）の実行は必ず
+  runディレクトリ内の`*.log`ファイルへ記録されます。失敗してもログは
+  失われません。
+- `plan`/`implement`/`qa`のいずれかが失敗した場合、`metadata.json`の
+  `steps`に`failed`として記録され、対応するログファイルのパスが
+  画面に表示されます。原因を確認し、必要なら同じコマンドを再実行してください
+  （runディレクトリ自体は壊れないので、やり直しは安全です）。
+- Codexの`implement`実行後は、実装開始前から存在した未コミット差分が
+  消えていないかを自動チェックします（`post_codex.md`の
+  「実装開始前から存在した変更の消失チェック」）。警告が出た場合は
+  **その場でrun/implementを再実行せず**、`git diff`・`git status`を
+  人間が直接確認してください。
+
+## lock解除
+
+```bash
+./tools/agent-flow lock-status
+./tools/agent-flow unlock          # 停止済みプロセスのlockのみ解除
+./tools/agent-flow unlock --force  # 稼働中プロセスのlockも強制解除（緊急時のみ）
+```
+`.agent-flow.lock`はリポジトリルートに作られるJSONファイルで、`implement`と
+`qa`の実行中だけ保持されます（ClaudeとCodexが同じ作業ツリーを同時に
+編集しないための排他制御）。異常終了でlockが残った場合、まず
+`lock-status`でPIDが本当に生きているか確認し、死んでいれば
+`unlock`（force無し）で安全に解除できます。
+
+## ログの場所
+
+- 外部コマンド呼び出しのログ: 各runディレクトリ内の`*.log`ファイル
+  （`claude_plan_invoke.log`, `codex_output.log`, `claude_qa_invoke.log`など）。
+  実行時刻・コマンド・exit code・stdout・stderrを含みます。
+- テスト結果: 各runディレクトリの`tests.log`（実装直後とQA後の両方）。
+- 排他制御の記録: `.agent-flow.lock`（実行中のみ存在）。
+
+## agent_reportsとの関係
+
+`docs/agent_reports/`（`STATUS.md`, `codex/latest.md`, `claude/latest.md`,
+`templates/`）は、agent-flow導入前から存在する引き継ぎドキュメント基盤です。
+agent-flowはこれを置き換えず、以下のように連携します。
+
+- `plan`はプロンプトの中で`docs/AI_HANDOFF.md`・`docs/agent_reports/STATUS.md`・
+  `docs/agent_reports/codex/latest.md`を読むようClaudeへ指示します。
+- `implement`でexecutor=CODEXの場合のみ、`docs/agent_reports/codex/latest.md`を
+  そのrunの内容で更新します（CLAUDEが実装した回では更新しません。実行者は
+  各runの`post_codex.md`と`final_report.md`で分かります）。
+- `qa`は必ず`docs/agent_reports/claude/latest.md`を更新します。
+- `report`は`docs/agent_reports/STATUS.md`の「Current branch」「Current HEAD」の
+  2行だけを更新します。それ以外の記述（運用ルールなど）は書き換えません。
+- 過去の詳細はすべて`docs/agent_runs/<run_id>/`側に残ります。
+  `latest.md`は最新1件の要約だけを保持し、肥大化させません。
+
+## GAME_RULES.mdの扱い
+
+`GAME_RULES.md`が存在すればそれを仕様の正本として扱います。存在しない間は
+`docs/agent_reports/STATUS.md`の方針どおり`DESIGN.md`を暫定的な参照先として
+使います（`tools/agent_flow/templates.py`の`spec_reference_path()`が自動判定）。
+**agent-flowはGAME_RULES.mdを自動生成しません。** 仕様そのものの決定・変更は
+常に人間/ChatGPT側で行い、実装依頼という形でこのフローに反映してください。
+
+## 禁止されているGit操作
+
+このオーケストレーター自身のコードは、以下の破壊的なgit操作を
+**一切実装していません**（`tools/agent_flow/gitutil.py`は読み取り専用の
+git呼び出ししか持ちません）。
+
+- `git reset --hard`
+- `git checkout -- .`
+- `git restore .`
+- `git clean -fd`
+- `git push` / force push
+
+Claude adapterには、上記に対応するBashパターン
+（`Bash(git reset*)`, `Bash(git checkout -- *)`, `Bash(git restore*)`,
+`Bash(git clean*)`, `Bash(git push*)`）を`--disallowedTools`として明示的に
+禁止しています。加えて`git commit`も禁止しており、**自動commitは行いません**
+（将来実装する場合もopt-inとする方針です）。
+
+Codex (`codex exec`) 側にはClaude CLIのような個別ツール禁止リストが
+存在しないため、`-s workspace-write`（フルディスクアクセスではない）に
+加えて、プロンプト内で明示的に禁止コマンドを指示し、実行前後の
+`git status`差分を比較して「実装開始前から存在した変更が消えていないか」を
+自動チェックすることで対処しています。これは技術的な強制ではなく検知の
+仕組みである点に注意してください（`post_codex.md`の警告を必ず確認すること）。
+
+## 外部プロセスによる並行編集の検出（EXTERNAL_CHANGE_DETECTED）
+
+`.agent-flow.lock`は**agent-flowを経由するプロセス同士**の同時実行だけを防ぎます。
+実際にこのツールの開発中、agent-flowとは無関係な（ユーザーが別途起動した）
+Codexセッションが`README.md`・`dist/ui.mjs`を、`docs/UI_PREVIEW_QA.md`を
+新規作成する形で並行編集する、という出来事が実際に起きました。lockはこれを
+防げません（lockはagent-flowの外の世界を知らないため）。この機能は、それを
+**止めるのではなく、検出して安全に一時停止する**ためのものです。
+
+### 検出の仕組み（fingerprint）
+
+`tools/agent_flow/fingerprint.py`が、`git status --porcelain -z --untracked-files=all`
+（`-z`が必須: 日本語等の非ASCIIファイル名は既定の出力だと8進数エスケープされ
+文字列一致が壊れるため）を使って、現在dirtyな全パス（追跡済み変更＋
+未追跡ファイル）それぞれのSHA-256ハッシュを記録した「スナップショット」を作る。
+このrun自身のディレクトリ（`docs/agent_runs/<run_id>/`）と`.agent-flow.lock`は
+常に除外する（agent-flow自身の正常な書き込みを外部変更と誤認しないため）。
+
+### チェックのタイミング
+
+`new`実行時に最初のスナップショットを`baseline_001.json`として保存する。
+以後、`plan` / `implement` / `qa`それぞれの**開始直後**に、直前に保存された
+baselineとの差分を確認する（=「agent-flowが何も実行していない待機中」に
+何が変わったかのチェック）。加えて:
+
+- `plan`（読み取り専用のはずのフェーズ）: planner呼び出しの**前後**でも比較する。
+  plannerはRead/Grep/Glob/Writeのみでrun自身のディレクトリ以外を触れないはずなので、
+  何か変化があれば疑わしい。
+- `test`（`implement`/`qa`内部で`npm test`相当を実行する瞬間）: テスト実行の
+  **前後**で比較する。テストの実行がソースを書き換えることは通常ないため、
+  ここで差分が出れば強く疑わしい。
+- `implement`/`qa`のAI呼び出し自体（CodexまたはClaudeが実装・修正する区間）は
+  **意図的に比較しない**。実装担当のAIが広範囲のファイルを変更するのは
+  正常な動作であり、それを「外部変更」と誤認しないための設計判断。
+
+これは「完全なプロセス帰属」（どのファイル変更がどのプロセスによるものか）を
+行っているわけではない。「agent-flowが実際に何かを実行していた区間」と
+「agent-flowが何もしていなかった区間」を区別し、後者に起きた変化・および
+前者のうち本来何も変えないはずの区間に起きた変化だけを検出する、という
+現実的な設計にしている。
+
+### 誤検出対策
+
+- 実装・QAのAI呼び出し区間は比較対象から除外（上記）。
+- run自身の作業ディレクトリと`.agent-flow.lock`は常に除外。
+- 判定できない場合は安全側（停止）に倒す。データの削除・復元は一切行わない
+  （`git reset` / `git checkout -- .` / `git restore .` / `git clean -fd` 等は
+  このツールのコードに一切実装されていない）。
+
+### EXTERNAL_CHANGE_DETECTED時の動作
+
+該当フェーズを即座に停止し、以下を生成する。
+
+- `external_change_NNN.md`（検出内容の詳細。複数回検出されれば連番で追加され、
+  上書きされない）
+- `chatgpt_review_packet.md`（`status: EXTERNAL_CHANGE_DETECTED`。
+  `detected` / `phase` / `action` / `question` フィールドを追加で含む）
+
+終了コードは`4`（他の失敗系コードと区別できる専用の値）。
+
+### resumeでのbaseline承認
+
+```bash
+./tools/agent-flow report --chatgpt        # 検出内容をChatGPTへ
+# 人間が変更内容を確認し、維持してよいと判断したら
+./tools/agent-flow resume <RUN_ID> --accept-baseline
+./tools/agent-flow <停止していたフェーズ> --run <RUN_ID>   # 例: implement / qa / plan
+```
+`--accept-baseline`は現在の状態を`baseline_002.json`（以後`_003`, ...）として
+**追加**保存するだけで、`baseline_001.json`など過去のbaselineは一切上書き・
+削除しない。ファイルの中身も一切変更しない（承認＝「この状態を次の比較基準に
+する」という記録だけ）。
+
+## Workspace Isolation 設計（将来拡張・今回は未実装）
+
+理想は`agent-flow run --isolated`でAIを本体worktreeの外で作業させ、
+そもそも衝突が起きない構造にすることです。今回は設計のみとし、実装は
+見送りました（理由は各方式のリスクの節を参照）。
+
+### Clean repoの場合（実装は比較的容易）
+
+コミット済みの状態から始めるだけなら、標準の`git worktree`で十分。
+
+```bash
+git worktree add <isolated_path> <branch-or-commit>
+# <isolated_path> 側でCodex/Claudeに作業させる
+# 完了後、通常のPRやマージ手順で本体へ取り込む
+git worktree remove <isolated_path>
+```
+本体worktreeのファイルには一切触れないため、今回のような並行編集問題は
+構造的に起こり得ない。**リスクは低い。**
+
+### Dirty repoの場合（今回のhex-frontの実態。リスクが高く、今回は未実装）
+
+このリポジトリは常に大量の未コミット変更を抱えている。`git worktree add`は
+指定したcommit/branchから**クリーンな状態**で新しいディレクトリを作るため、
+そのままでは未コミットの変更が新しいworktreeに反映されない＝Codexの
+これまでの作業が「無かったこと」になった状態でAIに渡してしまう。
+
+検討した案（**未実装・未検証**）:
+
+1. `git stash create` で、現在の未コミット差分を**作業ツリーに一切触れず**
+   dangling commitオブジェクトとして取得する（`stash push`/`stash save`とは
+   異なり、これ単体では作業ツリーもindexも変更しない）。
+2. `git worktree add <isolated_path> <現在のHEAD>` で分離ディレクトリを作る。
+3. 分離ディレクトリの中だけで `git checkout <stashオブジェクト> -- .`
+   （または `git stash apply <stashオブジェクト>`）を実行し、未コミット差分を
+   分離ディレクトリ側にだけ複製する。本体worktreeには触れない。
+4. 分離ディレクトリでAIに作業させ、完了後は差分をレビューしてから
+   本体へ取り込む（パッチ適用、または個別ファイルコピー）。
+
+**リスク・未解決点（だから今回実装しなかった）:**
+- 手順3のタイミングと、本体worktree側で並行して別のプロセス（今回のCodexの
+  ような）がさらに変更を加えるタイミングが重なった場合の扱いが未検証。
+- 大きなuntrackedファイル（`dist/`のビルド成果物等）を含む場合の
+  `stash create`の挙動・パフォーマンスが未検証。
+- 分離ディレクトリでの変更を本体へ戻す際、本体側がその間にさらに変化していたら
+  （今回の外部変更検出の対象そのもの）どう突き合わせるかは別途設計が必要。
+- `git worktree`はデフォルトで同じブランチを二重チェックアウトすることを
+  拒否するため、一時ブランチの命名・後始末のルールが必要。
+
+これらを詰めないまま実装すると、「隔離したつもりが実は本体を壊す」という
+今回防ぎたい問題を別の形で再発させかねないため、設計止まりとしている。
+実装する場合は、まず小さなテスト用リポジトリで上記1〜3の手順を単体検証してから
+本体へ組み込むことを推奨する。
+
+## オーケストレーター自身のテスト
+
+```bash
+./tools/agent-flow selftest
+# または
+python3 -m unittest discover -s tools/tests -v
+```
+外部依存なし、実際の`claude`/`codex`は呼び出さず、使い捨てのgitリポジトリ
+（`tempfile`配下）に対してのみ動作します。ゲーム本体の`npm test`とは完全に
+独立しています。
