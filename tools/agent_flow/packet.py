@@ -522,6 +522,21 @@ false
 """
 
 
+# v0.6.1: packet_bytes/packet_chars (the on-disk size of escalation_packet.md
+# + model_transition_packet.md) and the Claude CLI's own reported token usage
+# (input/output/cache_read/cache_creation) are two unrelated measurements --
+# the former is what agent-flow wrote, the latter is what was actually
+# billed. Never sum or substitute one for the other; this note is included
+# any time both appear in the same report so a reader never conflates them.
+PACKET_SIZE_VS_USAGE_NOTE = (
+    "packet_bytes/packet_chars は escalation_packet.md と "
+    "model_transition_packet.md というファイルの実測サイズ（agent-flowが実際に "
+    "書き出したバイト数・文字数）です。Claude CLIが報告するinput/output/"
+    "cache_read/cache_creation tokensとは別の指標であり、文字数からトークン数を"
+    "推定することはしていません。**packet size != billed/model context usage**"
+)
+
+
 def render_escalation_result_review_packet(
     *,
     run_id: str,
@@ -538,15 +553,30 @@ def render_escalation_result_review_packet(
     result_summary: str,
     transition_context: str = "compressed",
     full_context_reused: bool = False,
+    opus_input_tokens=None,
+    opus_output_tokens=None,
+    opus_cache_read_input_tokens=None,
+    opus_cache_creation_input_tokens=None,
+    transition_packet_bytes=None,
+    transition_packet_chars=None,
 ) -> str:
     """Managed Escalation (v0.6) outcome packet -- posted after `agent-flow
     escalate --execute` actually ran Opus and re-ran the configured tests.
     status is always exactly ESCALATION_RESOLVED (tests passed) or
     ESCALATION_FAILED (Opus errored, or tests still failed) -- Opus
     finishing without a CLI error is deliberately not enough on its own to
-    report success; see cli.py's _execute_escalation."""
+    report success; see cli.py's _execute_escalation.
+
+    v0.6.1: opus_* token fields and transition_packet_bytes/chars are kept
+    as separate, un-summed figures (see PACKET_SIZE_VS_USAGE_NOTE) -- v0.6
+    only surfaced opus_cost here, which read as "the size of what Opus saw"
+    when it is actually "what was billed"; the two are unrelated numbers.
+    """
     def _cost(v):
         return f"${v}" if isinstance(v, (int, float)) else "unknown"
+
+    def _num(v):
+        return str(v) if isinstance(v, (int, float)) else "unknown"
 
     tests_line = (
         f"{tests_passed} passed / {tests_failed} failed"
@@ -571,6 +601,16 @@ opus:
 {_bulleted(opus_observed)}
   cost: {_cost(opus_cost)}
 
+opus_tokens:
+  input: {_num(opus_input_tokens)}
+  output: {_num(opus_output_tokens)}
+  cache_read: {_num(opus_cache_read_input_tokens)}
+  cache_creation: {_num(opus_cache_creation_input_tokens)}
+
+context_packet_size:
+  escalation_packet + model_transition_packet (bytes): {_num(transition_packet_bytes)}
+  escalation_packet + model_transition_packet (chars): {_num(transition_packet_chars)}
+
 transition:
   context: {transition_context}
   full_context_reused: {'true' if full_context_reused else 'false'}
@@ -580,6 +620,9 @@ tests:
 
 result:
 {result_summary}
+
+note:
+{PACKET_SIZE_VS_USAGE_NOTE}
 
 {REVIEW_END}
 """

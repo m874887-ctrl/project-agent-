@@ -64,7 +64,19 @@ FIELDS = (
     "transition_context_files", "full_context_reused",
     # Managed Escalation v0.6.
     "opus_elapsed_seconds",
-    "test_attempts", "first_test_result", "final_test_result", "transient_failure_observed",
+    "test_attempts", "first_test_result", "final_test_result",
+    # v0.6.1: transient_failure_observed narrowed to mean same-code-state
+    # FAIL->PASS only; initial_failure_observed/failure_resolved_by_change
+    # split out the two concepts v0.6 had conflated into it. See
+    # cli._record_test_attempt.
+    "initial_failure_observed", "failure_resolved_by_change", "transient_failure_observed",
+    "transient_artifacts_ignored_count",
+    # v0.6.1: human_required_count (already in human_intervention_count,
+    # kept for compatibility) split from human_approval_count (an explicit
+    # human sign-off, e.g. a y/N gate or running `agent-flow escalate`) --
+    # neither implies the other. human_total_interventions is their sum
+    # plus every other thing human_intervention_count already counted.
+    "human_approval_count", "human_total_interventions",
 )
 
 UNCACHED_EQUIVALENT_NOTE = (
@@ -257,6 +269,18 @@ def _human_intervention_count(repo_root: str, run_id: str, metrics: dict) -> int
     )
 
 
+def _human_total_interventions(repo_root: str, run_id: str, metrics: dict) -> int:
+    """v0.6.1: superset of _human_intervention_count that also counts
+    explicit approval acts (a y/N gate answered "y", or a human running
+    `agent-flow escalate`) -- neither of those is a HUMAN_REQUIRED halt, so
+    the pre-existing count never included them. Intended for measuring
+    "how much human involvement did this run need, of any kind" (e.g. for
+    a future autonomy-within-budget evaluation), distinct from
+    human_required_count (blocking spec ambiguity only) and
+    human_approval_count (routine sign-off only) individually."""
+    return _human_intervention_count(repo_root, run_id, metrics) + int(metrics.get("human_approval_count", 0) or 0)
+
+
 def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> RunMetrics:
     meta = runstore.load_metadata(repo_root, run_id)
     metrics = meta.get("metrics", {}) or {}
@@ -403,7 +427,12 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "test_attempts": metrics.get("test_attempts", UNKNOWN),
         "first_test_result": metrics.get("first_test_result", UNKNOWN),
         "final_test_result": metrics.get("final_test_result", UNKNOWN),
+        "initial_failure_observed": metrics.get("initial_failure_observed", False),
+        "failure_resolved_by_change": metrics.get("failure_resolved_by_change", False),
         "transient_failure_observed": metrics.get("transient_failure_observed", False),
+        "transient_artifacts_ignored_count": metrics.get("transient_artifacts_ignored_count", 0),
+        "human_approval_count": int(metrics.get("human_approval_count", 0) or 0),
+        "human_total_interventions": _human_total_interventions(repo_root, run_id, metrics),
         **token_values,
     }
     return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})

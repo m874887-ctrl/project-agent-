@@ -46,6 +46,14 @@ DEFAULT_CONFIG = {
         # this one governs the escalation decision, not the loop itself.
         "max_sonnet_fix_rounds": 2,
     },
+    # v0.6.1: paths matching these patterns are never, by themselves,
+    # classified as an EXTERNAL_CHANGE -- they must also be untracked (a
+    # tracked file is never exempted regardless of name, see
+    # fingerprint._is_transient_artifact). Overridable per project; this
+    # default only covers Python's own well-known tooling byproducts.
+    "fingerprint": {
+        "transient_artifact_excludes": ["__pycache__/", "*.pyc", ".pytest_cache/"],
+    },
     "permissions": {"profile": "manual"},  # safe | manual | auto -- only overridden by explicit --auto/--profile
     # Sonnet is the default executor model for every role; Opus is only ever
     # named as the escalation target, never invoked routinely. --model on
