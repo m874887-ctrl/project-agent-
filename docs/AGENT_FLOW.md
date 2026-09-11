@@ -545,6 +545,142 @@ git worktree remove <isolated_path>
 実装する場合は、まず小さなテスト用リポジトリで上記1〜3の手順を単体検証してから
 本体へ組み込むことを推奨する。
 
+## static preflight と LOW risk fast path（v0.2）
+
+Baseline workflow は 1タスクあたり AI呼び出し3回（planner / implement / QA）です。
+仕様が確定していて単一モジュールに閉じた小さな要求では、planner と QA が過剰な場合があります。
+そこで **LLMを一切呼ばない静的判定** でリスクを見積もり、LOW のときだけ
+`Request → implement → test → report`（**AI呼び出し1回**）へ短縮できます。
+
+### リスク判定（`tools/agent_flow/preflight.py`）
+
+判定はホワイトリスト方式です。
+
+```
+risk = MEDIUM if 判定不能項目あり else LOW   # 出発点
+risk = max(risk, 各シグナルのrisk)           # シグナルは昇格のみ
+```
+
+つまり **LOW は「全ゲートを積極的に証明できた」場合だけ** であり、
+「特に問題が見つからなかった」では LOW になりません。降格する経路はコード上存在しません。
+
+| risk | 意味 | 挙動 |
+|---|---|---|
+| **LOW** | 全ゲートを静的に肯定証明できた | fast path 可（planner/QA省略） |
+| **MEDIUM** | 判定不能項目がある、または範囲が広め | baseline workflow |
+| **HIGH** | テストという唯一の安全網が構造的に不十分、または影響範囲が単一モジュールを超えることが確定 | baseline workflow **＋ `--auto` でも人間の承認を要求** |
+
+主なルール：
+
+| ID | 条件 | 判定 |
+|---|---|---|
+| R01 | `design_status` が `confirmed` でない | MEDIUM |
+| R02 | `do_not_change` が空、または曖昧語（なし/TBD/適宜…）・4文字未満 | MEDIUM |
+| R03 | Request Packet形式でない（freeform） | MEDIUM |
+| R04 | 跨るトップレベルdirが3以上、または requirements 10件以上 | **HIGH** |
+| R05 | public behavior変更語（API/シグネチャ/破壊的/後方互換/スキーマ/rename/廃止…） | **HIGH** |
+| R06 | state model語（状態遷移/データモデル/永続化/セーブデータ/migration…） | **HIGH** |
+| R07 | security語（認証/token/secret/権限/sudo/eval(/shell=True…）、または `tools/`・`.agent-flow.json` の改変 | **HIGH** |
+| R08 | test commandが未設定、または `shutil.which()` で見つからない | **HIGH** |
+| R09 | canonical specの書き換え要求、requirements と do_not_change の自己矛盾 | **HIGH** |
+| R10 | goalが空/30文字未満、曖昧マーカー（など/適宜/よしなに/TBD…） | HIGH / MEDIUM |
+| R11 | 要求が名指しするパスが存在しない | MEDIUM |
+
+判定結果は毎回 `preflight.json` / `preflight.md` としてrunディレクトリに保存され、
+fast path が無効でも risk は観測できます。
+
+### 有効化（既定は off）
+
+```json
+{
+  "workflow": {
+    "fast_path": "off",                    // off | auto | force
+    "fast_path_on_test_failure": "stop",   // stop | fallback_to_qa
+    "fast_path_on_no_change": "fallback"   // fallback | stop
+  }
+}
+```
+**既定 `off` のため、opt-inするまで `agent-flow run` の挙動は従来と完全に同一です**
+（selftest がこの不変性を明示的に検証しています）。
+
+```bash
+./tools/agent-flow run --file req.md --claude --auto              # configに従う
+./tools/agent-flow run --file req.md --claude --auto --mode fast  # LOWのときのみfast path
+./tools/agent-flow run --file req.md --claude --auto --mode baseline  # 常に通常workflow
+```
+
+**`--mode fast` はリスクゲートを下げられません。** preflight が LOW 以外なら
+exit 6 で拒否され、AIは一度も呼ばれません。フラグは fast path を*抑止*できますが
+*許可*はできない、という非対称性を意図的に持たせています。
+
+### fast path でも維持される停止条件
+
+fast path は専用の実装を持たず、既存の `cmd_implement` を経由します。
+そのため以下は**構造的に**継承されます。
+
+| 条件 | 動作 |
+|---|---|
+| EXTERNAL_CHANGE_DETECTED | STOP（fallbackしない。他プロセスが触ったツリーでAIを再駆動しない） |
+| REVERTED_CHANGES | STOP（データ消失の可能性） |
+| lock保持中 / claude CLI不在 / implement異常終了 | STOP |
+| preflight再評価がLOWでない | baseline へ FALLBACK |
+| 変更が1つも生成されなかった | baseline へ FALLBACK（LOW誤判定の典型症状） |
+| implementが「仕様確認が必要」と書いた | baseline へ FALLBACK（plannerが本来検出すべき事象） |
+| テスト失敗 | 既定 STOP（`fallback_to_qa` 設定時はQA自動修正ループへ） |
+
+fallback した run は A でも B でもないハイブリッドです。`fast_path_fallback=true` が
+metadata と metrics に記録されるので、比較時は clean な結果から分離してください。
+
+## 測定基盤と A/B 比較（`metrics` / `experiment ab`）
+
+```bash
+./tools/agent-flow metrics --all                      # 全runを表に
+./tools/agent-flow metrics --compare RUN_A RUN_B      # 2つのrunを差分付きで比較
+```
+
+取得項目: executor / AI呼び出し回数（planner・implement・QA別）/ input・output・
+cache read・cache creation tokens / total cost USD / elapsed / test実行回数 /
+human intervention / task result / tests passed・failed / changed files。
+
+**推測値は出力しません。** 測定できなかった値は `"unknown"` です。
+特に以下は意図的な設計です。
+
+- 3回のAI呼び出しのうち2回しかusageを報告しなかった場合、合計は `"unknown"` とし、
+  部分合計は `notes` に退避します（部分合計を全体のように見せない）
+- `end_time` が無ければ `elapsed_seconds` は `"unknown"`（**0にしない**）
+- token記録機能の実装前に走ったrunも、`*_invoke.log` から**実測値を後追い抽出**できます
+  （`token_source` が `metadata` か `invoke_log` かで出所が分かります）
+
+### prompt cache の扱い
+
+Anthropic の prompt cache により、**後に実行した側が安く見える**可能性があります。
+本ハーネスはこれを補正せず、緩和と明示で扱います。
+
+- `usage.input_tokens` は**キャッシュされなかった残りだけ**です。これ単体でarm間を
+  比較するのは誤りなので、4フィールド（input / output / cache_read / cache_creation）を
+  分離して出し、`uncached_equivalent_input_tokens`（3つの和＝キャッシュ中立の実仕事量）と
+  `total_cost_usd`（実支払額）を併記します
+- 順序を counterbalance（`--repeats 2 --order alternate` → A,B,B,A）
+- arm間に cooldown（既定330秒＝5分TTL＋余裕）。ただし1時間TTLが使われていた場合は
+  冷えないため、**保証ではなく緩和**です
+- 各測定行に `cache_confound` ラベル（`unknown` は「CLIが報告しなかった」であって
+  「キャッシュされなかった」ではありません）
+
+```bash
+./tools/agent-flow experiment ab \
+  --baseline-repo /path/to/clean-repo \
+  --request-file req.md \
+  --out ./ab_results \
+  --dry-run                      # まず計画だけ確認（AIを呼ばない）
+```
+
+A/B の初期状態を揃える仕組み: `git worktree` による分離 / cleanなbaseline必須（dirtyなら拒否）/
+Request Packet の SHA-256 記録 / **2つのconfigの差分が `workflow.fast_path` の1キーだけであることを
+実行前にassert** / arm毎に別プロセス / 逐次実行のみ / 環境情報の記録。
+
+破壊的git操作は含みません。worktreeの削除は `--cleanup` 明示時のみ、`--force` は使わず、
+自分が作った一時ディレクトリ配下であることを検証してから実行します。
+
 ## オーケストレーター自身のテスト
 
 ```bash

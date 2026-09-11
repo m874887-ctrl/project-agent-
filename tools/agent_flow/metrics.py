@@ -1,0 +1,291 @@
+"""Turn run metadata into comparable measurement rows.
+
+Design rule that outranks convenience everywhere in this module: **never
+invent a number**. A value that cannot be read from recorded data is the
+string "unknown", not 0, not an average, not a scaled estimate. A partial
+reading (e.g. only 2 of 3 AI calls reported token usage) is also "unknown"
+for that field, with the partial figure noted separately in `notes` so a
+human can see it without it silently entering a comparison table.
+
+Two sources are read, in priority order:
+1. `metadata.json` -- written by agent-flow itself as a run progresses.
+2. `*_invoke.log` -- the raw `run_logged()` transcript of each AI call.
+   This is the only way to recover token figures for runs that executed
+   before token recording existed, and it is read verbatim (no guessing).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Optional
+
+from . import runstore
+
+UNKNOWN = "unknown"
+
+FIELDS = (
+    "run_id", "mode", "executor", "preflight_risk", "fast_path_fallback",
+    "ai_invocation_total", "ai_invocation_planner", "ai_invocation_implement",
+    "ai_invocation_qa", "ai_invocation_other",
+    "input_tokens", "output_tokens",
+    "cache_read_input_tokens", "cache_creation_input_tokens",
+    "uncached_equivalent_input_tokens",
+    "total_cost_usd", "elapsed_seconds",
+    "test_invocation_count", "human_intervention_count",
+    "task_result", "tests_passed", "tests_failed", "changed_file_count",
+    "token_source", "notes",
+)
+
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+# Role is derived from the log filename, which agent-flow controls -- never
+# guessed from log contents.
+_LOG_ROLE_PATTERNS = (
+    (re.compile(r"^claude_plan_invoke\.log$"), "planner"),
+    (re.compile(r"^claude_plan_resume_invoke_\d+\.log$"), "resume_planner"),
+    (re.compile(r"^claude_implement_invoke\.log$"), "implement"),
+    (re.compile(r"^claude_qa_invoke(_\d+)?\.log$"), "qa"),
+    (re.compile(r"^codex_output\.log$"), "codex"),
+)
+
+_STDOUT_RE = re.compile(r"\n--- stdout ---\n(.*)\n--- stderr ---\n", re.S)
+
+
+@dataclass(frozen=True)
+class RunMetrics:
+    run_id: str
+    values: dict
+
+    def get(self, key: str) -> Any:
+        return self.values.get(key, UNKNOWN)
+
+
+def role_for_log(filename: str) -> Optional[str]:
+    for pattern, role in _LOG_ROLE_PATTERNS:
+        if pattern.match(filename):
+            return role
+    return None
+
+
+def parse_invoke_log(text: str) -> Optional[dict]:
+    """Extract the JSON object a `claude -p --output-format json` call wrote
+    to stdout, out of a run_logged() transcript. Returns None when the
+    transcript has no stdout section or it is not JSON -- callers must treat
+    None as "no data", never as zero."""
+    match = _STDOUT_RE.search(text)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(1).strip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
+def scan_invoke_logs(repo_root: str, run_id: str) -> list[dict]:
+    """Token/cost records recovered from this run's AI invocation logs.
+
+    Only keys the CLI actually reported are present in each record -- an
+    absent key means "the CLI did not report it", which is different from
+    zero and is preserved as such downstream.
+    """
+    run_path = runstore.run_dir(repo_root, run_id)
+    if not os.path.isdir(run_path):
+        return []
+    records: list[dict] = []
+    for filename in sorted(os.listdir(run_path)):
+        role = role_for_log(filename)
+        if role is None:
+            continue
+        with open(os.path.join(run_path, filename), "r", encoding="utf-8", errors="replace") as f:
+            parsed = parse_invoke_log(f.read())
+        if not parsed:
+            continue
+        usage = parsed.get("usage") or {}
+        record: dict = {"role": role, "source_file": filename}
+        if "total_cost_usd" in parsed:
+            record["cost_usd"] = parsed["total_cost_usd"]
+        for key in TOKEN_FIELDS:
+            if key in usage:
+                record[key] = usage[key]
+        records.append(record)
+    return records
+
+
+def _sum_or_unknown(records: list[dict], key: str) -> tuple[Any, Optional[str]]:
+    """Sum `key` across records. Returns (value, note).
+
+    If only some records carry the key, the value is UNKNOWN and the note
+    records the partial sum -- a partial total must never be presented as
+    if it were the whole.
+    """
+    if not records:
+        return UNKNOWN, None
+    present = [r[key] for r in records if key in r and r[key] is not None]
+    if not present:
+        return UNKNOWN, None
+    if len(present) < len(records):
+        return UNKNOWN, f"partial: {len(present)}/{len(records)} calls reported {key} (sum={sum(present)})"
+    return sum(present), None
+
+
+def _elapsed_seconds(metrics: dict) -> Any:
+    start, end = metrics.get("start_time"), metrics.get("end_time")
+    if not start or not end:
+        return UNKNOWN
+    try:
+        fmt = "%Y-%m-%dT%H:%M:%S%z"
+        return round((datetime.strptime(end, fmt) - datetime.strptime(start, fmt)).total_seconds(), 3)
+    except (ValueError, TypeError):
+        return UNKNOWN
+
+
+def _task_result(meta: dict) -> str:
+    if meta.get("final_status"):
+        return str(meta["final_status"])
+    if meta.get("external_change_detected"):
+        return "EXTERNAL_CHANGE_DETECTED"
+    if meta.get("halted_human_required"):
+        return "HUMAN_REQUIRED"
+    if meta.get("failed"):
+        return "FAILED"
+    counts = meta.get("tests_after_qa_counts") or meta.get("tests_after_implement_counts")
+    if meta.get("steps", {}).get("report", {}).get("status") == "completed" and counts:
+        return "FAILED" if counts.get("failed_bool") else "OK"
+    return "INCOMPLETE"
+
+
+def _human_intervention_count(repo_root: str, run_id: str, metrics: dict) -> int:
+    responses = runstore.list_indexed_files(repo_root, run_id, "human_response", ".md")
+    return (
+        int(metrics.get("human_required_count", 0) or 0)
+        + int(metrics.get("external_change_detected_count", 0) or 0)
+        + len(responses)
+    )
+
+
+def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> RunMetrics:
+    meta = runstore.load_metadata(repo_root, run_id)
+    metrics = meta.get("metrics", {}) or {}
+    notes: list[str] = []
+
+    by_call = metrics.get("token_usage_by_call")
+    token_source = "unavailable"
+    records: list[dict] = []
+    if by_call:
+        records = list(by_call)
+        token_source = "metadata"
+    elif allow_log_scan:
+        records = scan_invoke_logs(repo_root, run_id)
+        if records:
+            token_source = "invoke_log"
+
+    token_values: dict[str, Any] = {}
+    for key in TOKEN_FIELDS:
+        value, note = _sum_or_unknown(records, key)
+        token_values[key] = value
+        if note:
+            notes.append(note)
+
+    cost, cost_note = _sum_or_unknown(records, "cost_usd")
+    if cost_note:
+        notes.append(cost_note)
+
+    # Pure sum of the three prompt-side buckets: the cache-neutral amount of
+    # input the model actually had to be given. No price weighting is applied
+    # -- weights would be an assumption, and cost is reported separately from
+    # the CLI's own measured figure.
+    parts = [token_values["input_tokens"], token_values["cache_creation_input_tokens"], token_values["cache_read_input_tokens"]]
+    uncached_equivalent = sum(parts) if all(p != UNKNOWN for p in parts) else UNKNOWN
+
+    role_counts: dict[str, int] = {}
+    for record in records:
+        role_counts[record.get("role", "other")] = role_counts.get(record.get("role", "other"), 0) + 1
+    per_role_known = bool(records)
+
+    counts = meta.get("tests_after_qa_counts") or meta.get("tests_after_implement_counts") or {}
+    tests_passed = counts.get("passed") if counts.get("passed") is not None else UNKNOWN
+    tests_failed = counts.get("failed") if counts.get("failed") is not None else UNKNOWN
+    if counts and counts.get("total") is None:
+        notes.append(f"test counts unparsed; exit_code={counts.get('exit_code')}")
+
+    values = {
+        "run_id": run_id,
+        "mode": meta.get("mode", "baseline"),
+        "executor": meta.get("executor") or UNKNOWN,
+        "preflight_risk": meta.get("preflight_risk") or UNKNOWN,
+        "fast_path_fallback": bool(meta.get("fast_path_fallback", False)),
+        "ai_invocation_total": metrics.get("ai_invocation_count", UNKNOWN),
+        "ai_invocation_planner": role_counts.get("planner", 0) + role_counts.get("resume_planner", 0) if per_role_known else UNKNOWN,
+        "ai_invocation_implement": role_counts.get("implement", 0) if per_role_known else UNKNOWN,
+        "ai_invocation_qa": role_counts.get("qa", 0) if per_role_known else UNKNOWN,
+        "ai_invocation_other": role_counts.get("codex", 0) + role_counts.get("other", 0) if per_role_known else UNKNOWN,
+        "uncached_equivalent_input_tokens": uncached_equivalent,
+        "total_cost_usd": cost,
+        "elapsed_seconds": _elapsed_seconds(metrics),
+        "test_invocation_count": metrics.get("test_invocation_count", UNKNOWN),
+        "human_intervention_count": _human_intervention_count(repo_root, run_id, metrics),
+        "task_result": _task_result(meta),
+        "tests_passed": tests_passed,
+        "tests_failed": tests_failed,
+        "changed_file_count": metrics.get("changed_file_count", UNKNOWN),
+        "token_source": token_source,
+        "notes": "; ".join(notes) if notes else "",
+        **token_values,
+    }
+    return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})
+
+
+def collect_runs(repo_root: str, run_ids: Optional[list[str]] = None, *, allow_log_scan: bool = True) -> list[RunMetrics]:
+    ids = run_ids if run_ids is not None else runstore.list_runs(repo_root)
+    rows = []
+    for run_id in ids:
+        try:
+            rows.append(collect_run(repo_root, run_id, allow_log_scan=allow_log_scan))
+        except (FileNotFoundError, json.JSONDecodeError):
+            continue
+    return rows
+
+
+def diff_rows(a: RunMetrics, b: RunMetrics) -> dict:
+    """Field-by-field A vs B. Any field that is UNKNOWN on either side
+    yields UNKNOWN delta/ratio rather than treating the missing side as 0."""
+    result = {}
+    for field in FIELDS:
+        av, bv = a.get(field), b.get(field)
+        entry: dict[str, Any] = {"a": av, "b": bv, "delta": UNKNOWN, "ratio": UNKNOWN}
+        if isinstance(av, (int, float)) and isinstance(bv, (int, float)) and not isinstance(av, bool) and not isinstance(bv, bool):
+            entry["delta"] = round(bv - av, 6)
+            entry["ratio"] = round(bv / av, 6) if av else UNKNOWN
+        result[field] = entry
+    return result
+
+
+def render_table(rows: list[RunMetrics], *, fmt: str = "md") -> str:
+    if fmt == "json":
+        return json.dumps([r.values for r in rows], ensure_ascii=False, indent=2, sort_keys=True)
+
+    def cell(value: Any) -> str:
+        if value is None:
+            return UNKNOWN
+        if value == "":
+            # An empty `notes` means "nothing to flag", which is real
+            # information -- not a missing measurement. Only None is unknown.
+            return "-"
+        return str(value)
+
+    if fmt == "tsv":
+        lines = ["\t".join(FIELDS)]
+        lines += ["\t".join(cell(r.get(f)) for f in FIELDS) for r in rows]
+        return "\n".join(lines)
+
+    # Markdown: transposed (fields as rows) because there are many fields and
+    # usually only a couple of runs being compared.
+    header = "| field | " + " | ".join(r.run_id for r in rows) + " |"
+    sep = "|---|" + "---|" * len(rows)
+    lines = [header, sep]
+    for field in FIELDS:
+        lines.append(f"| {field} | " + " | ".join(cell(r.get(field)) for r in rows) + " |")
+    return "\n".join(lines)

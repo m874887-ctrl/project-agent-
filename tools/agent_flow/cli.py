@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
 import time
 from typing import Optional
 
-from . import classify, clipboard, config as config_mod, fingerprint, gitutil, lock, packet, runstore, status_sync, templates
+from . import (
+    classify, clipboard, config as config_mod, fingerprint, gitutil, lock,
+    metrics as metrics_mod, packet, preflight, runstore, status_sync, templates,
+)
 from .logging_util import run_logged
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -371,6 +375,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_new(args: argparse.Namespace) -> int:
     repo_root = find_repo_root()
+    config = _load_config(repo_root)
     raw_text = _read_text_source(
         inline=getattr(args, "request", None), file_path=args.file,
         use_clipboard=args.clipboard, label="Request Packet",
@@ -392,6 +397,17 @@ def cmd_new(args: argparse.Namespace) -> int:
     runstore.write_run_file(repo_root, run_id, "request_original.md", raw_text)
     normalized = packet.render_normalized_md(req_packet, run_id=run_id)
     runstore.write_run_file(repo_root, run_id, "request_normalized.md", normalized)
+
+    # Static triage: no AI call, purely the packet structure plus cheap local
+    # facts. Recorded on every run so risk is observable even when the fast
+    # path is disabled.
+    pf = preflight.evaluate(req_packet, repo_root=repo_root, config=config)
+    runstore.write_run_file(
+        repo_root, run_id, "preflight.json",
+        json.dumps(pf.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+    runstore.write_run_file(repo_root, run_id, "preflight.md", pf.render_md(run_id=run_id))
+
     runstore.write_run_file(
         repo_root, run_id, "baseline.md",
         templates.render_baseline_md(
@@ -407,6 +423,9 @@ def cmd_new(args: argparse.Namespace) -> int:
         request_priority=req_packet.priority,
         request_design_status=req_packet.design_status,
         request_is_structured=req_packet.is_structured,
+        preflight_risk=pf.risk,
+        preflight_signals=[s.rule_id for s in pf.signals],
+        preflight_fast_path_eligible=pf.fast_path_eligible,
         start_branch=branch, start_head=head,
         baseline_status_short=status_short, baseline_diff_stat=diff_stat,
         metrics={
@@ -416,6 +435,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             "human_required_count": 0,
             "context_files": [],
             "token_usage": "unknown",
+            "preflight_risk": pf.risk,
         },
     )
     initial_snapshot = _snapshot(repo_root, run_id)
@@ -596,12 +616,20 @@ def cmd_implement(args: argparse.Namespace) -> int:
 
     config = _load_config(repo_root)
     profile = _resolve_profile(args, config)
-    plan_filename = runstore.latest_plan_filename(repo_root, run_id)
-    plan_text = runstore.read_run_file(repo_root, run_id, plan_filename) or ""
-    plan_sections = templates.extract_markdown_sections(plan_text)
     request_text = meta.get("request_normalized_text") or meta["request"]
     test_cmd_str = config["commands"]["test"]
-    runstore.append_metric_list(repo_root, run_id, "context_files", plan_filename, "request_normalized.md")
+    fast_mode = meta.get("mode") == "fast"
+
+    if fast_mode:
+        # No planner ran, so there is no plan file to read; the constraints
+        # come from the Request Packet instead.
+        plan_sections = {}
+        runstore.append_metric_list(repo_root, run_id, "context_files", "request_normalized.md", "preflight.md")
+    else:
+        plan_filename = runstore.latest_plan_filename(repo_root, run_id)
+        plan_text = runstore.read_run_file(repo_root, run_id, plan_filename) or ""
+        plan_sections = templates.extract_markdown_sections(plan_text)
+        runstore.append_metric_list(repo_root, run_id, "context_files", plan_filename, "request_normalized.md")
 
     halt = _idle_drift_check(repo_root, run_id, config, meta, "implement")
     if halt is not None:
@@ -651,10 +679,20 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 )
                 runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
         else:  # CLAUDE
-            claude_prompt = templates.render_claude_implement_prompt(
-                run_id=run_id, request_text=request_text, plan_sections=plan_sections,
-                repo_root=repo_root, run_dir_rel=run_dir_rel, test_command=test_cmd_str,
-            )
+            if fast_mode:
+                req = packet.parse_request_packet(
+                    runstore.read_run_file(repo_root, run_id, "request_original.md") or ""
+                )
+                claude_prompt = templates.render_claude_fast_implement_prompt(
+                    run_id=run_id, request_text=request_text,
+                    packet_fields={"requirements": req.requirements, "do_not_change": req.do_not_change},
+                    repo_root=repo_root, run_dir_rel=run_dir_rel, test_command=test_cmd_str,
+                )
+            else:
+                claude_prompt = templates.render_claude_implement_prompt(
+                    run_id=run_id, request_text=request_text, plan_sections=plan_sections,
+                    repo_root=repo_root, run_dir_rel=run_dir_rel, test_command=test_cmd_str,
+                )
             runstore.write_run_file(repo_root, run_id, "claude_implement_prompt.md", claude_prompt)
 
             if args.dry_run:
@@ -957,6 +995,9 @@ def cmd_report(args: argparse.Namespace) -> int:
     runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
     runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
 
+    # Persist the status the report itself concluded, so metrics reads a
+    # recorded fact instead of re-deriving it from scattered flags.
+    runstore.update_metadata(repo_root, run_id, final_status=status)
     runstore.mark_step(repo_root, run_id, "report", "completed")
     runstore.set_metric(repo_root, run_id, "end_time", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
     runstore.set_metric(repo_root, run_id, "changed_file_count", len(changed_files_list))
@@ -1105,6 +1146,54 @@ def _accept_baseline(repo_root: str, run_id: str, meta: dict) -> int:
 # lock-status / unlock
 # ---------------------------------------------------------------------------
 
+def cmd_metrics(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    allow_log_scan = not args.no_log_scan
+
+    if args.compare:
+        run_a, run_b = args.compare
+        row_a = metrics_mod.collect_run(repo_root, run_a, allow_log_scan=allow_log_scan)
+        row_b = metrics_mod.collect_run(repo_root, run_b, allow_log_scan=allow_log_scan)
+        _print(metrics_mod.render_table([row_a, row_b], fmt=args.format))
+        if args.format == "md":
+            _print("")
+            _print("## 差分 (B - A)")
+            _print("| field | A | B | delta | ratio |")
+            _print("|---|---|---|---|---|")
+            for field, entry in metrics_mod.diff_rows(row_a, row_b).items():
+                if entry["delta"] == metrics_mod.UNKNOWN and entry["a"] == entry["b"]:
+                    continue
+                _print(f"| {field} | {entry['a']} | {entry['b']} | {entry['delta']} | {entry['ratio']} |")
+        return 0
+
+    run_ids = args.run if args.run else (None if args.all else [runstore.resolve_run(repo_root, None)])
+    rows = metrics_mod.collect_runs(repo_root, run_ids, allow_log_scan=allow_log_scan)
+    if not rows:
+        _print("対象のrunがありません。")
+        return 1
+    _print(metrics_mod.render_table(rows, fmt=args.format))
+    return 0
+
+
+def cmd_experiment(args: argparse.Namespace) -> int:
+    from . import ab_compare
+    cooldown = args.cooldown_seconds
+    if cooldown is None:
+        cooldown = ab_compare.DEFAULT_COOLDOWN_SECONDS
+    session = ab_compare.run_experiment(
+        baseline_repo=os.path.abspath(args.baseline_repo),
+        request_file=os.path.abspath(args.request_file),
+        out_dir=os.path.abspath(args.out),
+        repeats=args.repeats, order=args.order,
+        cooldown_seconds=cooldown, model=args.model,
+        cleanup=args.cleanup, dry_run=args.dry_run, printer=_print,
+    )
+    _print(f"結果: {session}")
+    if args.dry_run:
+        _print("（--dry-run のため実際のAI呼び出しは行っていません）")
+    return 0
+
+
 def cmd_selftest(args: argparse.Namespace) -> int:
     tools_dir = os.path.dirname(os.path.abspath(__file__)) + "/.."
     import subprocess as _subprocess
@@ -1150,6 +1239,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
     run_id = runstore.get_current(repo_root)
 
+    config = _load_config(repo_root)
+    mode = _resolve_run_mode(repo_root, run_id, args, config)
+    if mode == "fast":
+        return _run_fast_path(repo_root, run_id, args, config, profile)
+
     plan_ns = argparse.Namespace(run=run_id, dry_run=args.dry_run, model=args.model, profile=profile)
     rc = cmd_plan(plan_ns)
     if rc != 0:
@@ -1164,7 +1258,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         _print(f"--stop-after-plan のため停止します。続きは `agent-flow implement --run {run_id}` から。")
         return 0
 
-    if not args.auto:
+    # A HIGH static-risk request always faces a human before code is written,
+    # even under --auto: the categories that produce HIGH are exactly the ones
+    # where a local test run cannot be the only safety net.
+    if mode == "high_gate":
+        _print("preflightがHIGHと判定しました。--auto指定でも実装前に確認が必要です。")
+        _print(f"  詳細: {_run_dir_rel(run_id)}/preflight.md")
+        if not sys.stdin.isatty():
+            _print("非対話環境のため停止します。内容を確認後、`agent-flow implement --run "
+                   f"{run_id}` で個別に再開してください。")
+            return 0
+        answer = input("HIGH risk と判定されています。実装へ進みますか？ [y/N] ").strip().lower()
+        if answer != "y":
+            _print("中断しました。")
+            return 0
+    elif not args.auto:
         if not sys.stdin.isatty():
             _print("非対話環境で --auto が指定されていません。安全のため停止します。")
             _print(f"確認後 `agent-flow implement --run {run_id}` から再開してください。")
@@ -1183,9 +1291,189 @@ def cmd_run(args: argparse.Namespace) -> int:
     if rc != 0:
         return rc
 
-    config = _load_config(repo_root)
+    rc = _auto_fix_loop(repo_root, run_id, args, config, profile)
+    if rc != 0:
+        return rc
+
+    report_ns = argparse.Namespace(run=run_id)
+    return cmd_report(report_ns)
+
+
+FAILED_EXIT_CODE = 5
+FAST_PATH_REFUSED_EXIT_CODE = 6
+
+
+def _resolve_run_mode(repo_root: str, run_id: str, args: argparse.Namespace, config: dict) -> str:
+    """Decide between "fast", "baseline" and "high_gate".
+
+    Safety property worth stating plainly: `--mode fast` cannot *grant* the
+    fast path. It can only express a preference that is honoured when static
+    preflight already said LOW. A flag may narrow what runs automatically;
+    it may never widen it.
+    """
+    meta = runstore.load_metadata(repo_root, run_id)
+    risk = meta.get("preflight_risk")
+    setting = (config.get("workflow", {}) or {}).get("fast_path", "off")
+    explicit = getattr(args, "mode", None)
+
+    if explicit == "baseline":
+        return "high_gate" if risk == preflight.RISK_HIGH else "baseline"
+    if explicit == "fast":
+        if risk != preflight.RISK_LOW:
+            raise SystemExit(
+                f"--mode fast は preflight が LOW のときのみ使用できます（現在: {risk}）。\n"
+                f"  詳細: {_run_dir_rel(run_id)}/preflight.md"
+            )
+        return "fast"
+    if risk == preflight.RISK_HIGH:
+        return "high_gate"
+    if risk == preflight.RISK_LOW and setting in ("auto", "force"):
+        return "fast"
+    return "baseline"
+
+
+def _run_fast_path(
+    repo_root: str, run_id: str, args: argparse.Namespace, config: dict, profile: Optional[str],
+) -> int:
+    """Request -> implement -> test -> report, with no planner and no AI QA.
+
+    Implementation still goes through cmd_implement, so every stop condition
+    it enforces (lock, idle/active drift, reverted changes, test failure)
+    applies unchanged. Nothing about the safety envelope is re-implemented
+    here -- only the phases around it are skipped.
+    """
+    run_dir_rel = _run_dir_rel(run_id)
+
+    # Re-evaluate rather than trusting the recorded verdict: metadata could
+    # have been edited, or the config could have changed since `new`.
+    req = packet.parse_request_packet(runstore.read_run_file(repo_root, run_id, "request_original.md") or "")
+    pf = preflight.evaluate(req, repo_root=repo_root, config=config)
+    if pf.risk != preflight.RISK_LOW:
+        return _fast_fallback_to_baseline(
+            repo_root, run_id, args, config, profile,
+            reason=f"preflight_reevaluated_{pf.risk}",
+        )
+
+    runstore.update_metadata(
+        repo_root, run_id, mode="fast", executor="CLAUDE",
+        executor_matched_via="static_preflight", fast_path=True, fast_path_fallback=False,
+    )
+    runstore.mark_step(repo_root, run_id, "plan", "skipped_fast_path")
+    _print(f"preflight: LOW → fast path（planner/QAを省略）。詳細: {run_dir_rel}/preflight.md")
+
+    implement_ns = argparse.Namespace(
+        run=run_id, dry_run=args.dry_run, model=args.model, profile=profile,
+        no_codex=True, claude_only=True,
+    )
+    rc = cmd_implement(implement_ns)
+
+    # Anything that is not a clean success is a stop, not a retry: these exit
+    # codes mean the working tree or another process is in a state where
+    # re-driving an AI would be unsafe or pointless.
+    if rc != 0:
+        _print(f"fast pathのimplementが成功しませんでした（exit={rc}）。fallbackせず停止します。")
+        return rc
+
+    meta = runstore.load_metadata(repo_root, run_id)
+
+    post = runstore.read_run_file(repo_root, run_id, "post_codex.md") or ""
+    if "仕様確認が必要" in post:
+        return _fast_fallback_to_baseline(
+            repo_root, run_id, args, config, profile, reason="spec_question_raised_by_implementer",
+        )
+
+    if not args.dry_run and gitutil.diff_stat(repo_root).strip() == "" and not _has_new_untracked(repo_root, run_id, meta):
+        policy = (config.get("workflow", {}) or {}).get("fast_path_on_no_change", "fallback")
+        if policy == "fallback":
+            return _fast_fallback_to_baseline(
+                repo_root, run_id, args, config, profile, reason="no_change_produced",
+            )
+        _print("fast pathで変更が生成されませんでした（fast_path_on_no_change=stop）。")
+        return FAILED_EXIT_CODE
+
+    counts = meta.get("tests_after_implement_counts")
+    if counts and counts.get("failed_bool"):
+        policy = (config.get("workflow", {}) or {}).get("fast_path_on_test_failure", "stop")
+        if policy == "fallback_to_qa":
+            _print("fast pathでテストが失敗しました。QAによる自動修正へフォールバックします。")
+            runstore.update_metadata(repo_root, run_id, fast_path_fallback=True,
+                                     fast_path_fallback_reason="test_failure_to_qa")
+            runstore.bump_metric(repo_root, run_id, "fast_path_fallback_count")
+            rc = _auto_fix_loop(repo_root, run_id, args, config, profile)
+            if rc != 0:
+                return rc
+            return cmd_report(argparse.Namespace(run=run_id))
+        _print("fast pathでテストが失敗しました（fast_path_on_test_failure=stop）。")
+        _write_failed_report(repo_root, run_id, config, meta, 0)
+        return FAILED_EXIT_CODE
+
+    runstore.mark_step(repo_root, run_id, "qa", "skipped_fast_path")
+    return cmd_report(argparse.Namespace(run=run_id))
+
+
+def _has_new_untracked(repo_root: str, run_id: str, meta: dict) -> bool:
+    """Whether implement added untracked files beyond what existed at run
+    start. A new file is a real change even when `git diff --stat` (tracked
+    only) is empty."""
+    baseline_paths = set()
+    for line in (meta.get("baseline_status_short") or "").splitlines():
+        if line.strip():
+            baseline_paths.add(line[3:].strip())
+    current = gitutil.status_paths(repo_root)
+    run_dir_prefix = _run_dir_rel(run_id)
+    new_paths = {p for p in current - baseline_paths if not p.startswith(run_dir_prefix) and p != "docs/"}
+    return bool(new_paths)
+
+
+def _fast_fallback_to_baseline(
+    repo_root: str, run_id: str, args: argparse.Namespace, config: dict,
+    profile: Optional[str], *, reason: str,
+) -> int:
+    """Hand the run back to the full workflow, starting from the planner.
+
+    A run that took this path is neither a clean A nor a clean B result; the
+    `fast_path_fallback` flag exists so comparisons can separate it out
+    rather than quietly averaging a hybrid into one of the arms.
+    """
+    runstore.update_metadata(
+        repo_root, run_id, fast_path_fallback=True, fast_path_fallback_reason=reason,
+        mode="fast_fallback",
+    )
+    runstore.bump_metric(repo_root, run_id, "fast_path_fallback_count")
+    runstore.mark_step(repo_root, run_id, "fast_path", "fallback", reason=reason)
+    _print(f"fast pathからbaseline workflowへフォールバックします（理由: {reason}）")
+
+    rc = cmd_plan(argparse.Namespace(run=run_id, dry_run=args.dry_run, model=args.model, profile=profile))
+    if rc != 0:
+        return rc
+    meta = runstore.load_metadata(repo_root, run_id)
+    if meta.get("executor") == "HUMAN_REQUIRED":
+        _print("HUMAN_REQUIRED のためここで停止します。")
+        return 2
+
+    rc = cmd_implement(argparse.Namespace(
+        run=run_id, dry_run=args.dry_run, model=args.model, profile=profile,
+        no_codex=args.no_codex, claude_only=True,
+    ))
+    if rc != 0:
+        return rc
+    rc = _auto_fix_loop(repo_root, run_id, args, config, profile)
+    if rc != 0:
+        return rc
+    return cmd_report(argparse.Namespace(run=run_id))
+
+
+def _auto_fix_loop(
+    repo_root: str, run_id: str, args: argparse.Namespace, config: dict,
+    profile: Optional[str], *, start_round: int = 1,
+) -> int:
+    """QA, then re-QA while tests still fail, up to max_auto_fix_rounds.
+
+    Shared by the normal pipeline and by the fast path's fallback so both
+    behave identically; the behaviour here is unchanged from when it was
+    inline in cmd_run (AutoFixLoopTests pins that)."""
     max_rounds = max(1, int(config.get("workflow", {}).get("max_auto_fix_rounds", 3)))
-    round_num = 1
+    round_num = start_round
     while True:
         qa_ns = argparse.Namespace(run=run_id, dry_run=args.dry_run, model=args.model, profile=profile)
         qa_ns.qa_round = round_num
@@ -1195,7 +1483,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         meta = runstore.load_metadata(repo_root, run_id)
         counts = meta.get("tests_after_qa_counts")
         if args.dry_run or not counts or not counts.get("failed_bool", False):
-            break
+            return 0
         if round_num >= max_rounds:
             _print(f"自動修正の上限（{max_rounds}回）に達してもテストが失敗しています。FAILEDとして停止します。")
             _write_failed_report(repo_root, run_id, config, meta, round_num)
@@ -1203,12 +1491,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         failed_desc = counts.get("failed") if counts.get("failed") is not None else f"exit_code={counts.get('exit_code')}"
         _print(f"テストが失敗しています（{failed_desc}）。自動修正ラウンド {round_num + 1} へ進みます。")
         round_num += 1
-
-    report_ns = argparse.Namespace(run=run_id)
-    return cmd_report(report_ns)
-
-
-FAILED_EXIT_CODE = 5
 
 
 def _write_failed_report(repo_root: str, run_id: str, config: dict, meta: dict, rounds_used: int) -> None:
@@ -1290,6 +1572,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_resume.set_defaults(func=cmd_resume)
 
+    p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
+    p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")
+    p_metrics.add_argument("--all", action="store_true", help="全runを対象にする")
+    p_metrics.add_argument("--compare", nargs=2, metavar=("RUN_A", "RUN_B"), default=None)
+    p_metrics.add_argument("--format", choices=["md", "tsv", "json"], default="md")
+    p_metrics.add_argument("--no-log-scan", action="store_true", help="invokeログからのトークン復元を行わない")
+    p_metrics.set_defaults(func=cmd_metrics)
+
+    p_experiment = sub.add_parser("experiment", help="A/B比較実験（baseline workflow vs fast path）")
+    exp_sub = p_experiment.add_subparsers(dest="experiment_cmd", required=True)
+    p_ab = exp_sub.add_parser("ab", help="同一Request・同一baselineでA/Bを逐次実行する")
+    p_ab.add_argument("--baseline-repo", required=True, help="実験用のcleanなgitリポジトリ")
+    p_ab.add_argument("--request-file", required=True, help="Request Packetファイル")
+    p_ab.add_argument("--out", default="./ab_results", help="結果の出力先ディレクトリ")
+    p_ab.add_argument("--repeats", type=int, default=1, help="A/Bを何セット実行するか")
+    p_ab.add_argument("--order", choices=["alternate", "fixed"], default="alternate")
+    p_ab.add_argument("--cooldown-seconds", type=int, default=None,
+                      help="arm間の待機秒数（既定330秒。prompt cacheの緩和用）")
+    p_ab.add_argument("--model", default=None)
+    p_ab.add_argument("--cleanup", action="store_true", help="終了後にworktreeを削除する（--forceは使いません）")
+    p_ab.add_argument("--dry-run", action="store_true", help="AIを呼ばず、実行計画とコマンドのみ表示")
+    p_ab.set_defaults(func=cmd_experiment)
+
     sub.add_parser("selftest", help="オーケストレーター自身のテストを実行").set_defaults(func=cmd_selftest)
 
     sub.add_parser("lock-status", help="ロック状態を表示").set_defaults(func=cmd_lock_status)
@@ -1308,6 +1613,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--claude", action="store_true", help="--claude-onlyと同義（Claude単独フロー）")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--model", default=None)
+    p_run.add_argument(
+        "--mode", choices=["auto", "baseline", "fast"], default=None,
+        help="auto=preflight判定に従う / baseline=常に通常workflow / fast=LOW時のみfast path（LOW以外は拒否）",
+    )
     p_run.set_defaults(func=cmd_run)
 
     return parser

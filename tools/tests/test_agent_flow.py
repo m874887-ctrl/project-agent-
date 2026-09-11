@@ -22,6 +22,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import io
+import json
 
 from agent_flow import classify, cli, clipboard, config as config_mod, gitutil, lock, logging_util, packet, runstore, templates  # noqa: E402
 from agents import claude_adapter, codex_adapter  # noqa: E402
@@ -1009,6 +1010,580 @@ class TestCountParsingTests(unittest.TestCase):
         self.assertFalse(counts_ok["failed_bool"])
         self.assertIsNone(counts_fail["total"])
         self.assertTrue(counts_fail["failed_bool"], "an unparseable but nonzero-exit test run must never be treated as passing")
+
+
+from agent_flow import metrics as metrics_mod, preflight  # noqa: E402
+
+LOW_RISK_PACKET = """--- AGENT-FLOW REQUEST ---
+title: add-subtract-function
+priority: low
+
+goal:
+既存のadd()を壊さずsubtract()を追加する。
+
+requirements:
+- subtract(a, b)を追加
+- unittestを追加
+
+do_not_change:
+- add()の既存挙動
+
+design_status:
+confirmed
+--- END AGENT-FLOW REQUEST ---
+"""
+
+
+def make_preflight_repo(*, fast_path="off", test_cmd="true", with_rules=True) -> str:
+    """Fixture whose config and spec file let a well-formed request reach LOW."""
+    path = make_fixture_repo()
+    if with_rules:
+        with open(os.path.join(path, "RULES.md"), "w", encoding="utf-8") as f:
+            f.write("# rules\n")
+    import json as _json
+    with open(os.path.join(path, ".agent-flow.json"), "w", encoding="utf-8") as f:
+        _json.dump({
+            "commands": {"test": test_cmd},
+            "context": {"rules": ["RULES.md"]},
+            "workflow": {"fast_path": fast_path},
+        }, f)
+    return path
+
+
+class StaticPreflightTests(unittest.TestCase):
+    """LLMを呼ばない静的リスク判定"""
+
+    def setUp(self):
+        self.repo = make_preflight_repo()
+        self.config = config_mod.load_config(self.repo)
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _risk(self, text):
+        return preflight.evaluate(packet.parse_request_packet(text), repo_root=self.repo, config=self.config)
+
+    def test_well_formed_request_reaches_low(self):
+        result = self._risk(LOW_RISK_PACKET)
+        self.assertEqual(result.risk, preflight.RISK_LOW)
+        self.assertTrue(result.fast_path_eligible)
+        self.assertEqual(result.signals, ())
+
+    def test_design_status_not_confirmed_blocks_low(self):
+        result = self._risk(LOW_RISK_PACKET.replace("confirmed", "draft"))
+        self.assertEqual(result.risk, preflight.RISK_MEDIUM)
+        self.assertIn("R01_design_status", [s.rule_id for s in result.signals])
+
+    def test_vague_or_empty_do_not_change_blocks_low(self):
+        vague = self._risk(LOW_RISK_PACKET.replace("- add()の既存挙動", "- なし"))
+        self.assertEqual(vague.risk, preflight.RISK_MEDIUM)
+        removed = LOW_RISK_PACKET.replace("do_not_change:\n- add()の既存挙動\n\n", "")
+        self.assertNotEqual(self._risk(removed).risk, preflight.RISK_LOW)
+
+    def test_freeform_request_never_reaches_low(self):
+        result = self._risk("subtract を追加してください")
+        self.assertNotEqual(result.risk, preflight.RISK_LOW)
+        self.assertIn("R03_unstructured", [s.rule_id for s in result.signals])
+
+    def test_public_behavior_change_is_high(self):
+        result = self._risk(LOW_RISK_PACKET.replace("unittestを追加", "公開APIのシグネチャを変更"))
+        self.assertEqual(result.risk, preflight.RISK_HIGH)
+
+    def test_state_model_change_is_high(self):
+        result = self._risk(LOW_RISK_PACKET.replace("unittestを追加", "セーブデータのマイグレーションを追加"))
+        self.assertEqual(result.risk, preflight.RISK_HIGH)
+
+    def test_security_sensitive_is_high(self):
+        result = self._risk(LOW_RISK_PACKET.replace("unittestを追加", "認証tokenの検証を追加"))
+        self.assertEqual(result.risk, preflight.RISK_HIGH)
+
+    def test_orchestrator_self_modification_is_high(self):
+        result = self._risk(LOW_RISK_PACKET.replace("- subtract(a, b)を追加", "- tools/agent_flow/cli.py を変更"))
+        self.assertEqual(result.risk, preflight.RISK_HIGH)
+
+    def test_missing_test_command_is_high(self):
+        repo = make_preflight_repo(test_cmd="")
+        try:
+            cfg = config_mod.load_config(repo)
+            result = preflight.evaluate(packet.parse_request_packet(LOW_RISK_PACKET), repo_root=repo, config=cfg)
+            self.assertEqual(result.risk, preflight.RISK_HIGH)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_unrunnable_test_command_is_high(self):
+        repo = make_preflight_repo(test_cmd="this-binary-does-not-exist-xyz --run")
+        try:
+            cfg = config_mod.load_config(repo)
+            result = preflight.evaluate(packet.parse_request_packet(LOW_RISK_PACKET), repo_root=repo, config=cfg)
+            self.assertEqual(result.risk, preflight.RISK_HIGH)
+            self.assertIn("R08b_test_command_missing", [s.rule_id for s in result.signals])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_missing_canonical_spec_records_unknown_and_blocks_low(self):
+        repo = make_preflight_repo(with_rules=False)
+        try:
+            cfg = config_mod.load_config(repo)
+            result = preflight.evaluate(packet.parse_request_packet(LOW_RISK_PACKET), repo_root=repo, config=cfg)
+            self.assertNotEqual(result.risk, preflight.RISK_LOW)
+            self.assertTrue(result.unknowns, "a rule that cannot be evaluated must be recorded as unknown")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_result_is_deterministic(self):
+        import json as _json
+        first = _json.dumps(self._risk(LOW_RISK_PACKET).to_dict(), sort_keys=True)
+        second = _json.dumps(self._risk(LOW_RISK_PACKET).to_dict(), sort_keys=True)
+        self.assertEqual(first, second)
+
+    def test_risk_is_monotonic_signals_only_escalate(self):
+        base = self._risk(LOW_RISK_PACKET).risk
+        escalated = self._risk(LOW_RISK_PACKET.replace("unittestを追加", "認証tokenを扱う")).risk
+        self.assertEqual(base, preflight.RISK_LOW)
+        self.assertEqual(escalated, preflight.RISK_HIGH)
+        # Adding a risky phrase must never make a request look safer.
+        self.assertGreaterEqual(preflight._ORDER[escalated], preflight._ORDER[base])
+
+    def test_evaluate_runs_without_any_ai_adapter(self):
+        original_claude, original_codex = claude_adapter.invoke, codex_adapter.invoke
+
+        def boom(*args, **kwargs):
+            raise AssertionError("preflight must never invoke an AI adapter")
+
+        claude_adapter.invoke = boom
+        codex_adapter.invoke = boom
+        try:
+            self.assertEqual(self._risk(LOW_RISK_PACKET).risk, preflight.RISK_LOW)
+        finally:
+            claude_adapter.invoke = original_claude
+            codex_adapter.invoke = original_codex
+
+    def test_preflight_source_does_not_import_ai_adapters(self):
+        """Checks real imports, not prose: the module docstring legitimately
+        names the adapters while explaining why it must not import them."""
+        import ast
+        with open(preflight.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        imported: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported += [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imported.append(node.module or "")
+                imported += [f"{node.module or ''}.{alias.name}" for alias in node.names]
+        joined = " ".join(imported)
+        for forbidden in ("claude_adapter", "codex_adapter", "subprocess"):
+            self.assertNotIn(forbidden, joined, f"preflight.py must not import {forbidden}")
+
+
+class FastPathTests(unittest.TestCase):
+    """LOW risk fast path: planner/QAの省略と、安全条件の維持"""
+
+    def setUp(self):
+        self.original_invoke = claude_adapter.invoke
+        self.calls: list = []
+
+    def tearDown(self):
+        claude_adapter.invoke = self.original_invoke
+
+    def _install_fake(self, *, implement_body=None, post_body="実行者: CLAUDE\n実装しました。\n"):
+        calls = self.calls
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None,
+                         profile="manual", config=None):
+            calls.append(role)
+            run_id = runstore.get_current(repo_root)
+            if role == "planner":
+                runstore.write_run_file(repo_root, run_id, "claude_plan.md",
+                                        "# plan\n## 要求の解釈\nテスト\n## 推奨executor\nCLAUDE\n")
+            elif role == "implement":
+                if implement_body is not None:
+                    implement_body(repo_root)
+                else:
+                    with open(os.path.join(repo_root, "app.py"), "a", encoding="utf-8") as f:
+                        f.write("\ndef subtract(a, b):\n    return a - b\n")
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", post_body)
+            elif role == "qa":
+                if runstore.read_run_file(repo_root, run_id, "claude_qa.md") is None:
+                    suffix = ""
+                else:
+                    n = 2
+                    while runstore.read_run_file(repo_root, run_id, f"claude_qa_{n:03d}.md") is not None:
+                        n += 1
+                    suffix = f"_{n:03d}"
+                runstore.write_run_file(repo_root, run_id, f"claude_qa{suffix}.md", "# QA\n問題なし\n")
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+
+    def _run(self, repo, *, mode=None, dry_run=False):
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write(LOW_RISK_PACKET)
+            return cli.cmd_run(argparse.Namespace(
+                request=None, file="req.md", clipboard=False, auto=True, stop_after_plan=False,
+                no_codex=False, claude_only=False, claude=True, dry_run=dry_run, model=None, mode=mode,
+            ))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_default_config_keeps_the_original_three_phase_pipeline(self):
+        repo = make_preflight_repo(fast_path="off")
+        self._install_fake()
+        try:
+            rc = self._run(repo)
+            self.assertEqual(rc, 0)
+            # Regression guard: without opting in, behaviour is unchanged.
+            self.assertEqual(self.calls, ["planner", "implement", "qa"])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_low_risk_with_fast_path_enabled_skips_planner_and_qa(self):
+        repo = make_preflight_repo(fast_path="auto")
+        self._install_fake()
+        try:
+            rc = self._run(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.calls, ["implement"])
+            self.assertEqual(meta["mode"], "fast")
+            self.assertEqual(meta["steps"]["plan"]["status"], "skipped_fast_path")
+            self.assertEqual(meta["steps"]["qa"]["status"], "skipped_fast_path")
+            self.assertIsNone(runstore.read_run_file(repo, run_id, "claude_plan.md"))
+            self.assertIsNone(runstore.read_run_file(repo, run_id, "claude_qa.md"))
+            self.assertIsNotNone(runstore.read_run_file(repo, run_id, "final_report.md"))
+            self.assertIsNotNone(runstore.read_run_file(repo, run_id, "chatgpt_review_packet.md"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_medium_risk_uses_baseline_even_when_fast_path_enabled(self):
+        repo = make_preflight_repo(fast_path="auto", with_rules=False)  # missing spec -> unknown -> MEDIUM
+        self._install_fake()
+        try:
+            rc = self._run(repo)
+            self.assertEqual(rc, 0)
+            self.assertIn("planner", self.calls)
+            self.assertIn("qa", self.calls)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_mode_fast_cannot_override_a_non_low_verdict(self):
+        repo = make_preflight_repo(fast_path="off", with_rules=False)
+        self._install_fake()
+        try:
+            with self.assertRaises(SystemExit):
+                self._run(repo, mode="fast")
+            self.assertEqual(self.calls, [], "no AI call may happen when the fast path is refused")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_fast_path_stops_on_test_failure_by_default(self):
+        repo = make_preflight_repo(fast_path="auto", test_cmd="false")
+        self._install_fake()
+        try:
+            rc = self._run(repo)
+            self.assertEqual(rc, cli.FAILED_EXIT_CODE)
+            self.assertEqual(self.calls, ["implement"], "default policy must not silently escalate to QA")
+            run_id = runstore.get_current(repo)
+            self.assertIn("FAILED", runstore.read_run_file(repo, run_id, "chatgpt_review_packet.md"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_fast_path_can_fall_back_to_qa_on_test_failure_when_configured(self):
+        repo = make_preflight_repo(fast_path="auto", test_cmd="false")
+        import json as _json
+        with open(os.path.join(repo, ".agent-flow.json"), encoding="utf-8") as f:
+            cfg = _json.load(f)
+        cfg["workflow"]["fast_path_on_test_failure"] = "fallback_to_qa"
+        cfg["workflow"]["max_auto_fix_rounds"] = 1
+        with open(os.path.join(repo, ".agent-flow.json"), "w", encoding="utf-8") as f:
+            _json.dump(cfg, f)
+        self._install_fake()
+        try:
+            rc = self._run(repo)
+            self.assertIn("qa", self.calls)
+            meta = runstore.load_metadata(repo, runstore.get_current(repo))
+            self.assertTrue(meta["fast_path_fallback"])
+            self.assertEqual(rc, cli.FAILED_EXIT_CODE)  # still failing after the allowed round
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_fast_path_falls_back_when_implementer_raises_a_spec_question(self):
+        repo = make_preflight_repo(fast_path="auto")
+        self._install_fake(post_body="実行者: CLAUDE\n\n## 仕様確認が必要\nどちらの挙動が正ですか？\n")
+        try:
+            rc = self._run(repo)
+            self.assertEqual(rc, 0)
+            self.assertIn("planner", self.calls, "a spec question must hand the run back to the planner")
+            meta = runstore.load_metadata(repo, runstore.get_current(repo))
+            self.assertTrue(meta["fast_path_fallback"])
+            self.assertEqual(meta["fast_path_fallback_reason"], "spec_question_raised_by_implementer")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_fast_path_falls_back_when_no_change_is_produced(self):
+        repo = make_preflight_repo(fast_path="auto")
+        self._install_fake(implement_body=lambda repo_root: None)
+        try:
+            rc = self._run(repo)
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(repo, runstore.get_current(repo))
+            self.assertTrue(meta["fast_path_fallback"])
+            self.assertEqual(meta["fast_path_fallback_reason"], "no_change_produced")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_fast_path_halts_on_external_change_without_falling_back(self):
+        repo = make_preflight_repo(fast_path="auto")
+        self._install_fake()
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write(LOW_RISK_PACKET)
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=None, file="req.md", clipboard=False)), 0)
+            run_id = runstore.get_current(repo)
+            # An unrelated process edits the tree between `new` and `implement`.
+            with open(os.path.join(repo, "app.py"), "a", encoding="utf-8") as f:
+                f.write("# edited by an unrelated process\n")
+            config = config_mod.load_config(repo)
+            rc = cli._run_fast_path(repo, run_id, argparse.Namespace(
+                dry_run=False, model=None, no_codex=False), config, "manual")
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, cli.EXTERNAL_CHANGE_EXIT_CODE)
+        self.assertNotIn("planner", self.calls, "external change must stop, not fall back into more AI calls")
+        shutil.rmtree(repo, ignore_errors=True)
+
+    def test_fast_implement_prompt_carries_every_do_not_change_item_verbatim(self):
+        prompt = templates.render_claude_fast_implement_prompt(
+            run_id="r1", request_text="x",
+            packet_fields={"requirements": ["subtract(a, b)を追加"], "do_not_change": ["add()の既存挙動", "既存のテスト"]},
+            repo_root=tempfile.gettempdir(), run_dir_rel="docs/agent_runs/r1",
+            test_command="pytest -q",
+        )
+        self.assertIn("add()の既存挙動", prompt)
+        self.assertIn("既存のテスト", prompt)
+        self.assertIn("pytest -q", prompt)
+        self.assertIn("仕様確認が必要", prompt)
+        self.assertIn("計画フェーズ", prompt)
+
+    def test_fast_path_dry_run_invokes_no_adapter(self):
+        repo = make_preflight_repo(fast_path="auto")
+        original = claude_adapter.invoke
+
+        def boom(*args, **kwargs):
+            raise AssertionError("dry-run must not invoke the adapter")
+
+        claude_adapter.invoke = boom
+        try:
+            rc = self._run(repo, dry_run=True)
+            self.assertEqual(rc, 0)
+        finally:
+            claude_adapter.invoke = original
+            shutil.rmtree(repo, ignore_errors=True)
+
+
+class MetricsCollectionTests(unittest.TestCase):
+    """metrics: 実測値のみを扱い、欠測をunknownとして保つ"""
+
+    def setUp(self):
+        self.repo = make_fixture_repo()
+        self.run_id = runstore.create_run(self.repo, "metrics確認")
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _write_meta(self, **fields):
+        meta = runstore.load_metadata(self.repo, self.run_id)
+        meta.update(fields)
+        runstore.save_metadata(self.repo, self.run_id, meta)
+
+    def test_full_metadata_populates_every_field(self):
+        self._write_meta(
+            executor="CLAUDE", final_status="OK",
+            tests_after_qa_counts={"total": 2, "passed": 2, "failed": 0, "failed_bool": False, "exit_code": 0},
+            metrics={
+                "start_time": "2026-09-11T02:06:58+0900", "end_time": "2026-09-11T02:08:54+0900",
+                "ai_invocation_count": 3, "test_invocation_count": 2, "human_required_count": 0,
+                "changed_file_count": 3,
+                "token_usage_by_call": [
+                    {"role": "planner", "cost_usd": 0.1, "input_tokens": 8, "output_tokens": 100,
+                     "cache_read_input_tokens": 10, "cache_creation_input_tokens": 5},
+                    {"role": "implement", "cost_usd": 0.2, "input_tokens": 10, "output_tokens": 200,
+                     "cache_read_input_tokens": 20, "cache_creation_input_tokens": 6},
+                ],
+            },
+        )
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("input_tokens"), 18)
+        self.assertEqual(row.get("uncached_equivalent_input_tokens"), 18 + 11 + 30)
+        self.assertAlmostEqual(row.get("total_cost_usd"), 0.3)
+        self.assertEqual(row.get("elapsed_seconds"), 116.0)
+        self.assertEqual(row.get("ai_invocation_planner"), 1)
+        self.assertEqual(row.get("task_result"), "OK")
+        self.assertEqual(row.get("token_source"), "metadata")
+
+    def test_tokens_are_recovered_from_invoke_logs_when_metadata_lacks_them(self):
+        payload = {"total_cost_usd": 0.25, "usage": {"input_tokens": 8, "output_tokens": 1928,
+                                                      "cache_read_input_tokens": 100, "cache_creation_input_tokens": 50}}
+        import json as _json
+        log = ("$ claude -p\ncwd: /x\nexit_code: 0\n\n--- stdout ---\n"
+               + _json.dumps(payload) + "\n--- stderr ---\n\n")
+        runstore.write_run_file(self.repo, self.run_id, "claude_implement_invoke.log", log)
+        self._write_meta(metrics={"token_usage": "unknown", "start_time": "2026-09-11T02:00:00+0900"})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("token_source"), "invoke_log")
+        self.assertEqual(row.get("output_tokens"), 1928)
+        self.assertEqual(row.get("ai_invocation_implement"), 1)
+
+    def test_missing_end_time_is_unknown_not_zero(self):
+        self._write_meta(metrics={"start_time": "2026-09-11T02:00:00+0900"})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("elapsed_seconds"), metrics_mod.UNKNOWN)
+
+    def test_partial_token_reporting_is_unknown_with_a_note(self):
+        self._write_meta(metrics={"token_usage_by_call": [
+            {"role": "planner", "input_tokens": 5},
+            {"role": "implement"},  # this call reported nothing
+        ]})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("input_tokens"), metrics_mod.UNKNOWN)
+        self.assertIn("partial: 1/2", row.get("notes"))
+
+    def test_diff_rows_propagates_unknown(self):
+        self._write_meta(metrics={"ai_invocation_count": 3})
+        a = metrics_mod.collect_run(self.repo, self.run_id)
+        other = runstore.create_run(self.repo, "比較先")
+        b = metrics_mod.collect_run(self.repo, other)
+        diff = metrics_mod.diff_rows(a, b)
+        self.assertEqual(diff["input_tokens"]["delta"], metrics_mod.UNKNOWN)
+        self.assertEqual(diff["input_tokens"]["ratio"], metrics_mod.UNKNOWN)
+
+    def test_unparseable_log_yields_no_record_rather_than_zero(self):
+        runstore.write_run_file(self.repo, self.run_id, "claude_qa_invoke.log", "garbage, no stdout section")
+        self._write_meta(metrics={"token_usage": "unknown"})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("input_tokens"), metrics_mod.UNKNOWN)
+        self.assertEqual(row.get("token_source"), "unavailable")
+
+    def test_render_table_never_emits_a_blank_measurement_cell(self):
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        table = metrics_mod.render_table([row], fmt="md")
+        for line in table.splitlines():
+            if line.startswith("| ") and "---" not in line:
+                self.assertNotIn("|  |", line, "an empty cell hides whether a value was measured")
+
+
+class AbHarnessTests(unittest.TestCase):
+    """A/B比較ハーネス（実AI・実worktree実行なし）"""
+
+    def setUp(self):
+        from agent_flow import ab_compare
+        self.ab = ab_compare
+
+    def test_arm_configs_differ_in_exactly_one_key(self):
+        base = {"commands": {"test": "pytest"}, "workflow": {"max_auto_fix_rounds": 3}}
+        a = self.ab.build_arm_config(base, self.ab.ARM_A)
+        b = self.ab.build_arm_config(base, self.ab.ARM_B)
+        self.assertEqual(self.ab.config_key_diff(a, b), ["workflow.fast_path"])
+        self.assertEqual(a["workflow"]["fast_path"], "off")
+        self.assertEqual(b["workflow"]["fast_path"], "auto")
+        # The rest of the configuration must survive untouched.
+        self.assertEqual(a["commands"], base["commands"])
+        self.assertEqual(b["workflow"]["max_auto_fix_rounds"], 3)
+
+    def test_alternate_order_counterbalances_position(self):
+        self.assertEqual(self.ab.plan_order(2, "alternate"), ["A", "B", "B", "A"])
+        self.assertEqual(self.ab.plan_order(1, "alternate"), ["A", "B"])
+        self.assertEqual(self.ab.plan_order(2, "fixed"), ["A", "B", "A", "B"])
+
+    def test_cache_confound_labels_absence_as_unknown_not_zero(self):
+        self.assertEqual(self.ab.classify_cache_confound({}, 330), "unknown")
+        self.assertEqual(self.ab.classify_cache_confound({"input_tokens": 5}, 330), "unknown")
+        self.assertEqual(self.ab.classify_cache_confound({"cache_read_input_tokens": 12000}, 330), "possible")
+        self.assertEqual(self.ab.classify_cache_confound({"cache_read_input_tokens": 0}, 330), "mitigated_by_cooldown")
+        self.assertEqual(self.ab.classify_cache_confound({"cache_read_input_tokens": 0}, 10), "possible")
+
+    def test_dirty_baseline_repo_is_refused(self):
+        repo = make_fixture_repo()
+        try:
+            self.assertEqual(self.ab.preconditions(repo), [])
+            with open(os.path.join(repo, "README.md"), "a", encoding="utf-8") as f:
+                f.write("uncommitted\n")
+            problems = self.ab.preconditions(repo)
+            self.assertTrue(problems)
+            self.assertIn("未コミット", problems[0])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_remove_worktree_refuses_paths_outside_its_own_temp_dir(self):
+        repo = make_fixture_repo()
+        try:
+            note = self.ab.remove_worktree(repo, "/home/someone/important-project")
+            self.assertIn("skipped", note)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_source_uses_only_safe_git_subcommands(self):
+        """Inspects the actual argv lists, not prose -- the module docstring
+        legitimately mentions --force while explaining that it is never used."""
+        import ast
+        import re as _re
+        with open(self.ab.__file__, encoding="utf-8") as f:
+            src = f.read()
+        allowed = {"rev-parse", "worktree", "status", "log", "--version"}
+        for match in _re.findall(r'\["git",\s*"([a-z-]+)"', src):
+            self.assertIn(match, allowed, f"unexpected git subcommand in ab_compare.py: {match}")
+        for match in _re.findall(r'"worktree",\s*"([a-z]+)"', src):
+            self.assertIn(match, {"add", "list", "remove"})
+
+        # Every string literal that appears inside a subprocess argv list must
+        # be free of --force, regardless of what the comments say.
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.List):
+                literals = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+                if literals and literals[0] == "git":
+                    self.assertNotIn("--force", literals, "worktree removal must never be forced")
+
+    def test_dry_run_prepares_everything_without_invoking_any_ai(self):
+        repo = make_preflight_repo(fast_path="off")
+        out = tempfile.mkdtemp(prefix="ab-out-")
+        request = os.path.join(out, "req.md")
+        with open(request, "w", encoding="utf-8") as f:
+            f.write(LOW_RISK_PACKET)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "config"], cwd=repo, check=True)
+
+        original = claude_adapter.invoke
+
+        def boom(*args, **kwargs):
+            raise AssertionError("dry-run must not invoke Claude")
+
+        claude_adapter.invoke = boom
+        printed: list = []
+        try:
+            session = self.ab.run_experiment(
+                baseline_repo=repo, request_file=request, out_dir=out,
+                repeats=1, cooldown_seconds=0, dry_run=True, printer=printed.append,
+            )
+            self.assertTrue(os.path.isdir(session))
+            with open(os.path.join(session, "env.json"), encoding="utf-8") as f:
+                env = json.load(f)
+            self.assertEqual(env["config_diff"], ["workflow.fast_path"])
+            self.assertEqual(len(env["request_sha256"]), 64)
+            comparison = open(os.path.join(session, "comparison.md"), encoding="utf-8").read()
+            self.assertIn("prompt cache", comparison)
+            self.assertIn("補正していない", comparison)
+        finally:
+            claude_adapter.invoke = original
+            shutil.rmtree(out, ignore_errors=True)
+            shutil.rmtree(repo, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -337,6 +337,67 @@ def render_claude_implement_prompt(
 """
 
 
+def render_claude_fast_implement_prompt(
+    *,
+    run_id: str,
+    request_text: str,
+    packet_fields: dict,
+    repo_root: str,
+    run_dir_rel: str,
+    test_command: str = "npm test",
+    preflight_summary: str = "",
+) -> str:
+    """Fast-path implement prompt: same job as render_claude_implement_prompt,
+    but the constraints come straight from the Request Packet because no
+    planner ran to restate them.
+
+    The wording is deliberately kept as close as possible to the normal
+    implement prompt. The only intended difference is the *source* of the
+    constraints (packet vs plan) -- if the two prompts drift apart in tone or
+    detail, an A/B comparison stops measuring "planner vs no planner" and
+    starts measuring "which prompt was written better".
+    """
+    spec_ref = spec_reference_path(repo_root)
+    do_not_change = packet_fields.get("do_not_change") or []
+    requirements = packet_fields.get("requirements") or []
+    dnc_block = "\n".join(f"- {item}" for item in do_not_change) if do_not_change else "(明示なし)"
+    req_block = "\n".join(f"- {item}" for item in requirements) if requirements else "(明示なし)"
+
+    return f"""あなたは今回、小規模な実装を直接行う担当です。
+**この作業では計画フェーズ（planner）を省略しています。**
+要求に書かれていないことは実装しないでください。
+
+# 今回の要求
+{request_text}
+
+# 参照
+- 要求の正規化版: `{run_dir_rel}/request_normalized.md`
+- 静的判定結果: `{run_dir_rel}/preflight.md`
+- 仕様正本: `{spec_ref}`
+
+# 要件
+{req_block}
+
+# 変更してはいけない部分
+{dnc_block}
+（加えて `{spec_ref}` の仕様内容そのもの、および `tools/`・`docs/agent_reports/`・
+`docs/agent_runs/` は変更しないこと）
+
+# 作業手順
+1. 上記の要件を満たす実装を行う。要求に書かれていない変更は行わない。
+2. `{test_command}` を実行し、全件成功することを確認する。
+3. `{run_dir_rel}/post_codex.md` に、実施した変更内容・変更ファイル一覧・
+   テスト結果を簡潔に書く。冒頭に「実行者: CLAUDE」と明記すること。
+
+# 制約
+- 仕様上の判断が必要になった場合は実装を止め、その旨と質問内容を
+  `{run_dir_rel}/post_codex.md` の末尾に「仕様確認が必要」として書き、
+  それ以上コードを変更しないこと。
+  （計画フェーズを省略しているため、判断に迷ったら進めずに止めてください。）
+
+{preflight_summary}"""
+
+
 # ---------------------------------------------------------------------------
 # qa: prompt fed to the Claude QA pass
 # ---------------------------------------------------------------------------

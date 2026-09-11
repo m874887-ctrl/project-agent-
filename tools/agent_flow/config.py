@@ -29,7 +29,15 @@ DEFAULT_CONFIG = {
         "latest_report": "docs/agent_reports/codex/latest.md",
     },
     "agents": {"default": "claude"},
-    "workflow": {"max_auto_fix_rounds": 3, "stop_on_external_change": True},
+    "workflow": {
+        "max_auto_fix_rounds": 3,
+        "stop_on_external_change": True,
+        # Fast path is opt-in. While "off", cmd_run behaves exactly as it did
+        # before the fast path existed -- same phases, same exit codes.
+        "fast_path": "off",                   # off | auto | force
+        "fast_path_on_test_failure": "stop",  # stop | fallback_to_qa
+        "fast_path_on_no_change": "fallback",  # fallback | stop
+    },
     "permissions": {"profile": "manual"},  # safe | manual | auto -- only overridden by explicit --auto/--profile
 }
 
