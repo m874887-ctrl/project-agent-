@@ -37,8 +37,24 @@ DEFAULT_CONFIG = {
         "fast_path": "off",                   # off | auto | force
         "fast_path_on_test_failure": "stop",  # stop | fallback_to_qa
         "fast_path_on_no_change": "fallback",  # fallback | stop
+        # Bound on Sonnet auto-fix rounds before a HIGH-risk failure becomes
+        # an ESCALATION_CANDIDATE instead of retrying forever. Distinct from
+        # max_auto_fix_rounds (the pre-existing QA auto-fix loop bound) --
+        # this one governs the escalation decision, not the loop itself.
+        "max_sonnet_fix_rounds": 2,
     },
     "permissions": {"profile": "manual"},  # safe | manual | auto -- only overridden by explicit --auto/--profile
+    # Sonnet is the default executor model for every role; Opus is only ever
+    # named as the escalation target, never invoked routinely. --model on
+    # the CLI always overrides this (see cli.py's model resolution).
+    "models": {"default": "sonnet", "escalation": "opus"},
+    "budget": {
+        # None (null in JSON) means "no cap" -- do not invent a number here.
+        "max_cost_usd_per_run": None,
+        # Escalation is opt-in and metered: at most one real Opus call per
+        # run unless a human raises this explicitly.
+        "max_opus_calls_per_run": 1,
+    },
 }
 
 VALID_PROFILES = ("safe", "manual", "auto")
@@ -84,6 +100,19 @@ def spec_reference_path(repo_root: str, config: dict) -> str:
 def test_command(config: dict) -> list[str]:
     import shlex
     return shlex.split(config["commands"]["test"])
+
+
+def resolve_model(explicit_model: str | None, config: dict, *, escalation: bool = False) -> str:
+    """CLI --model always wins. Otherwise: config.models.escalation when an
+    escalation call is being made, else config.models.default ("sonnet"
+    unless the project overrides it). Never guesses a model name that isn't
+    one of these two configured sources."""
+    if explicit_model:
+        return explicit_model
+    models_cfg = config.get("models", {}) or {}
+    if escalation:
+        return models_cfg.get("escalation") or DEFAULT_CONFIG["models"]["escalation"]
+    return models_cfg.get("default") or DEFAULT_CONFIG["models"]["default"]
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:

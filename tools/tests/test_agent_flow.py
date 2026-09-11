@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import io
 import json
 
-from agent_flow import classify, cli, clipboard, config as config_mod, gitutil, lock, logging_util, packet, runstore, templates  # noqa: E402
+from agent_flow import classify, cli, clipboard, config as config_mod, escalation, gitutil, lock, logging_util, packet, runstore, templates  # noqa: E402
 from agents import claude_adapter, codex_adapter  # noqa: E402
 
 
@@ -648,6 +648,36 @@ class ConfigFileTests(unittest.TestCase):
         with open(os.path.join(self.repo, "CUSTOM_RULES.md"), "w", encoding="utf-8") as f:
             f.write("rules\n")
         self.assertEqual(config_mod.spec_reference_path(self.repo, cfg), "CUSTOM_RULES.md")
+
+    def test_default_config_exposes_models_and_budget_without_breaking_old_shape(self):
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(cfg["models"]["default"], "sonnet")
+        self.assertEqual(cfg["models"]["escalation"], "opus")
+        self.assertIsNone(cfg["budget"]["max_cost_usd_per_run"])
+        self.assertEqual(cfg["budget"]["max_opus_calls_per_run"], 1)
+        self.assertEqual(cfg["workflow"]["max_sonnet_fix_rounds"], 2)
+        # Old shape (pre-v0.3 keys) must still be intact.
+        self.assertEqual(cfg["commands"]["test"], "npm test")
+
+    def test_resolve_model_defaults_to_sonnet_when_unspecified(self):
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(config_mod.resolve_model(None, cfg), "sonnet")
+
+    def test_resolve_model_cli_override_always_wins(self):
+        cfg = config_mod.load_config(self.repo)
+        cfg["models"]["default"] = "opus"  # even if a project weirdly configures this
+        self.assertEqual(config_mod.resolve_model("fable", cfg), "fable")
+
+    def test_resolve_model_escalation_uses_escalation_slot(self):
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(config_mod.resolve_model(None, cfg, escalation=True), "opus")
+        self.assertEqual(config_mod.resolve_model("sonnet", cfg, escalation=True), "sonnet")
+
+    def test_resolve_model_survives_a_config_file_predating_the_models_key(self):
+        with open(os.path.join(self.repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            f.write('{"commands": {"test": "pytest"}}')
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(config_mod.resolve_model(None, cfg), "sonnet")
 
 
 from agent_flow import fingerprint  # noqa: E402
@@ -1616,6 +1646,387 @@ class AbHarnessTests(unittest.TestCase):
             claude_adapter.invoke = original
             shutil.rmtree(out, ignore_errors=True)
             shutil.rmtree(repo, ignore_errors=True)
+
+
+HIGH_RISK_PACKET = LOW_RISK_PACKET.replace("unittestを追加", "認証tokenの検証を追加")
+
+
+class EscalationTests(unittest.TestCase):
+    """Model Escalation v0.3: Sonnetデフォルト、HIGH risk専用のescalation candidate
+    判定、Escalation Packet、cost guard、HUMAN_REQUIREDとの非混同。実Claude/Opus
+    は一切呼び出さない。"""
+
+    def setUp(self):
+        self.original_invoke = claude_adapter.invoke
+        self.calls: list = []
+
+    def tearDown(self):
+        claude_adapter.invoke = self.original_invoke
+
+    # -- 1: Sonnetがデフォルトモデルとして選ばれる ---------------------------
+
+    def test_cmd_plan_resolves_unspecified_model_to_sonnet(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "モデル解決確認")
+        runstore.update_metadata(repo, run_id, request_normalized_text="テスト要求")
+        captured = {}
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            captured["model"] = model
+            runstore.write_run_file(repo_root, run_id, "claude_plan.md", "## 推奨executor\nCLAUDE\n")
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            cli.cmd_plan(argparse.Namespace(run=run_id, dry_run=False, model=None))
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+        self.assertEqual(captured.get("model"), "sonnet")
+
+    # -- 2: CLIの--modelは常にconfigより優先される ---------------------------
+
+    def test_cmd_plan_cli_model_override_wins_over_config(self):
+        repo = make_fixture_repo()
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({"models": {"default": "opus"}}, f)
+        run_id = runstore.create_run(repo, "モデル上書き確認")
+        runstore.update_metadata(repo, run_id, request_normalized_text="テスト要求")
+        captured = {}
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            captured["model"] = model
+            runstore.write_run_file(repo_root, run_id, "claude_plan.md", "## 推奨executor\nCLAUDE\n")
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            cli.cmd_plan(argparse.Namespace(run=run_id, dry_run=False, model="fable"))
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+        self.assertEqual(captured.get("model"), "fable")
+
+    # -- 6/7: HUMAN_REQUIRED / EXTERNAL_CHANGE_DETECTEDは絶対にescalation対象外 --
+
+    def test_human_required_is_never_an_escalation_candidate(self):
+        meta = {"executor": "HUMAN_REQUIRED", "halted_human_required": True}
+        self.assertEqual(escalation.is_excluded(meta), "HUMAN_REQUIRED")
+        decision = escalation.evaluate(
+            meta, config_mod.DEFAULT_CONFIG, sonnet_attempts=99,
+            test_counts={"failed_bool": True, "failed": 5},
+        )
+        self.assertFalse(decision.candidate)
+        self.assertEqual(decision.excluded_by, "HUMAN_REQUIRED")
+
+    def test_external_change_detected_is_never_an_escalation_candidate(self):
+        meta = {"external_change_detected": True}
+        self.assertEqual(escalation.is_excluded(meta), "EXTERNAL_CHANGE_DETECTED")
+        decision = escalation.evaluate(
+            meta, config_mod.DEFAULT_CONFIG, sonnet_attempts=99,
+            test_counts={"failed_bool": True, "failed": 5},
+        )
+        self.assertFalse(decision.candidate)
+
+    def test_reverted_changes_is_never_an_escalation_candidate(self):
+        meta = {"reverted_changes_detected": True}
+        self.assertEqual(escalation.is_excluded(meta), "REVERTED_CHANGES_DETECTED")
+
+    # -- 3/4: テストPASS時は非escalation、閾値未到達も非escalation -------------
+
+    def test_evaluate_does_not_flag_passing_tests(self):
+        decision = escalation.evaluate(
+            {}, config_mod.DEFAULT_CONFIG, sonnet_attempts=5,
+            test_counts={"failed_bool": False, "failed": 0},
+        )
+        self.assertFalse(decision.candidate)
+
+    def test_evaluate_stays_below_threshold_on_first_failure(self):
+        decision = escalation.evaluate(
+            {}, {"workflow": {"max_sonnet_fix_rounds": 2}}, sonnet_attempts=1,
+            test_counts={"failed_bool": True, "failed": 1},
+        )
+        self.assertFalse(decision.candidate)
+
+    def test_evaluate_becomes_candidate_once_rounds_exhausted(self):
+        decision = escalation.evaluate(
+            {}, {"workflow": {"max_sonnet_fix_rounds": 2}}, sonnet_attempts=2,
+            test_counts={"failed_bool": True, "failed": 1},
+        )
+        self.assertTrue(decision.candidate)
+        self.assertEqual(decision.condition_id, escalation.CONDITION_ROUNDS_EXHAUSTED)
+
+    def test_sonnet_self_report_can_trigger_escalation_before_round_exhaustion(self):
+        text = (
+            "# Claude QA Report\n\n## モデルエスカレーション推奨\n"
+            "condition: C4_high_complexity_reasoning_needed\n"
+            "reason: 状態遷移の設計判断ではなく実装上の複雑さで、より強い推論が必要\n\n"
+        )
+        decision = escalation.evaluate(
+            {}, {"workflow": {"max_sonnet_fix_rounds": 5}}, sonnet_attempts=1,
+            test_counts={"failed_bool": True, "failed": 1}, sonnet_report_text=text,
+        )
+        self.assertTrue(decision.candidate)
+        self.assertEqual(decision.condition_id, escalation.CONDITION_COMPLEXITY)
+
+    # -- 5/8/9/10: HIGH risk + 自動修正2回失敗 -> ESCALATION_READY + Packet -----
+
+    def _high_risk_repo(self):
+        repo = make_preflight_repo(fast_path="off", test_cmd="false")
+        with open(os.path.join(repo, ".agent-flow.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["workflow"]["max_sonnet_fix_rounds"] = 2
+        cfg["workflow"]["max_auto_fix_rounds"] = 5  # must not fire before escalation does
+        with open(os.path.join(repo, ".agent-flow.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        return repo
+
+    def _fake_invoke_never_fixes(self):
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            self.calls.append(role)
+            run_id = runstore.get_current(repo_root)
+            if role == "qa":
+                if runstore.read_run_file(repo_root, run_id, "claude_qa.md") is None:
+                    suffix = ""
+                else:
+                    n = 2
+                    while runstore.read_run_file(repo_root, run_id, f"claude_qa_{n:03d}.md") is not None:
+                        n += 1
+                    suffix = f"_{n:03d}"
+                runstore.write_run_file(
+                    repo_root, run_id, f"claude_qa{suffix}.md",
+                    "# Claude QA Report\n\n原因を調査したが、この修正では解決できなかった。\n",
+                )
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+        return fake_invoke
+
+    def test_high_risk_persistent_failure_becomes_escalation_ready(self):
+        repo = self._high_risk_repo()
+        claude_adapter.invoke = self._fake_invoke_never_fixes()
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write(HIGH_RISK_PACKET)
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=None, file="req.md", clipboard=False)), 0)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["preflight_risk"], preflight.RISK_HIGH)
+            runstore.update_metadata(repo, run_id, executor="CLAUDE")
+
+            # A very distinctive marker that would only appear in the
+            # Escalation Packet if a full raw log were embedded verbatim.
+            with open(runstore.run_path(repo, run_id, "tests.log"), "w", encoding="utf-8") as f:
+                f.write("RAW_LOG_MARKER_MUST_NOT_LEAK " * 50 + "\n")
+
+            config = config_mod.load_config(repo)
+            rc = cli.cmd_implement(argparse.Namespace(
+                run=run_id, dry_run=False, model=None, no_codex=False, claude_only=False,
+            ))
+            self.assertEqual(rc, 0)
+
+            rc = cli._auto_fix_loop(repo, run_id, argparse.Namespace(dry_run=False, model=None), config, None)
+        finally:
+            os.chdir(old_cwd)
+
+        try:
+            self.assertEqual(rc, cli.ESCALATION_EXIT_CODE)
+            meta = runstore.load_metadata(repo, run_id)
+            esc = meta.get("escalation")
+            self.assertTrue(esc["candidate"])
+            self.assertEqual(esc["sonnet_attempts"], 2)
+            self.assertEqual(esc["from_model"], "sonnet")
+            self.assertEqual(esc["to_model"], "opus")
+            self.assertFalse(esc["executed"])
+            # HUMAN_REQUIRED and ESCALATION_READY must never be conflated.
+            self.assertFalse(meta.get("halted_human_required"))
+            self.assertNotEqual(meta.get("executor"), "HUMAN_REQUIRED")
+
+            packet_text = runstore.read_run_file(repo, run_id, "escalation_packet.md")
+            self.assertIsNotNone(packet_text)
+            self.assertIn("--- AGENT-FLOW ESCALATION PACKET ---", packet_text)
+            for label in (
+                "run:", "request:", "current_executor:", "target_executor:", "escalation_reason:",
+                "original_goal:", "confirmed_requirements:", "do_not_change:", "attempts:",
+                "changed_files:", "relevant_files:", "relevant_functions:", "current_diff_summary:",
+                "failing_tests:", "tests_still_passing:", "sonnet_findings:", "canonical_rules:",
+                "known_non_causes:", "constraints:", "task_for_opus:",
+            ):
+                self.assertIn(label, packet_text, f"escalation_packet.md missing field: {label}")
+            self.assertIn("認証token", packet_text)  # original_goal/requirements carried through
+            self.assertIn("do_not_changeに記載", packet_text)
+            # No full raw-log dump: only a short reference to the run dir.
+            self.assertNotIn("RAW_LOG_MARKER_MUST_NOT_LEAK", packet_text)
+            self.assertLess(len(packet_text), 4000)
+
+            review = runstore.read_run_file(repo, run_id, "chatgpt_review_packet.md")
+            self.assertIn("status: ESCALATION_READY", review)
+            self.assertIn("Sonnet → Opus", review)
+            self.assertNotIn("RAW_LOG_MARKER_MUST_NOT_LEAK", review)
+
+            self.assertEqual(self.calls.count("qa"), 2)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 11: max_opus_calls_per_run のcost guard強制（cmd_escalate、実Opus呼び出しなし）--
+
+    def _repo_with_ready_escalation(self, *, opus_calls_already: int, max_opus_calls: int):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "escalate承認確認")
+        runstore.update_metadata(repo, run_id, escalation=escalation.build_escalation_state(
+            candidate=True, from_model="sonnet", to_model="opus",
+            reason="2回のSonnet修正後もテスト失敗", sonnet_attempts=2,
+        ))
+        runstore.write_run_file(
+            repo, run_id, "escalation_packet.md",
+            "--- AGENT-FLOW ESCALATION PACKET ---\nrun: x\n--- END AGENT-FLOW ESCALATION PACKET ---\n",
+        )
+        meta = runstore.load_metadata(repo, run_id)
+        meta["metrics"] = {"token_usage_by_call": [
+            {"role": "escalate", "models": ["claude-opus-5"], "cost_usd": 1.0,
+             "input_tokens": 10, "output_tokens": 10,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+            for _ in range(opus_calls_already)
+        ]}
+        runstore.save_metadata(repo, run_id, meta)
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({"budget": {"max_opus_calls_per_run": max_opus_calls}}, f)
+        return repo, run_id
+
+    def test_escalate_command_rejects_when_opus_call_budget_exhausted(self):
+        repo, run_id = self._repo_with_ready_escalation(opus_calls_already=1, max_opus_calls=1)
+
+        def boom(*args, **kwargs):
+            raise AssertionError("cost guardで拒否されるはずが、Claude/Opusが呼ばれた")
+        claude_adapter.invoke = boom
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            rc = cli.cmd_escalate(argparse.Namespace(run_id=run_id, model=None))
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+        self.assertEqual(rc, 1)
+
+    def test_escalate_command_approves_without_calling_real_opus_when_budget_allows(self):
+        repo, run_id = self._repo_with_ready_escalation(opus_calls_already=0, max_opus_calls=1)
+
+        def boom(*args, **kwargs):
+            raise AssertionError("v0.3のこのターンでは実Opus呼び出しがあってはならない")
+        claude_adapter.invoke = boom
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            rc = cli.cmd_escalate(argparse.Namespace(run_id=run_id, model=None))
+        finally:
+            os.chdir(old_cwd)
+        try:
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertTrue(meta["escalation"]["approved"])
+            self.assertFalse(meta["escalation"]["executed"])
+            self.assertEqual(meta["escalation"]["to_model"], "opus")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_escalate_command_refuses_a_non_candidate_run(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "非candidate確認")
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with self.assertRaises(SystemExit):
+                cli.cmd_escalate(argparse.Namespace(run_id=run_id, model=None))
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 12: モデル別metrics集計 ------------------------------------------
+
+    def test_metrics_breaks_down_tokens_and_calls_by_model(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "per-model確認")
+        meta = runstore.load_metadata(repo, run_id)
+        meta["metrics"] = {"token_usage_by_call": [
+            {"role": "planner", "models": ["claude-sonnet-5"], "cost_usd": 0.1,
+             "input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            {"role": "qa", "models": ["claude-sonnet-5"], "cost_usd": 0.2,
+             "input_tokens": 200, "output_tokens": 80, "cache_read_input_tokens": 10, "cache_creation_input_tokens": 0},
+            {"role": "escalate", "models": ["claude-opus-5"], "cost_usd": 1.5,
+             "input_tokens": 300, "output_tokens": 120, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        ]}
+        runstore.save_metadata(repo, run_id, meta)
+        try:
+            row = metrics_mod.collect_run(repo, run_id)
+            self.assertEqual(row.get("sonnet_calls"), 2)
+            self.assertEqual(row.get("opus_calls"), 1)
+            self.assertEqual(row.get("sonnet_input_tokens"), 300)
+            self.assertEqual(row.get("sonnet_cost_usd"), 0.1 + 0.2)
+            self.assertEqual(row.get("opus_input_tokens"), 300)
+            self.assertEqual(row.get("opus_cost_usd"), 1.5)
+            self.assertEqual(row.get("total_cost"), row.get("total_cost_usd"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_metrics_model_calls_are_zero_not_unknown_when_none_of_that_model_ran(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "opusゼロ確認")
+        meta = runstore.load_metadata(repo, run_id)
+        meta["metrics"] = {"token_usage_by_call": [
+            {"role": "planner", "models": ["claude-sonnet-5"], "cost_usd": 0.1,
+             "input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        ]}
+        runstore.save_metadata(repo, run_id, meta)
+        try:
+            row = metrics_mod.collect_run(repo, run_id)
+            self.assertEqual(row.get("opus_calls"), 0)
+            self.assertEqual(row.get("opus_cost_usd"), 0)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 13: ESCALATION_READY用ChatGPT Review Packet -----------------------
+
+    def test_escalation_review_packet_matches_expected_shape(self):
+        text = packet.render_escalation_review_packet(
+            run_id="r1", request_title="通信更新機能の追加", sonnet_attempts=2,
+            tests_passed=79, tests_failed=2, cost_so_far=0.42,
+            reason="同じ通信更新テストが2回の修正後も失敗。",
+            failing_tests=["tests/qa.test.mjs 通信更新"],
+        )
+        self.assertIn("--- CHATGPT REVIEW PACKET ---", text)
+        self.assertIn("status: ESCALATION_READY", text)
+        self.assertIn("run: r1", text)
+        self.assertIn("- attempts: 2", text)
+        self.assertIn("- tests: 79 passed / 2 failed", text)
+        self.assertIn("- cost: $0.42", text)
+        self.assertIn("同じ通信更新テストが2回の修正後も失敗。", text)
+        self.assertIn("proposed:\nSonnet → Opus", text)
+        self.assertIn("human_action:", text)
+        self.assertIn("--- END CHATGPT REVIEW PACKET ---", text)
+
+    # -- 18: escalation.pyに破壊的git操作や生AI呼び出しが実装されていないこと --
+
+    def test_escalation_module_touches_neither_git_nor_ai_adapters(self):
+        import ast
+        with open(escalation.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        imported: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported += [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imported.append(node.module or "")
+                imported += [f"{node.module or ''}.{alias.name}" for alias in node.names]
+        joined = " ".join(imported)
+        for forbidden in ("claude_adapter", "codex_adapter", "subprocess", "gitutil"):
+            self.assertNotIn(forbidden, joined, f"escalation.py must not import {forbidden}")
 
 
 if __name__ == "__main__":

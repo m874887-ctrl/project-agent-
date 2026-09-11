@@ -36,6 +36,8 @@ REQUEST_START = "--- AGENT-FLOW REQUEST ---"
 REQUEST_END = "--- END AGENT-FLOW REQUEST ---"
 REVIEW_START = "--- CHATGPT REVIEW PACKET ---"
 REVIEW_END = "--- END CHATGPT REVIEW PACKET ---"
+ESCALATION_START = "--- AGENT-FLOW ESCALATION PACKET ---"
+ESCALATION_END = "--- END AGENT-FLOW ESCALATION PACKET ---"
 
 KNOWN_FIELDS = ("title", "priority", "goal", "requirements", "do_not_change", "design_status", "notes")
 _LIST_FIELDS = ("requirements", "do_not_change")
@@ -237,3 +239,155 @@ recommended_next:
 {REVIEW_END}
 """
     return body
+
+
+def render_escalation_review_packet(
+    *,
+    run_id: str,
+    request_title: str,
+    sonnet_attempts: int,
+    tests_passed: Optional[int],
+    tests_failed: Optional[int],
+    cost_so_far,
+    reason: str,
+    failing_tests: list[str],
+    from_model: str = "Sonnet",
+    to_model: str = "Opus",
+    opus_context_note: str = "Escalation Packet作成済み",
+    human_action: str = "Opus escalationを実行するか確認してください。",
+) -> str:
+    """ESCALATION_READY variant of the ChatGPT Review Packet -- a distinct
+    field shape from render_review_packet() because the audience's question
+    is different ("should Sonnet hand this to Opus?", not "is this task
+    done?"). status is always the literal string ESCALATION_READY, which is
+    a different state from HUMAN_REQUIRED: this means "the spec is clear but
+    Sonnet could not resolve the implementation", never "a spec/design
+    decision is needed" -- that case must go through render_review_packet's
+    HUMAN_REQUIRED status path instead, not through this function."""
+    if tests_passed is None and tests_failed is None:
+        tests_line = "unknown"
+    else:
+        tests_line = f"{tests_passed} passed / {tests_failed} failed"
+    cost_line = f"${cost_so_far}" if isinstance(cost_so_far, (int, float)) else "unknown"
+    return f"""{REVIEW_START}
+
+status: ESCALATION_READY
+run: {run_id}
+
+request:
+{request_title}
+
+sonnet:
+- attempts: {sonnet_attempts}
+- tests: {tests_line}
+- cost: {cost_line}
+
+reason:
+{reason}
+
+failing:
+{_bulleted(failing_tests)}
+
+proposed:
+{from_model} → {to_model}
+
+opus_context:
+{opus_context_note}
+
+human_action:
+{human_action}
+
+{REVIEW_END}
+"""
+
+
+def render_escalation_packet(
+    *,
+    run_id: str,
+    run_dir_rel: str,
+    request_title: str,
+    current_executor: str,
+    target_executor: str,
+    escalation_reason: str,
+    original_goal: str,
+    confirmed_requirements: list[str],
+    do_not_change: list[str],
+    attempts: list[str],
+    changed_files: list[str],
+    relevant_files: list[str],
+    relevant_functions: list[str],
+    current_diff_summary: str,
+    failing_tests: list[str],
+    tests_still_passing: str,
+    sonnet_findings: str,
+    canonical_rules: list[str],
+    known_non_causes: list[str],
+    constraints: list[str],
+    task_for_opus: str = "原因を特定し、既存仕様を維持したまま\n現在の失敗を最小変更で修正する。",
+) -> str:
+    """The context handed to Opus if a human approves the escalation.
+
+    Deliberately excludes full raw logs -- callers must pass summaries
+    (a diff *summary*, not the full diff; failing test *names and short
+    error summaries*, not full tests.log). `run_dir_rel` is included so a
+    human or Opus can go pull more detail from the run directory itself
+    on demand, rather than this packet trying to embed everything
+    up front (see docs/AGENT_FLOW.md's context-minimization section)."""
+    return f"""{ESCALATION_START}
+
+run: {run_id}
+request: {request_title}
+current_executor: {current_executor}
+target_executor: {target_executor}
+escalation_reason: {escalation_reason}
+
+detail_location:
+このpacketには完全なログを含めていません。詳細は run directory を参照してください: {run_dir_rel}
+
+original_goal:
+{original_goal}
+
+confirmed_requirements:
+{_bulleted(confirmed_requirements)}
+
+do_not_change:
+{_bulleted(do_not_change)}
+
+attempts:
+{_bulleted(attempts)}
+
+changed_files:
+{_bulleted(changed_files)}
+
+relevant_files:
+{_bulleted(relevant_files)}
+
+relevant_functions:
+{_bulleted(relevant_functions)}
+
+current_diff_summary:
+{current_diff_summary or '(なし)'}
+
+failing_tests:
+{_bulleted(failing_tests)}
+
+tests_still_passing:
+{tests_still_passing or '(不明)'}
+
+sonnet_findings:
+{sonnet_findings or '(なし)'}
+
+canonical_rules:
+{_bulleted(canonical_rules)}
+
+known_non_causes:
+{_bulleted(known_non_causes)}
+
+constraints:
+{_bulleted(constraints)}
+
+task_for_opus:
+{task_for_opus}
+
+{ESCALATION_END}
+"""

@@ -37,6 +37,20 @@ Experiment branch:          experiment/token-optimization-v0.2
 - 実際の`claude` CLIを使ったE2E（Request Packet → plan → implement →
   test → QA → Review Packet）が、使い捨てリポジトリ上で人間の介入なしに完走
 
+Token Optimization v0.2（static preflight・LOW risk fast path・A/B比較ハーネス）を
+実Sonnet A/B実験で検証したのち、以下を第2のロールバック基準点として固定しています。
+
+```
+Known-good baseline (tag):  agent-flow-v0.2-fast-path-baseline
+Experiment branch:          experiment/model-escalation-v0.3
+```
+
+このタグの時点で確認済みの内容:
+- `./tools/agent-flow selftest`: 97/97 PASS
+- HEX FRONT `npm test`: 81/81 PASS
+- 実Sonnetを使ったA/B比較（baseline workflow vs LOW risk fast path）を
+  使い捨てリポジトリ上で実施し、fast pathが要求を満たすことを確認済み
+
 ### このタグへ戻る方法（安全な手順）
 
 実験用ブランチでの作業中に問題が起きた場合、まず**現在の作業を保存してから**
@@ -680,6 +694,227 @@ Request Packet の SHA-256 記録 / **2つのconfigの差分が `workflow.fast_p
 
 破壊的git操作は含みません。worktreeの削除は `--cleanup` 明示時のみ、`--force` は使わず、
 自分が作った一時ディレクトリ配下であることを検証してから実行します。
+
+## Model Escalation（v0.3）: Sonnetを既定にし、Opusは必要な局面だけで使う
+
+このツールの token 効率の思想（後述）をモデル選択にも適用したものです。核心は一文で言えます。
+
+> **「安いモデルだけを使う」のではなく、「高性能モデルを必要な局面だけで使う」こと。**
+
+### モデル戦略（risk別）
+
+| risk | 使うモデル | Opusへの扱い |
+|---|---|---|
+| LOW | Sonnet実装のみ（fast path） | 対象外 |
+| MEDIUM | Sonnet planner + implement + QA + Sonnet fix | 対象外 |
+| HIGH | 既定はbaseline workflow（Opusへ自動昇格しない） | 下記ホワイトリスト条件を満たした場合のみ **escalation candidate** |
+| HUMAN_REQUIRED | — | **常に対象外**。Opusは人間の判断の代替ではない |
+
+`.agent-flow.json`にモデルを明示指定しない限り、すべての役割（planner/implement/QA）は
+既定で **Sonnet** を使います（`models.default`）。CLIの`--model`は常にconfigより優先されます。
+
+```json
+{
+  "models": {"default": "sonnet", "escalation": "opus"}
+}
+```
+
+### HIGH riskがescalation candidateになる条件（ホワイトリスト、保守的に開始）
+
+1. Sonnet実装後のテスト失敗
+2. `max_sonnet_fix_rounds`（既定2）回のSonnet修正後も同じ/関連するテストが失敗
+3. Sonnet QAが問題を特定できたが、自力で修正できないと判断した
+4. アーキテクチャ/状態遷移が複雑で、Sonnet自身がより強い推論が必要だと明言した
+5. 修正が同じ根本原因の周りを堂々巡りしている
+6. 要求自体は明確だが、局所的な小修正では解決できないことが判明した
+
+条件3〜6は、Sonnet自身が `## モデルエスカレーション推奨` という見出しで構造化された
+自己申告を行った場合にのみ発火します（`tools/agent_flow/escalation.py`の
+`scan_sonnet_escalation_signal`）。プレーンな文章から「Sonnetが困っていそう」と
+自動的に推測するコードパスは存在しません。
+
+### escalationしてはいけないもの（絶対にOpusへ回さない）
+
+HUMAN_REQUIRED / canonical仕様との矛盾 / 仕様の曖昧さ / secret・credentialの要求 /
+破壊的操作の要求 / リポジトリ外部への変更要求 / EXTERNAL_CHANGE_DETECTED /
+REVERTED_CHANGES / 未確認の外部依存追加 / セキュリティ上の判断。
+
+これらは`tools/agent_flow/escalation.py`の`EXCLUDED_STATUSES`と、preflightのHIGH判定
+そのものによって塞がれています。
+
+**重要な制約**: 仕様不明をOpusへ丸投げして解決させることはありません。
+「高性能モデルなら仕様も勝手に決めてよい」という挙動は禁止です。仕様が不明な場合は
+常にHUMAN_REQUIREDへ向かい、escalationの対象にはなりません。
+
+### HUMAN_REQUIRED と ESCALATION_READY は別の状態
+
+```
+HUMAN_REQUIRED:    仕様・設計判断が必要
+ESCALATION_READY:  仕様は明確だがSonnetでは実装解決が困難
+```
+
+この2つを混同しません。OpusはHUMAN_REQUIREDの代替ではありません。
+`_write_escalation_ready()`が書き込むmetadataは`halted_human_required`を
+一切触らないため、`resume`のHUMAN_REQUIRED専用経路とescalationの経路は
+コード上も交わりません。
+
+### Escalation Packet（`escalation_packet.md`）
+
+HIGH riskのrunがescalation candidateになると、runディレクトリへ
+`escalation_packet.md`を書き出し、`ESCALATION_READY`のまま**停止**します。
+**完全な生ログは含めません**（詳細はrun directoryを参照する形にしています）。
+
+```
+--- AGENT-FLOW ESCALATION PACKET ---
+
+run: <run_id>
+request: <title>
+current_executor: CLAUDE
+target_executor: OPUS
+escalation_reason: 2回のSonnet修正後もテストが失敗しています（...）
+
+detail_location:
+このpacketには完全なログを含めていません。詳細は run directory を参照してください: docs/agent_runs/<run_id>
+
+original_goal:
+...
+
+confirmed_requirements:
+- ...
+
+do_not_change:
+- ...
+
+attempts:
+- Sonnet attempt 1
+- Sonnet attempt 2
+
+changed_files:
+- ...
+
+relevant_files:
+- ...
+relevant_functions:
+- ...
+
+current_diff_summary:
+（git diff --stat の要約。フルdiffではない）
+
+failing_tests:
+- ...
+
+tests_still_passing:
+passed=...
+
+sonnet_findings:
+docs/agent_runs/<run_id>/claude_qa_002.md を参照
+
+canonical_rules:
+- RULES.md
+
+known_non_causes:
+- ...
+
+constraints:
+- 破壊的なgit操作を行わない
+- do_not_changeに記載された項目を変更しない
+- 確定していない仕様を新たに決めない（仕様不明はHUMAN_REQUIREDへ）
+
+task_for_opus:
+原因を特定し、既存仕様を維持したまま
+現在の失敗を最小変更で修正する。
+
+--- END AGENT-FLOW ESCALATION PACKET ---
+```
+
+Opusに渡す情報は意図的に最小化しています。デフォルトで**渡さないもの**:
+過去の全run分のログ、無関係なソースファイル、ChatGPTとの会話全文、
+テストログ全文、git履歴全体、plannerの冗長な思考過程。必要になった場合のみ、
+人間の判断で追加で取得します。
+
+### cost guard（`budget`）
+
+```json
+{
+  "budget": {
+    "max_cost_usd_per_run": null,
+    "max_opus_calls_per_run": 1
+  }
+}
+```
+
+`max_opus_calls_per_run`（既定1）と、判明している範囲の`total_cost_usd`を
+`max_cost_usd_per_run`（既定null=上限なし）と比較し、超過していればescalationを
+拒否します。**Opus単価を将来値としてコードにハードコードすることはしません**。
+まだ実測できていない金額を見積もりで補うことも行いません。
+
+### 手動escalate（実Opus呼び出しはまだ実装していません）
+
+```bash
+./tools/agent-flow escalate <RUN_ID>
+```
+
+`ESCALATION_CANDIDATE`のrunに対し、cost guardの確認・承認記録
+（`escalation.approved = true`）までを行います。**このコマンドは実際には
+Claude/Opus CLIを呼び出しません**。将来のターンで、このコマンドの延長線上に
+実Opus呼び出し（および将来の`--auto-escalate`フラグ）を配線する想定で
+構造だけを用意しています。承認後に実行される想定のコマンドは画面に表示されます
+（例: `claude -p --model opus < docs/agent_runs/<run_id>/escalation_packet.md`）。
+
+### metadataのescalation状態
+
+```yaml
+escalation:
+  candidate: true
+  from_model: sonnet
+  to_model: opus
+  reason: "2回のSonnet修正後もテストが失敗しています"
+  sonnet_attempts: 2
+  approved: false
+  executed: false
+```
+
+### ChatGPT Review Packet（ESCALATION_READY）
+
+```
+--- CHATGPT REVIEW PACKET ---
+
+status: ESCALATION_READY
+run: <run_id>
+
+request:
+<title>
+
+sonnet:
+- attempts: 2
+- tests: 79 passed / 2 failed
+- cost: $0.42
+
+reason:
+同じ通信更新テストが2回の修正後も失敗。
+
+failing:
+- tests/qa.test.mjs 通信更新
+
+proposed:
+Sonnet → Opus
+
+opus_context:
+Escalation Packet作成済み
+
+human_action:
+Opus escalationを実行するか確認してください。
+
+--- END CHATGPT REVIEW PACKET ---
+```
+
+### モデル別metrics
+
+`./tools/agent-flow metrics`は、Sonnet/Opusそれぞれについて
+input/output/cache_read/cache_creation tokens と cost を分けて集計します
+（`sonnet_calls`/`opus_calls`/`sonnet_cost_usd`/`opus_cost_usd`等）。
+`opus_calls = 0`は「測定した上でゼロ回だった」という事実であり、
+データが無くて分からない`"unknown"`とは区別しています。
 
 ## オーケストレーター自身のテスト
 

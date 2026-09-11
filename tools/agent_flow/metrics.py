@@ -40,6 +40,21 @@ FIELDS = (
     "test_invocation_count", "human_intervention_count",
     "task_result", "tests_passed", "tests_failed", "changed_file_count",
     "token_source", "notes",
+    # Model Escalation v0.3: per-model breakdown and escalation bookkeeping.
+    # "sonnet"/"opus" are substring-matched against real modelUsage keys
+    # (e.g. "claude-sonnet-5") -- never fabricated, just classified from
+    # names already recorded. total_cost/total_elapsed duplicate
+    # total_cost_usd/elapsed_seconds under the escalation-report field names
+    # the spec asked for; they are intentional aliases, not new sources.
+    "sonnet_calls", "opus_calls",
+    "sonnet_input_tokens", "sonnet_output_tokens",
+    "sonnet_cache_read_input_tokens", "sonnet_cache_creation_input_tokens", "sonnet_cost_usd",
+    "opus_input_tokens", "opus_output_tokens",
+    "opus_cache_read_input_tokens", "opus_cache_creation_input_tokens", "opus_cost_usd",
+    "escalation_count", "escalation_reason", "sonnet_fix_rounds",
+    "cost_before_escalation", "total_cost",
+    "elapsed_before_escalation", "total_elapsed",
+    "final_executor", "final_model", "final_result",
 )
 
 UNCACHED_EQUIVALENT_NOTE = (
@@ -159,6 +174,33 @@ def _elapsed_seconds(metrics: dict) -> Any:
         return UNKNOWN
 
 
+def per_model_breakdown(records: list[dict], substrings: tuple[str, ...]) -> dict:
+    """Sums token/cost fields across records whose `models` list contains a
+    name matching any of `substrings` (case-insensitive substring, e.g.
+    "sonnet" or "opus" against real modelUsage keys like "claude-sonnet-5").
+
+    calls=0 with numeric 0s means "measured, and none happened" -- distinct
+    from UNKNOWN, which means "no call/model data existed to measure at
+    all" (e.g. a run predating model recording, log scan disabled). Only
+    the latter case reports UNKNOWN.
+    """
+    matched = [
+        r for r in records
+        if any(s in m.lower() for m in (r.get("models") or []) for s in substrings)
+    ]
+    out: dict[str, Any] = {"calls": len(matched)}
+    zero_or_unknown = 0 if records else UNKNOWN
+    for field in TOKEN_FIELDS + ("cost_usd",):
+        if not matched:
+            out[field] = zero_or_unknown
+            continue
+        value, note = _sum_or_unknown(matched, field)
+        out[field] = value
+        if note:
+            out[f"{field}_note"] = note
+    return out
+
+
 def _task_result(meta: dict) -> str:
     if meta.get("final_status"):
         return str(meta["final_status"])
@@ -166,6 +208,9 @@ def _task_result(meta: dict) -> str:
         return "EXTERNAL_CHANGE_DETECTED"
     if meta.get("halted_human_required"):
         return "HUMAN_REQUIRED"
+    escalation = meta.get("escalation") or {}
+    if escalation.get("candidate"):
+        return "ESCALATION_EXECUTED" if escalation.get("executed") else "ESCALATION_READY"
     if meta.get("failed"):
         return "FAILED"
     counts = meta.get("tests_after_qa_counts") or meta.get("tests_after_implement_counts")
@@ -219,6 +264,7 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
     uncached_equivalent = sum(parts) if all(p != UNKNOWN for p in parts) else UNKNOWN
 
     models: list[str] = []
+    model_records = records
     for record in records:
         for model in record.get("models", []):
             if model not in models:
@@ -226,10 +272,15 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
     if not models and allow_log_scan:
         # Metadata written before model recording existed still has the
         # figures in the raw logs; read them rather than reporting unknown.
-        for record in scan_invoke_logs(repo_root, run_id):
+        model_records = scan_invoke_logs(repo_root, run_id)
+        for record in model_records:
             for model in record.get("models", []):
                 if model not in models:
                     models.append(model)
+
+    sonnet_breakdown = per_model_breakdown(model_records, ("sonnet",))
+    opus_breakdown = per_model_breakdown(model_records, ("opus",))
+    escalation = meta.get("escalation") or {}
 
     role_counts: dict[str, int] = {}
     for record in records:
@@ -265,6 +316,28 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "changed_file_count": metrics.get("changed_file_count", UNKNOWN),
         "token_source": token_source,
         "notes": "; ".join(notes) if notes else "",
+        "sonnet_calls": sonnet_breakdown["calls"],
+        "opus_calls": opus_breakdown["calls"],
+        "sonnet_input_tokens": sonnet_breakdown["input_tokens"],
+        "sonnet_output_tokens": sonnet_breakdown["output_tokens"],
+        "sonnet_cache_read_input_tokens": sonnet_breakdown["cache_read_input_tokens"],
+        "sonnet_cache_creation_input_tokens": sonnet_breakdown["cache_creation_input_tokens"],
+        "sonnet_cost_usd": sonnet_breakdown["cost_usd"],
+        "opus_input_tokens": opus_breakdown["input_tokens"],
+        "opus_output_tokens": opus_breakdown["output_tokens"],
+        "opus_cache_read_input_tokens": opus_breakdown["cache_read_input_tokens"],
+        "opus_cache_creation_input_tokens": opus_breakdown["cache_creation_input_tokens"],
+        "opus_cost_usd": opus_breakdown["cost_usd"],
+        "escalation_count": 1 if escalation.get("candidate") else 0,
+        "escalation_reason": escalation.get("reason") or "",
+        "sonnet_fix_rounds": escalation.get("sonnet_attempts", UNKNOWN),
+        "cost_before_escalation": meta.get("cost_before_escalation", UNKNOWN),
+        "total_cost": cost,
+        "elapsed_before_escalation": meta.get("elapsed_before_escalation", UNKNOWN),
+        "total_elapsed": _elapsed_seconds(metrics),
+        "final_executor": meta.get("executor") or UNKNOWN,
+        "final_model": models[-1] if models else UNKNOWN,
+        "final_result": _task_result(meta),
         **token_values,
     }
     return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})
