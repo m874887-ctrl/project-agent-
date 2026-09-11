@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Optional
 
 from . import (
-    classify, clipboard, config as config_mod, escalation, fingerprint, gitutil, lock,
+    benchmark, classify, clipboard, config as config_mod, escalation, fingerprint, gitutil, lock,
     metrics as metrics_mod, model_audit, packet, preflight, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
@@ -2212,6 +2212,135 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Sustained Throughput Benchmark (v0.7) -- see docs/AGENT_FLOW.md.
+# Nothing below calls any AI. It only imports already-recorded run data as
+# benchmark.TaskResult records (JSON files under docs/benchmark/<strategy>/)
+# and aggregates/simulates over them.
+# ---------------------------------------------------------------------------
+
+BENCHMARK_DIRNAME = "benchmark"
+
+
+def _benchmark_dir(repo_root: str, strategy_name: str) -> str:
+    return os.path.join(repo_root, "docs", BENCHMARK_DIRNAME, strategy_name)
+
+
+def _write_benchmark_record(repo_root: str, result: "benchmark.TaskResult") -> str:
+    d = _benchmark_dir(repo_root, result.strategy_name)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{result.task_id}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(result.to_dict(), f, ensure_ascii=False, indent=2, sort_keys=True)
+    return path
+
+
+def _load_benchmark_records(repo_root: str, strategy_name: str, *, source: Optional[str] = None) -> list:
+    d = _benchmark_dir(repo_root, strategy_name)
+    if not os.path.isdir(d):
+        return []
+    results = []
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(d, name), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        r = benchmark.TaskResult.from_dict(data)
+        if source is None or r.source == source:
+            results.append(r)
+    return results
+
+
+def cmd_benchmark_strategies(args: argparse.Namespace) -> int:
+    """Lists the configured strategies (.agent-flow.json's
+    benchmark.strategies) -- calls no AI, makes no claim about which
+    named model is actually available; confirm that via the claude/codex
+    CLIs themselves before an actual experiment."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    strategies = benchmark.load_strategies(config)
+    if not strategies:
+        _print("設定されたstrategyがありません（.agent-flow.jsonのbenchmark.strategiesを確認してください）。")
+        return 0
+    for name, s in strategies.items():
+        _print(f"{name}: {s.label}  chain={' -> '.join(s.chain) or '(空)'}")
+    _print(f"budgets_usd: {list(benchmark.load_budgets_usd(config))}")
+    return 0
+
+
+def cmd_benchmark_import(args: argparse.Namespace) -> int:
+    """Converts an already-completed real agent-flow run into a
+    source=measured benchmark record. Calls no AI; reads only what that
+    run already recorded."""
+    repo_root = find_repo_root()
+    if not os.path.isdir(runstore.run_dir(repo_root, args.run_id)):
+        raise SystemExit(f"runが見つかりません: {args.run_id}")
+    result = benchmark.import_measured_run(
+        repo_root, args.run_id, strategy_name=args.strategy, task_class=args.task_class,
+        task_id=args.task_id, order=args.order,
+        cache_status=args.cache_status or benchmark.UNKNOWN,
+        environment=args.environment or benchmark.UNKNOWN,
+        environment_id=args.environment_id or benchmark.UNKNOWN,
+        execution_node=args.execution_node or benchmark.UNKNOWN,
+        machine_id=args.machine_id or benchmark.UNKNOWN,
+        cpu=args.cpu or benchmark.UNKNOWN,
+        gpu=args.gpu or benchmark.UNKNOWN,
+        vram=args.vram or benchmark.UNKNOWN,
+        local_or_remote=args.local_or_remote or benchmark.UNKNOWN,
+    )
+    path = _write_benchmark_record(repo_root, result)
+    _print(f"取り込み完了: {os.path.relpath(path, repo_root)}")
+    _print(f"  source=measured success={result.success} total_cost_usd={result.total_cost_usd} attempts={len(result.attempts)}")
+    return 0
+
+
+def cmd_benchmark_report(args: argparse.Namespace) -> int:
+    """Aggregates stored benchmark records for one strategy (and,
+    mandatorily, exactly one source -- refuses to silently blend
+    measured/fixture/simulated) and prints the headline metrics plus a
+    budget-completion simulation for each configured/requested budget.
+    Calls no AI."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    results = _load_benchmark_records(repo_root, args.strategy, source=args.source)
+    if not results:
+        suffix = f" source={args.source}" if args.source else ""
+        _print(f"strategy={args.strategy}{suffix} の記録がありません。")
+        return 1
+    if args.source is None:
+        sources = {r.source for r in results}
+        if len(sources) > 1:
+            raise SystemExit(
+                f"strategy={args.strategy} には複数のsourceが混在しています（{sorted(sources)}）。"
+                "--source measured|fixture|simulated を指定してください（混在集計は行いません）。"
+            )
+    report = benchmark.aggregate_strategy(results)
+    _print(f"strategy: {report.strategy_name} ({report.source})")
+    _print(f"tasks: {report.tasks}")
+    _print(f"successful: {report.successful}")
+    _print(f"failed: {report.failed}")
+    _print(f"total_cost_usd: {report.total_cost_usd}")
+    _print(f"average_total_cost_per_successful_task: {report.average_total_cost_per_successful_task}")
+    _print(f"successful_tasks_per_dollar: {report.successful_tasks_per_dollar}")
+    _print(f"cost_stats(成功taskのtotal_cost_usd): {report.cost_stats}")
+    _print(f"elapsed_stats(成功taskのtotal_elapsed_seconds): {report.elapsed_stats}")
+    _print(f"human_interventions_per_successful_task: {report.human_interventions_per_successful_task}")
+    _print(f"fallback_count: {report.fallback_count}")
+    _print(f"escalation_count: {report.escalation_count}")
+    _print(f"retry_fix_rounds: {report.retry_fix_rounds}")
+    _print(f"expensive_model_calls: {report.expensive_model_calls}")
+    _print(f"by_task_class: {report.by_task_class}")
+    _print(report.sample_size_caveat)
+    budgets = args.budget if args.budget else list(benchmark.load_budgets_usd(config))
+    for b in budgets:
+        sim = benchmark.simulate_budget_completions(results, float(b))
+        _print(
+            f"budget ${sim['budget_usd']}: completed_tasks={sim['completed_tasks']} "
+            f"spent_usd={sim['spent_usd']} capped_by_unknown_cost={sim['capped_by_unknown_cost']}"
+        )
+    return 0
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -2388,6 +2517,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reconcile.add_argument("run_id")
     p_reconcile.set_defaults(func=cmd_reconcile)
+
+    p_bstrat = sub.add_parser(
+        "benchmark-strategies", help="設定済みのbenchmark strategy一覧を表示する（v0.7、実AI呼び出しなし）",
+    )
+    p_bstrat.set_defaults(func=cmd_benchmark_strategies)
+
+    p_bimport = sub.add_parser(
+        "benchmark-import", help="実行済みrunをbenchmark記録として取り込む（v0.7、実AI呼び出しなし）",
+    )
+    p_bimport.add_argument("run_id")
+    p_bimport.add_argument("--strategy", required=True, help="benchmark.strategiesのキー")
+    p_bimport.add_argument("--task-class", required=True, choices=list(benchmark.TASK_CLASSES))
+    p_bimport.add_argument("--task-id", default=None, help="省略時はrun_idをそのまま使う")
+    p_bimport.add_argument("--order", type=int, default=None, help="budget simulationでの実行順序")
+    p_bimport.add_argument("--cache-status", default=None)
+    p_bimport.add_argument("--environment", default=None)
+    p_bimport.add_argument("--environment-id", default=None, help="A/B比較の妥当性判定に使う安定識別子")
+    p_bimport.add_argument("--execution-node", default=None)
+    p_bimport.add_argument("--machine-id", default=None)
+    p_bimport.add_argument("--cpu", default=None)
+    p_bimport.add_argument("--gpu", default=None)
+    p_bimport.add_argument("--vram", default=None)
+    p_bimport.add_argument("--local-or-remote", default=None, choices=["local", "remote", None])
+    p_bimport.set_defaults(func=cmd_benchmark_import)
+
+    p_breport = sub.add_parser(
+        "benchmark-report", help="strategy別にbenchmark記録を集計する（v0.7、実AI呼び出しなし）",
+    )
+    p_breport.add_argument("--strategy", required=True)
+    p_breport.add_argument(
+        "--source", choices=list(benchmark.VALID_SOURCES), default=None,
+        help="measured/fixture/simulatedが混在する場合は指定必須（混在集計は行わない）",
+    )
+    p_breport.add_argument("--budget", type=float, action="append", default=None, help="複数指定可（既定: config）")
+    p_breport.set_defaults(func=cmd_benchmark_report)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
     p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")

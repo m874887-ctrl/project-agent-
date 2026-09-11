@@ -1342,6 +1342,176 @@ familyのモデルが一度も課金されていなければ`MODEL_MISMATCH`、�
 変更していません。承認記録のみでOpusは呼びません。`--execute`は既存の
 承認フローの後段に追加した拡張です。
 
+## Reconcile / Finalize（v0.6.2）: AIを再呼び出しせず完了済みrunを確定する
+
+Opusが既に正しく修正し、修正後テストも既にPASSしているのに、安全装置（外部
+変更検出）や一時的な理由で`final_status`だけ確定できなかったrunを、**AIを
+一切再呼び出しせず**再検証して確定するためのコマンドです。
+
+```bash
+./tools/agent-flow reconcile <RUN_ID>
+```
+
+必須条件（いずれか欠けても確定しない）:
+
+- `escalation.executed = true`（AI呼び出し自体は既に完了している）
+- HUMAN_REQUIRED・REVERTED_CHANGES_DETECTEDではない（これらは人間の判断が必要で、reconcileでは絶対に解決しない）
+- halt時点のスナップショット（`halt_snapshot.json`、`_handle_external_change`が
+  halt発生のたびに保存）と現在のgit状態を比較し、説明のつかない変更が無い
+  （v0.6.1のtransient artifact除外ルールをそのまま使用）
+- configured testsを再実行し、現在も確実にPASSする
+
+これら全てが成立して初めて`ESCALATION_RESOLVED`に確定します。いずれか
+失敗すれば理由を明示して停止し、**AIを自動再実行することはありません**。
+
+`request`/`do_not_change`の**意味的な**再検証はAIを呼ばずには行えないため
+reconcileでは行いません。代わりに「halt時点でAIの出力として既にレビュー・
+受理された内容から何も変わっていないこと」を機械的に確認することで、
+新たにdo_not_changeへ違反しうる新規変更が存在しないことを担保します。
+
+`reconcile_count`・`reconcile_tests`・`reconcile_result`・`reconcile_elapsed`・
+`additional_ai_calls`（常に0）・`additional_ai_cost`（常に0）を記録します。
+既存のAI呼び出し回数・トークン・コスト・`opus_calls`等のmetricsには一切
+触れません。
+
+## Sustained Throughput Benchmark（v0.7）
+
+**最上位の最適化目標**:
+
+> Optimize sustained throughput under a fixed budget, not minimum latency per task.
+
+日本語で言えば: **単発の最速完了ではなく、限られた予算・トークン枠の中で、
+開発を止めずに最も多くの作業を完了することを最適化する**、という意味です。
+
+これは「安いモデル優先」（Haikuが安いから常にHaiku）とも「強いモデル優先」
+（Opusが強いから常にOpus）とも異なります。最適化対象は**モデル単価では
+なく、失敗・再試行・fallbackを含めた期待総コストの最小化**です。
+
+### 全体構成（`tools/agent_flow/benchmark.py`）
+
+このモジュールは実AIを一切呼び出しません。既に記録済みの数値を集計・
+シミュレーションするだけです。
+
+- `BenchmarkTask`: task_id・title・task_class（`TRIVIAL`/`LOW`/`MEDIUM`、
+  将来`HIGH`等を追加する場合はこのタプルを拡張するだけでよい構造）・
+  goal・`validation_command`（機械検証の実体）を持つ。**モデル自身の
+  自己採点を成功判定に使うことはありません**。成功判定は既存の
+  `metrics._task_result()`（実際のテスト件数、またはv0.6.2 reconcileに
+  よる独立した再検証の結果）をそのまま再利用します。
+- `Strategy`: `name`・`label`・`chain`（モデル名の並び、例:
+  `["haiku", "sonnet", "opus"]`）。**モデル名はハードコードせず**
+  `.agent-flow.json`の`benchmark.strategies`から読み込みます。既定値
+  として例示しているA〜D（下記）のモデル名は、この既存コードベースが
+  既に使っている抽象的なfamilyラベル（`models.default`/`models.escalation`
+  と同じ語彙）であり、**特定のモデルが現在実際に利用可能であることを
+  確認したものではありません**。実験を行う際は、必ず`claude`/`codex`
+  CLI自身で利用可能なモデル名を確認してから使ってください（推測しない）。
+- `TaskAttempt`: 1回のモデル呼び出し（初回・fix round・fallback・
+  escalationのいずれか）の記録（model・stage_index・cost_usd・各種
+  token数）。
+- `TaskResult`: 1つの(task, strategy)実行の全記録。`source`
+  （`measured`/`fixture`/`simulated`のいずれか、必須）でタグ付けされ、
+  `total_cost_usd`は**そのタスクで発生した全attemptのコストの合計**
+  （初回＋再試行＋fix round＋fallback＋escalation）です。例えば
+  Haiku $0.03で失敗→Sonnet $0.18で成功、なら`total_cost_usd = $0.21`
+  であり、Haikuの$0.03だけを見て評価することはありません。
+
+### strategy例（config.pyの既定値）
+
+```json
+{
+  "benchmark": {
+    "strategies": {
+      "A": {"label": "Sonnet only", "chain": ["sonnet"]},
+      "B": {"label": "Haiku -> Sonnet", "chain": ["haiku", "sonnet"]},
+      "C": {"label": "Sonnet -> Opus", "chain": ["sonnet", "opus"]},
+      "D": {"label": "Haiku -> Sonnet -> Opus", "chain": ["haiku", "sonnet", "opus"]}
+    },
+    "budgets_usd": [1, 5, 10]
+  }
+}
+```
+
+### 主要指標（`aggregate_strategy()`が返す`StrategyReport`）
+
+1. `successful_tasks_per_dollar`
+2. `average_total_cost_per_successful_task`
+3. budget内での`completed_tasks`（`simulate_budget_completions()`）
+4. `elapsed_stats`（成功taskの`total_elapsed_seconds`）
+5. `human_interventions_per_successful_task`（v0.6.1/v0.6.2の
+   `human_required_count`/`human_approval_count`/`human_total_interventions`
+   を再利用。同じ成功率でも人間承認を大量に要求するstrategyは、継続運用
+   上不利であることをここで可視化する）
+6. `fallback_count`
+7. `escalation_count`
+8. `retry_fix_rounds`
+9. `expensive_model_calls`（chainの2段目以降が呼ばれた回数。「どのモデルが
+   高いか」を仮定せず、純粋に「最初の段より先に進んだ回数」として定義）
+10. 予算超過リスク: `simulate_budget_completions()`が記録済みのcostを
+    実行順（`experiment_metadata.order`）に消費していき、budgetを
+    超える直前で打ち切る形でシミュレーションする（未知のcostに当たった
+    時点で`capped_by_unknown_cost=True`として打ち切り、それ以降を
+    推測しない）。
+
+**never invent a number**の原則はmetrics.pyと完全に同じです。あるtaskの
+attemptのうち1つでもcostが不明なら、そのtaskの`total_cost_usd`は
+`"unknown"`（部分合計を総コストのように見せない）。集計対象のtaskに
+1つでも不明なcostのものが混ざれば、strategy全体の`total_cost_usd`も
+`"unknown"`になります。
+
+`cost_stats`/`elapsed_stats`はmean/median/min/maxに加え、既知値の件数
+(`n`)と除外した不明値の件数(`n_unknown`)を保持します。全ての
+`StrategyReport`には`sample_size_caveat`が必ず付き、**現時点ではサンプル数が
+少なく統計的有意差を主張できる規模ではない旨**を明記します。
+
+### historical data integrity（実測・fixture・simulationの区別）
+
+`TaskResult.source`は`measured`（実際に完了したagent-flow runから
+`import_measured_run()`で取り込んだもの）・`fixture`（selftest専用の
+決め打ちデータ）・`simulated`（人間が明示的に構築した仮定・投影データ）
+のいずれかで**必須**です。`aggregate_strategy()`は**sourceが混在した
+データを渡すと例外を送出**し、測定値とシミュレーション/fixtureを
+黙って混ぜて集計することを防ぎます。同様に、異なるstrategy名が混在した
+入力も拒否します。
+
+`import_measured_run(repo_root, run_id, *, strategy_name, task_class, ...)`
+は、実際に完了した既存run（`docs/agent_runs/<run_id>/metadata.json`）を
+読むだけで、実AIは一切呼び出しません。各AI呼び出し記録
+（`token_usage_by_call`、既に時系列順）をそのまま1つの`TaskAttempt`に
+対応させ、成功判定は既存の`task_result`分類をそのまま使います。
+`experiment_metadata`には`model`・`task`・`commit`（`start_head`）・
+`workflow`（`mode`）・`order`・`cache_status`・`environment`を保存します
+（`order`/`cache_status`/`environment`は呼び出し側が明示的に渡さない
+限り`"unknown"`のままで、推測しません）。**異なる実験条件
+（モデル・タスク内容・commit・ワークフロー・キャッシュ状態・実行環境が
+異なるもの）を直接同一条件として比較しないでください。**
+
+既存の実測データ（LOW fast path A/B実験、Managed Opus E2E）は、この
+`import_measured_run()`を使ってbenchmark datasetへ取り込めます
+（実データの例: 2026-09-12のManaged Opus E2E runを
+`agent-flow benchmark-import <RUN_ID> --strategy C --task-class MEDIUM`
+で取り込み済み。この特定のrunはSonnet段がスタブ呼び出しでtoken記録が
+無いため、実Opus呼び出し1件のみのpartialな記録である点に注意）。
+
+### CLI
+
+```bash
+./tools/agent-flow benchmark-strategies                  # 設定済みstrategy一覧
+./tools/agent-flow benchmark-import <RUN_ID> \
+  --strategy A --task-class LOW [--task-id ID] \
+  [--order N] [--cache-status ...] [--environment ...]   # 実runを取り込む（source=measured固定）
+./tools/agent-flow benchmark-report --strategy A \
+  [--source measured|fixture|simulated] [--budget N ...] # 集計 + budgetシミュレーション
+```
+
+`benchmark-report`は、対象strategyの記録に複数のsourceが混在している
+場合、`--source`の明示を要求して拒否します（黙って混在集計しません）。
+
+いずれのコマンドも実AIを呼び出しません。実際にA〜Dを比較する最初の実験は、
+別途`agent-flow run`を実際のモデルで実行してから`benchmark-import`する
+形で行うことを想定しています（このコマンド自体は実験の実行系ではなく、
+既に得られた結果の会計・集計系です）。
+
 ## オーケストレーター自身のテスト
 
 ```bash

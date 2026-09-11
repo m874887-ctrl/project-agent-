@@ -66,6 +66,25 @@ DEFAULT_CONFIG = {
         # run unless a human raises this explicitly.
         "max_opus_calls_per_run": 1,
     },
+    # Sustained Throughput Benchmark (v0.7, see docs/AGENT_FLOW.md). Model
+    # names here are opaque strings this project never validates or
+    # assumes exist -- they reuse the same abstract family labels already
+    # used by "models" above (sonnet/opus/haiku), not a claim that any
+    # specific model ID is currently available. Confirm real model names
+    # via the `claude`/`codex` CLIs themselves before any actual
+    # experiment; do not guess. Strategies are illustrative defaults, not
+    # a recommendation -- the whole point of v0.7 is measuring which chain
+    # actually wins on total cost per successful task, which is not
+    # knowable in advance.
+    "benchmark": {
+        "strategies": {
+            "A": {"label": "Sonnet only", "chain": ["sonnet"]},
+            "B": {"label": "Haiku -> Sonnet", "chain": ["haiku", "sonnet"]},
+            "C": {"label": "Sonnet -> Opus", "chain": ["sonnet", "opus"]},
+            "D": {"label": "Haiku -> Sonnet -> Opus", "chain": ["haiku", "sonnet", "opus"]},
+        },
+        "budgets_usd": [1, 5, 10],
+    },
 }
 
 VALID_PROFILES = ("safe", "manual", "auto")
