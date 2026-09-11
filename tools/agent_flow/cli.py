@@ -10,7 +10,7 @@ from typing import Optional
 
 from . import (
     classify, clipboard, config as config_mod, escalation, fingerprint, gitutil, lock,
-    metrics as metrics_mod, packet, preflight, runstore, status_sync, templates,
+    metrics as metrics_mod, model_audit, packet, preflight, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -116,24 +116,42 @@ def _load_config(repo_root: str) -> dict:
         raise SystemExit(str(exc))
 
 
-def _record_token_usage(repo_root: str, run_id: str, role: str, invocation) -> None:
+def _record_token_usage(
+    repo_root: str, run_id: str, role: str, invocation, *,
+    requested_model: Optional[str] = None, policy_model: Optional[str] = None,
+) -> None:
     """Best-effort: `claude -p --output-format json` reports real token/cost
     figures when the call succeeds. Never invent a number -- if the field
     isn't in the JSON, it's simply omitted from the record, and the
-    summary metric stays "unknown" until at least one real record exists."""
+    summary metric stays "unknown" until at least one real record exists.
+
+    `requested_model` is what was actually passed to claude_adapter.invoke()
+    for this call; `policy_model` is the run's locked model_policy value it
+    was resolved from (see _lock_model_policy). They agree in every path
+    this turn wires up -- both are recorded anyway so a future call that
+    legitimately diverges (e.g. a one-off override) is auditable rather
+    than silently indistinguishable from the normal case."""
     pj = getattr(invocation, "parsed_json", None)
     if not pj:
         return
     usage = pj.get("usage") or {}
     record = {"role": role, "cost_usd": pj.get("total_cost_usd")}
+    if requested_model is not None:
+        record["requested_model"] = requested_model
+    if policy_model is not None:
+        record["policy_model"] = policy_model
     for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
         if key in usage:
             record[key] = usage[key]
     # The models actually billed for this call. Recorded from the response
     # rather than assumed from the requested alias -- a session can involve
-    # more than one model, and the alias is only a request.
+    # more than one model, and the alias is only a request. actual_models is
+    # the canonical name (see model_audit.py); models is kept alongside it
+    # for backward compatibility with records/tests written before v0.4.
     if pj.get("modelUsage"):
-        record["models"] = sorted(pj["modelUsage"].keys())
+        actual = sorted(pj["modelUsage"].keys())
+        record["actual_models"] = actual
+        record["models"] = actual
     runstore.append_metric_record(repo_root, run_id, "token_usage_by_call", record)
 
     meta = runstore.load_metadata(repo_root, run_id)
@@ -152,6 +170,35 @@ def _resolve_profile(args: argparse.Namespace, config: dict) -> str:
         return config_mod.resolve_profile(getattr(args, "profile", None), config)
     except ValueError as exc:
         raise SystemExit(str(exc))
+
+
+def _lock_model_policy(repo_root: str, run_id: str, config: dict, cli_model: Optional[str]) -> dict:
+    """Model Policy Lock (v0.4): a run's model policy is snapshotted once,
+    on its first AI call, and every later call for that run reuses the
+    stored policy -- .agent-flow.json changing mid-run never retargets an
+    in-progress run (only MODEL_POLICY_DRIFT gets recorded, informationally).
+
+    `cli_model` is the raw --model value for *this* call (may be None). It
+    only has any effect on the very first call (it becomes part of the
+    locked policy's "default"); on every later call it is compared against
+    the already-locked policy and, if different, ignored with a warning --
+    an existing run's model is never silently changed. Use a new run to
+    pick up a new policy."""
+    meta = runstore.load_metadata(repo_root, run_id)
+    policy = meta.get("model_policy")
+    if policy is None:
+        policy = config_mod.build_model_policy(repo_root, config, cli_model=cli_model)
+        runstore.update_metadata(repo_root, run_id, model_policy=policy)
+        return policy
+
+    drift = config_mod.detect_model_policy_drift(policy, config)
+    runstore.update_metadata(repo_root, run_id, model_policy_drift=drift)
+    if cli_model and cli_model != policy["default"]:
+        _print(
+            f"警告: このrunのmodel policyは既に固定されています（default={policy['default']}）。"
+            f"--model {cli_model} は無視されました。新しい設定で実行するには新しいrunを作成してください。"
+        )
+    return policy
 
 
 EXTERNAL_CHANGE_EXIT_CODE = 4
@@ -472,7 +519,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if halt is not None:
         return halt
 
-    args.model = config_mod.resolve_model(args.model, config)
+    policy = _lock_model_policy(repo_root, run_id, config, args.model)
+    args.model = policy["default"]
 
     prompt = templates.render_planner_prompt(
         run_id=run_id, request_text=request_text, repo_root=repo_root, run_dir_rel=run_dir_rel,
@@ -510,7 +558,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         _print(f"手動でこのプロンプトをClaude Codeへ渡してください: {run_dir_rel}/claude_plan_prompt.md")
         return 1
     runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
-    _record_token_usage(repo_root, run_id, "planner", invocation)
+    _record_token_usage(repo_root, run_id, "planner", invocation, requested_model=args.model, policy_model=policy["default"])
 
     # planner has Read/Grep/Glob/Write only, scoped to writing its own plan
     # file -- it should never touch anything outside the run directory.
@@ -622,7 +670,8 @@ def cmd_implement(args: argparse.Namespace) -> int:
         _print(f"executorを上書き: {override_note}")
 
     config = _load_config(repo_root)
-    args.model = config_mod.resolve_model(args.model, config)
+    policy = _lock_model_policy(repo_root, run_id, config, args.model)
+    args.model = policy["default"]
     profile = _resolve_profile(args, config)
     request_text = meta.get("request_normalized_text") or meta["request"]
     test_cmd_str = config["commands"]["test"]
@@ -714,7 +763,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                         log_path=log_path, profile=profile, config=config, model=args.model,
                     )
                     runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
-                    _record_token_usage(repo_root, run_id, "implement", invocation)
+                    _record_token_usage(repo_root, run_id, "implement", invocation, requested_model=args.model, policy_model=policy["default"])
                     exit_note = f"exit_code: {invocation.result.exit_code}"
                 except claude_adapter.ClaudeUnavailableError as exc:
                     exit_note = f"claude CLIが利用できません: {exc}"
@@ -845,7 +894,8 @@ def cmd_qa(args: argparse.Namespace) -> int:
         raise SystemExit("先に `agent-flow implement` を完了させてください（未完了または外部変更で停止中の可能性があります）。")
 
     config = _load_config(repo_root)
-    args.model = config_mod.resolve_model(args.model, config)
+    policy = _lock_model_policy(repo_root, run_id, config, args.model)
+    args.model = policy["default"]
     profile = _resolve_profile(args, config)
     executor = meta.get("executor", "?")
     tests_before = meta.get("tests_after_implement", "(不明)")
@@ -892,7 +942,7 @@ def cmd_qa(args: argparse.Namespace) -> int:
                 profile=profile, config=config, model=args.model,
             )
             runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
-            _record_token_usage(repo_root, run_id, "qa", invocation)
+            _record_token_usage(repo_root, run_id, "qa", invocation, requested_model=args.model, policy_model=policy["default"])
         except claude_adapter.ClaudeUnavailableError as exc:
             runstore.mark_step(repo_root, run_id, "qa", "failed", error=str(exc))
             _print(f"claude CLIが利用できません: {exc}")
@@ -1000,6 +1050,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         design_questions=_bullets_from_block(qa_sections.get("仕様確認が必要", "")),
         regressions=["なし（詳細はtests.log参照）"] if counts and not counts["failed_bool"] else ["tests.log参照"],
         recommended_next=_bullets_from_block(qa_sections.get("次回QA推奨", "")),
+        model_note=_model_audit_note(repo_root, run_id, meta),
     )
     runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
     runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
@@ -1040,7 +1091,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
         raise SystemExit(f"runが見つかりません: {run_id}")
     meta = runstore.load_metadata(repo_root, run_id)
     config = _load_config(repo_root)
-    args.model = config_mod.resolve_model(getattr(args, "model", None), config)
+    policy = _lock_model_policy(repo_root, run_id, config, getattr(args, "model", None))
+    args.model = policy["default"]
     run_dir_rel = _run_dir_rel(run_id)
 
     if getattr(args, "accept_baseline", False):
@@ -1096,7 +1148,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             profile=_resolve_profile(args, config), config=config, model=args.model,
         )
         runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
-        _record_token_usage(repo_root, run_id, "resume_planner", invocation)
+        _record_token_usage(repo_root, run_id, "resume_planner", invocation, requested_model=args.model, policy_model=policy["default"])
     except claude_adapter.ClaudeUnavailableError as exc:
         runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "failed", error=str(exc))
         _print(f"claude CLIが利用できません: {exc}")
@@ -1247,7 +1299,23 @@ def cmd_escalate(args: argparse.Namespace) -> int:
         _print(f"cost guardによりescalationを拒否しました: {budget_reason}")
         return 1
 
-    target_model = config_mod.resolve_model(getattr(args, "model", None), config, escalation=True)
+    # Escalation uses this run's *locked* escalation model, never one
+    # re-resolved from whatever config looks like right now -- same
+    # no-silent-retarget rule as the default model (see _lock_model_policy).
+    # A run reaching here always went through implement+qa first, so a
+    # policy should already be locked; the fallback only covers the
+    # theoretical case where it somehow isn't.
+    policy = meta.get("model_policy")
+    if policy is None:
+        policy = config_mod.build_model_policy(repo_root, config, cli_model=None)
+        runstore.update_metadata(repo_root, run_id, model_policy=policy)
+    target_model = policy["escalation"]
+    cli_model = getattr(args, "model", None)
+    if cli_model and cli_model != target_model:
+        _print(
+            f"警告: このrunのescalation policyは{target_model}に固定されています。"
+            f"--model {cli_model} は無視されました。"
+        )
     runstore.update_metadata(repo_root, run_id, escalation={**esc, "approved": True, "to_model": target_model})
     runstore.mark_step(repo_root, run_id, "escalate", "approved_not_executed")
 
@@ -1307,7 +1375,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     run_id = runstore.get_current(repo_root)
 
     config = _load_config(repo_root)
-    args.model = config_mod.resolve_model(args.model, config)
+    # Model policy is locked lazily by whichever of cmd_plan/cmd_implement
+    # runs first for this run (see _lock_model_policy) -- args.model stays
+    # the raw --model value (possibly None) so that first lock correctly
+    # captures whether the CLI actually overrode anything.
     mode = _resolve_run_mode(repo_root, run_id, args, config)
     if mode == "fast":
         return _run_fast_path(repo_root, run_id, args, config, profile)
@@ -1579,6 +1650,46 @@ def _auto_fix_loop(
         round_num += 1
 
 
+def _model_audit_note(repo_root: str, run_id: str, meta: dict) -> Optional[str]:
+    """Short model-status block for the ChatGPT Review Packet -- only
+    returns something when there's actually a problem to flag (MIXED_USAGE,
+    MODEL_MISMATCH, or a MODEL_POLICY_DRIFT). The common, all-clear case
+    (CONSISTENT or UNVERIFIED, no drift) returns None so packets stay as
+    terse as they were before v0.4 -- "通常は冗長にしない" per spec."""
+    records = (meta.get("metrics", {}) or {}).get("token_usage_by_call") or []
+    worst_role, worst_record, worst_status = None, None, None
+    for record in records:
+        requested = record.get("requested_model")
+        actual = record.get("actual_models") or record.get("models")
+        classification = model_audit.classify_usage(requested, actual)
+        status = classification["status"]
+        if status in (model_audit.STATUS_MIXED_USAGE, model_audit.STATUS_MODEL_MISMATCH):
+            if worst_status is None or model_audit.SEVERITY[status] > model_audit.SEVERITY[worst_status]:
+                worst_role, worst_record, worst_status = record.get("role"), record, status
+
+    lines: list[str] = []
+    if worst_status:
+        actual = worst_record.get("actual_models") or worst_record.get("models") or []
+        lines.append("model:")
+        lines.append(f"requested: {worst_record.get('requested_model')}")
+        lines.append("observed:")
+        lines += [f"- {m}" for m in actual]
+        lines.append(f"status: {worst_status}")
+        if worst_role:
+            lines.append(f"role: {worst_role}")
+
+    drift = meta.get("model_policy_drift")
+    if drift:
+        if lines:
+            lines.append("")
+        lines.append("status: MODEL_POLICY_DRIFT")
+        lines.append(f"locked: default={drift.get('locked_default')} escalation={drift.get('locked_escalation')}")
+        lines.append(f"current_config: default={drift.get('current_default')} escalation={drift.get('current_escalation')}")
+        lines.append(f"action: {drift.get('action')}")
+
+    return "\n".join(lines) if lines else None
+
+
 def _write_failed_report(repo_root: str, run_id: str, config: dict, meta: dict, rounds_used: int) -> None:
     run_dir_rel = _run_dir_rel(run_id)
     counts = meta.get("tests_after_qa_counts") or {}
@@ -1593,6 +1704,7 @@ def _write_failed_report(repo_root: str, run_id: str, config: dict, meta: dict, 
         changed=[], remaining=["テスト失敗の原因調査"],
         design_questions=[], regressions=["tests.log参照"],
         recommended_next=["人間による原因調査、または仕様確認が必要か判断"],
+        model_note=_model_audit_note(repo_root, run_id, meta),
     )
     runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
     runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
@@ -1661,8 +1773,9 @@ def _write_escalation_ready(
     runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
     runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
 
+    policy = meta.get("model_policy") or config_mod.build_model_policy(repo_root, config, cli_model=None)
     state = escalation.build_escalation_state(
-        candidate=True, from_model="sonnet", to_model="opus",
+        candidate=True, from_model=policy["default"], to_model=policy["escalation"],
         reason=decision.reason, sonnet_attempts=round_num,
     )
     runstore.update_metadata(

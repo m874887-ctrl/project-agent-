@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import io
 import json
 
-from agent_flow import classify, cli, clipboard, config as config_mod, escalation, gitutil, lock, logging_util, packet, runstore, templates  # noqa: E402
+from agent_flow import classify, cli, clipboard, config as config_mod, escalation, gitutil, lock, logging_util, model_audit, packet, runstore, templates  # noqa: E402
 from agents import claude_adapter, codex_adapter  # noqa: E402
 
 
@@ -2027,6 +2027,294 @@ class EscalationTests(unittest.TestCase):
         joined = " ".join(imported)
         for forbidden in ("claude_adapter", "codex_adapter", "subprocess", "gitutil"):
             self.assertNotIn(forbidden, joined, f"escalation.py must not import {forbidden}")
+
+
+class ModelPolicyTests(unittest.TestCase):
+    """Model Policy Lock / Model Usage Audit v0.4: run単位のpolicy固定、
+    config drift、requested-vs-actualの4状態分類。実Claude/Opusは呼ばない。"""
+
+    def setUp(self):
+        self.original_invoke = claude_adapter.invoke
+
+    def tearDown(self):
+        claude_adapter.invoke = self.original_invoke
+
+    # -- 1: run開始時（=最初のAI呼び出し前）にmodel policyがlockされる -------
+
+    def test_first_lock_snapshots_full_policy_from_defaults(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "policy lock確認")
+        config = config_mod.load_config(repo)
+        try:
+            policy = cli._lock_model_policy(repo, run_id, config, None)
+            self.assertEqual(policy["default"], "sonnet")
+            self.assertEqual(policy["escalation"], "opus")
+            self.assertEqual(policy["source"], "default")
+            self.assertIn("locked_at", policy)
+            self.assertIn("config_hash", policy)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["model_policy"], policy)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_first_lock_honors_cli_override_as_source(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "cli override lock確認")
+        config = config_mod.load_config(repo)
+        try:
+            policy = cli._lock_model_policy(repo, run_id, config, "fable")
+            self.assertEqual(policy["default"], "fable")
+            self.assertEqual(policy["source"], "cli_override")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 2: config変更後も既存runのmodelは変わらない（driftは記録のみ） -------
+
+    def test_config_change_after_lock_does_not_retarget_the_run(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "drift確認")
+        try:
+            policy1 = cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+            self.assertEqual(policy1["default"], "sonnet")
+
+            with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+                json.dump({"models": {"default": "opus"}}, f)
+            policy2 = cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+            self.assertEqual(policy2["default"], "sonnet", "既存runのmodelがconfig変更で変わってはいけない")
+
+            meta = runstore.load_metadata(repo, run_id)
+            drift = meta.get("model_policy_drift")
+            self.assertIsNotNone(drift)
+            self.assertEqual(drift["locked_default"], "sonnet")
+            self.assertEqual(drift["current_default"], "opus")
+            self.assertEqual(drift["action"], "run continues using locked policy")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_cli_model_on_an_already_locked_run_is_ignored_with_a_warning(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "暗黙変更防止確認")
+        try:
+            cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+            policy2 = cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), "opus")
+            self.assertEqual(policy2["default"], "sonnet", "既存runへの--modelは暗黙に反映されてはいけない")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 3: resumeでもpolicyが維持される ------------------------------------
+
+    def test_resume_style_relock_reuses_the_stored_policy(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "resume policy確認")
+        try:
+            cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)  # plan時
+            # resumeが --model opus 付きで呼ばれても、lock済みpolicyを使う。
+            policy = cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), "opus")
+            self.assertEqual(policy["default"], "sonnet")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 4: 新runでは新configが反映される -----------------------------------
+
+    def test_new_run_picks_up_the_current_config(self):
+        repo = make_fixture_repo()
+        run_id1 = runstore.create_run(repo, "run1")
+        try:
+            policy1 = cli._lock_model_policy(repo, run_id1, config_mod.load_config(repo), None)
+            self.assertEqual(policy1["default"], "sonnet")
+
+            with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+                json.dump({"models": {"default": "opus"}}, f)
+            run_id2 = runstore.create_run(repo, "run2")
+            policy2 = cli._lock_model_policy(repo, run_id2, config_mod.load_config(repo), None)
+            self.assertEqual(policy2["default"], "opus")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- family抽出: 未知モデルを既知familyへ誤分類しない ---------------------
+
+    def test_model_family_extracts_known_families(self):
+        self.assertEqual(model_audit.model_family("claude-sonnet-5"), "sonnet")
+        self.assertEqual(model_audit.model_family("claude-opus-5"), "opus")
+        self.assertEqual(model_audit.model_family("claude-haiku-4-5-20251001"), "haiku")
+        self.assertEqual(model_audit.model_family("sonnet"), "sonnet")
+
+    def test_model_family_returns_none_for_unknown_names(self):
+        self.assertIsNone(model_audit.model_family("some-brand-new-model-x"))
+        self.assertIsNone(model_audit.model_family(""))
+        self.assertIsNone(model_audit.model_family(None))
+
+    # -- 5/6/7/8/9: CONSISTENT / MIXED_USAGE / UNVERIFIED / MODEL_MISMATCH ---
+
+    def test_classify_usage_consistent(self):
+        result = model_audit.classify_usage("sonnet", ["claude-sonnet-5"])
+        self.assertEqual(result["status"], model_audit.STATUS_CONSISTENT)
+
+    def test_classify_usage_mixed_usage_is_not_a_mismatch(self):
+        result = model_audit.classify_usage("sonnet", ["claude-sonnet-5", "claude-haiku-4-5-20251001"])
+        self.assertEqual(result["status"], model_audit.STATUS_MIXED_USAGE)
+
+    def test_classify_usage_mismatch_only_when_fully_identified_and_different(self):
+        result = model_audit.classify_usage("sonnet", ["claude-opus-5"])
+        self.assertEqual(result["status"], model_audit.STATUS_MODEL_MISMATCH)
+
+    def test_classify_usage_unverified_when_no_actual_models_recorded(self):
+        self.assertEqual(model_audit.classify_usage("sonnet", [])["status"], model_audit.STATUS_UNVERIFIED)
+        self.assertEqual(model_audit.classify_usage("sonnet", None)["status"], model_audit.STATUS_UNVERIFIED)
+
+    def test_classify_usage_unknown_actual_model_falls_back_to_unverified_not_mismatch(self):
+        result = model_audit.classify_usage("sonnet", ["some-brand-new-model-x"])
+        self.assertEqual(result["status"], model_audit.STATUS_UNVERIFIED,
+                          "確信が持てない未知モデルはMISMATCHではなく安全側のUNVERIFIEDへ倒す")
+
+    def test_classify_usage_unverified_when_requested_family_itself_unknown(self):
+        result = model_audit.classify_usage("some-future-alias", ["claude-sonnet-5"])
+        self.assertEqual(result["status"], model_audit.STATUS_UNVERIFIED)
+
+    # -- 10: default=Sonnet / escalation=Opus の役割分離 ---------------------
+
+    def test_escalate_uses_the_locked_escalation_model_not_current_config(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "escalation policy分離確認")
+        cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)  # default=sonnet, escalation=opus
+        runstore.update_metadata(repo, run_id, escalation=escalation.build_escalation_state(
+            candidate=True, from_model="sonnet", to_model="opus", reason="test", sonnet_attempts=2,
+        ))
+        runstore.write_run_file(
+            repo, run_id, "escalation_packet.md",
+            "--- AGENT-FLOW ESCALATION PACKET ---\n--- END AGENT-FLOW ESCALATION PACKET ---\n",
+        )
+        # config changes AFTER lock -- escalation target must stay the locked "opus".
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({"models": {"escalation": "fable"}}, f)
+
+        def boom(*args, **kwargs):
+            raise AssertionError("v0.4のこのターンでも実Opus呼び出しがあってはならない")
+        claude_adapter.invoke = boom
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            rc = cli.cmd_escalate(argparse.Namespace(run_id=run_id, model=None))
+        finally:
+            os.chdir(old_cwd)
+        try:
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["escalation"]["to_model"], "opus", "escalation_modelはlock済みの値を使うべき")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 11: HUMAN_REQUIREDではOpusを使わない（policyの有無に関わらず）--------
+
+    def test_human_required_run_never_becomes_an_escalation_candidate_even_with_locked_policy(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "human required確認")
+        try:
+            cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+            runstore.update_metadata(repo, run_id, executor="HUMAN_REQUIRED", halted_human_required=True)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertIsNotNone(meta.get("model_policy"))
+            self.assertEqual(escalation.is_excluded(meta), "HUMAN_REQUIRED")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- metricsへのrequested/observed/status/drift反映 -----------------------
+
+    def test_metrics_reports_model_usage_status_and_drift(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "audit metrics確認")
+        meta = runstore.load_metadata(repo, run_id)
+        meta["metrics"] = {"token_usage_by_call": [
+            {"role": "implement", "requested_model": "sonnet",
+             "actual_models": ["claude-sonnet-5", "claude-haiku-4-5-20251001"],
+             "cost_usd": 0.1, "input_tokens": 10, "output_tokens": 5,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        ]}
+        meta["model_policy"] = {"default": "sonnet", "escalation": "opus", "locked_at": "2026-09-12T00:00:00+0900"}
+        meta["model_policy_drift"] = {
+            "locked_default": "sonnet", "locked_escalation": "opus",
+            "current_default": "opus", "current_escalation": "opus",
+            "action": "run continues using locked policy",
+        }
+        runstore.save_metadata(repo, run_id, meta)
+        try:
+            row = metrics_mod.collect_run(repo, run_id)
+            self.assertEqual(row.get("requested_models"), "sonnet")
+            self.assertIn("claude-sonnet-5", row.get("observed_models"))
+            self.assertIn("claude-haiku-4-5-20251001", row.get("observed_models"))
+            self.assertEqual(row.get("model_usage_status"), model_audit.STATUS_MIXED_USAGE)
+            self.assertNotEqual(row.get("model_policy_drift"), "")
+            self.assertEqual(row.get("model_policy_locked_at"), "2026-09-12T00:00:00+0900")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_metrics_model_usage_status_unknown_when_nothing_recorded(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "no usage確認")
+        try:
+            row = metrics_mod.collect_run(repo, run_id)
+            self.assertEqual(row.get("model_usage_status"), metrics_mod.UNKNOWN)
+            self.assertEqual(row.get("model_policy_drift"), "")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- ChatGPT Review Packetのmodel note: 問題がある時だけ出す -------------
+
+    def test_model_audit_note_is_none_when_usage_is_consistent(self):
+        meta = {"metrics": {"token_usage_by_call": [
+            {"role": "implement", "requested_model": "sonnet", "actual_models": ["claude-sonnet-5"]},
+        ]}}
+        self.assertIsNone(cli._model_audit_note("/tmp", "run-x", meta))
+
+    def test_model_audit_note_is_none_when_nothing_was_measured(self):
+        self.assertIsNone(cli._model_audit_note("/tmp", "run-x", {}))
+
+    def test_model_audit_note_flags_mixed_usage(self):
+        meta = {"metrics": {"token_usage_by_call": [
+            {"role": "implement", "requested_model": "sonnet",
+             "actual_models": ["claude-sonnet-5", "claude-haiku-4-5-20251001"]},
+        ]}}
+        note = cli._model_audit_note("/tmp", "run-x", meta)
+        self.assertIn("MIXED_USAGE", note)
+        self.assertIn("claude-haiku-4-5-20251001", note)
+
+    def test_model_audit_note_flags_policy_drift(self):
+        meta = {"metrics": {}, "model_policy_drift": {
+            "locked_default": "sonnet", "locked_escalation": "opus",
+            "current_default": "opus", "current_escalation": "opus",
+            "action": "run continues using locked policy",
+        }}
+        note = cli._model_audit_note("/tmp", "run-x", meta)
+        self.assertIn("MODEL_POLICY_DRIFT", note)
+        self.assertIn("locked: default=sonnet", note)
+        self.assertIn("current_config: default=opus", note)
+
+    def test_review_packet_stays_terse_when_model_note_is_none(self):
+        text = packet.render_review_packet(
+            run_id="r1", status="OK", request_title="t", implemented=["x"],
+            tests_command="npm test", tests_passed=1, tests_failed=0,
+            qa=["ok"], changed=["a.py"], remaining=[], design_questions=[],
+            regressions=[], recommended_next=[], model_note=None,
+        )
+        self.assertNotIn("model:", text)
+        self.assertNotIn("MODEL_POLICY_DRIFT", text)
+
+    # -- 15: 破壊的操作・生AI呼び出しがmodel_audit.py/config.pyの新規部分に無いこと --
+
+    def test_model_audit_module_touches_neither_git_nor_ai_adapters(self):
+        import ast
+        with open(model_audit.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        imported: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported += [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imported.append(node.module or "")
+                imported += [f"{node.module or ''}.{alias.name}" for alias in node.names]
+        joined = " ".join(imported)
+        for forbidden in ("claude_adapter", "codex_adapter", "subprocess", "gitutil"):
+            self.assertNotIn(forbidden, joined, f"model_audit.py must not import {forbidden}")
 
 
 if __name__ == "__main__":

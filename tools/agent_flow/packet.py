@@ -185,6 +185,12 @@ def render_review_packet(
     phase: Optional[str] = None,
     action: Optional[str] = None,
     question: Optional[str] = None,
+    # Model Usage Audit (v0.4): a short, pre-formatted block. Only ever
+    # passed by the caller when something is actually noteworthy (a model
+    # mismatch, mixed usage, or a policy drift) -- the normal, all-clear
+    # case passes None so the packet stays exactly as terse as it was
+    # before v0.4 existed. See cli.py's _model_audit_note().
+    model_note: Optional[str] = None,
 ) -> str:
     if tests_passed is None and tests_failed is None:
         tests_result = tests_note or "unknown"
@@ -193,7 +199,7 @@ def render_review_packet(
 
     extra = ""
     if detected is not None:
-        extra = f"""
+        extra += f"""
 detected:
 {_bulleted(detected)}
 
@@ -204,6 +210,8 @@ action: {action or ''}
 question:
 {question or ''}
 """
+    if model_note:
+        extra += f"\n{model_note}\n"
 
     body = f"""{REVIEW_START}
 

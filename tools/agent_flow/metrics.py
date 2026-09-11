@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
 
-from . import runstore
+from . import model_audit, runstore
 
 UNKNOWN = "unknown"
 
@@ -55,6 +55,9 @@ FIELDS = (
     "cost_before_escalation", "total_cost",
     "elapsed_before_escalation", "total_elapsed",
     "final_executor", "final_model", "final_result",
+    # Model Policy Lock / Model Usage Audit v0.4.
+    "requested_models", "observed_models", "model_usage_status",
+    "model_policy_drift", "model_policy_locked_at",
 )
 
 UNCACHED_EQUIVALENT_NOTE = (
@@ -219,6 +222,25 @@ def _task_result(meta: dict) -> str:
     return "INCOMPLETE"
 
 
+def _describe_drift(drift: dict) -> str:
+    return (
+        f"locked default={drift.get('locked_default')} escalation={drift.get('locked_escalation')}; "
+        f"current default={drift.get('current_default')} escalation={drift.get('current_escalation')}"
+    )
+
+
+def model_usage_by_role(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> dict:
+    """Per-role (planner/implement/qa/escalation) requested-vs-actual model
+    breakdown for one run. A thin wrapper around model_audit.model_usage_by_role
+    that sources records the same way collect_run() does (metadata first,
+    falling back to raw invoke logs)."""
+    meta = runstore.load_metadata(repo_root, run_id)
+    records = (meta.get("metrics", {}) or {}).get("token_usage_by_call") or []
+    if not records and allow_log_scan:
+        records = scan_invoke_logs(repo_root, run_id)
+    return model_audit.model_usage_by_role(records)
+
+
 def _human_intervention_count(repo_root: str, run_id: str, metrics: dict) -> int:
     responses = runstore.list_indexed_files(repo_root, run_id, "human_response", ".md")
     return (
@@ -266,7 +288,7 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
     models: list[str] = []
     model_records = records
     for record in records:
-        for model in record.get("models", []):
+        for model in (record.get("actual_models") or record.get("models") or []):
             if model not in models:
                 models.append(model)
     if not models and allow_log_scan:
@@ -274,13 +296,26 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         # figures in the raw logs; read them rather than reporting unknown.
         model_records = scan_invoke_logs(repo_root, run_id)
         for record in model_records:
-            for model in record.get("models", []):
+            for model in (record.get("actual_models") or record.get("models") or []):
                 if model not in models:
                     models.append(model)
 
     sonnet_breakdown = per_model_breakdown(model_records, ("sonnet",))
     opus_breakdown = per_model_breakdown(model_records, ("opus",))
     escalation = meta.get("escalation") or {}
+
+    requested_models: list[str] = []
+    usage_statuses: list[str] = []
+    for record in model_records:
+        requested = record.get("requested_model")
+        if requested and requested not in requested_models:
+            requested_models.append(requested)
+        actual = record.get("actual_models") or record.get("models")
+        if requested or actual:
+            usage_statuses.append(model_audit.classify_usage(requested, actual)["status"])
+
+    model_policy = meta.get("model_policy") or {}
+    drift = meta.get("model_policy_drift")
 
     role_counts: dict[str, int] = {}
     for record in records:
@@ -338,6 +373,13 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "final_executor": meta.get("executor") or UNKNOWN,
         "final_model": models[-1] if models else UNKNOWN,
         "final_result": _task_result(meta),
+        "requested_models": ",".join(requested_models) if requested_models else UNKNOWN,
+        "observed_models": ",".join(models) if models else UNKNOWN,
+        "model_usage_status": model_audit.aggregate_status(usage_statuses) if usage_statuses else UNKNOWN,
+        # "" (not UNKNOWN) means "checked, no drift" -- a real measurement,
+        # distinct from "never checked". See config.detect_model_policy_drift.
+        "model_policy_drift": _describe_drift(drift) if drift else "",
+        "model_policy_locked_at": model_policy.get("locked_at", UNKNOWN),
         **token_values,
     }
     return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})

@@ -10,9 +10,12 @@ is simple (see docs/AGENT_FLOW.md for the full example).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
 from copy import deepcopy
+from typing import Optional
 
 CONFIG_FILENAME = ".agent-flow.json"
 
@@ -113,6 +116,77 @@ def resolve_model(explicit_model: str | None, config: dict, *, escalation: bool 
     if escalation:
         return models_cfg.get("escalation") or DEFAULT_CONFIG["models"]["escalation"]
     return models_cfg.get("default") or DEFAULT_CONFIG["models"]["default"]
+
+
+def _config_hash(config: dict) -> str:
+    """Fingerprint of only the config sections a model policy actually
+    depends on. Used purely for provenance/debugging in metadata -- drift
+    detection itself compares the effective model values directly (see
+    detect_model_policy_drift), not this hash, since a hash mismatch alone
+    can't say *what* changed."""
+    relevant = {"models": config.get("models", {})}
+    return hashlib.sha256(json.dumps(relevant, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _raw_config_has_models_section(repo_root: str) -> bool:
+    path = os.path.join(repo_root, CONFIG_FILENAME)
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(raw, dict) and "models" in raw
+
+
+def build_model_policy(repo_root: str, config: dict, *, cli_model: Optional[str] = None) -> dict:
+    """Snapshot of the model policy for a run, computed once and then
+    locked into that run's metadata (see cli.py's _lock_model_policy).
+
+    Priority is CLI override > project config > built-in default, same as
+    resolve_model() -- this just captures the *result* of that decision,
+    plus provenance (`source`), so a later change to .agent-flow.json can
+    never silently retarget an in-progress run.
+    """
+    default_model = resolve_model(cli_model, config, escalation=False)
+    escalation_model = resolve_model(None, config, escalation=True)
+    if cli_model:
+        source = "cli_override"
+    elif _raw_config_has_models_section(repo_root):
+        source = "config"
+    else:
+        source = "default"
+    return {
+        "default": default_model,
+        "escalation": escalation_model,
+        "source": source,
+        "locked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "config_hash": _config_hash(config),
+    }
+
+
+def detect_model_policy_drift(policy: dict, config: dict) -> Optional[dict]:
+    """Whether the *current* config's model settings differ from what was
+    locked for this run. Returns None when they still agree.
+
+    This never changes which model the run actually uses -- a run keeps
+    using its locked policy regardless of what this returns. It exists
+    purely so the drift is visible (MODEL_POLICY_DRIFT) instead of silent.
+    Distinct from EXTERNAL_CHANGE_DETECTED: this is an intentional config
+    edit, not an unexpected concurrent edit to the working tree, and it
+    never halts anything -- config changes are never reverted."""
+    current_default = (config.get("models") or {}).get("default") or DEFAULT_CONFIG["models"]["default"]
+    current_escalation = (config.get("models") or {}).get("escalation") or DEFAULT_CONFIG["models"]["escalation"]
+    if current_default == policy.get("default") and current_escalation == policy.get("escalation"):
+        return None
+    return {
+        "locked_default": policy.get("default"),
+        "locked_escalation": policy.get("escalation"),
+        "current_default": current_default,
+        "current_escalation": current_escalation,
+        "action": "run continues using locked policy",
+    }
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:

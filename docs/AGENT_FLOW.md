@@ -916,6 +916,140 @@ input/output/cache_read/cache_creation tokens と cost を分けて集計しま�
 `opus_calls = 0`は「測定した上でゼロ回だった」という事実であり、
 データが無くて分からない`"unknown"`とは区別しています。
 
+## Model Policy Lock / Model Usage Audit（v0.4）
+
+v0.3までは、AI呼び出しのたびに`config.resolve_model()`を再実行していました。
+このため、同一run進行中に`.agent-flow.json`が変更されると、
+planner/implement/QAで意図せず異なるモデルを使う余地がありました。v0.4はこれを閉じます。
+
+### model policyのlock
+
+runの最初のAI呼び出し（通常は`plan`、fast pathでは`implement`）で、
+**default/escalation両方を含むmodel policy全体**を一度だけmetadataへ固定します。
+
+```json
+"model_policy": {
+  "default": "sonnet",
+  "escalation": "opus",
+  "source": "default",
+  "locked_at": "2026-09-12T00:00:00+0900",
+  "config_hash": "..."
+}
+```
+
+`source`は`cli_override` / `config` / `default`のいずれか（優先順位はCLI指定 > config > 既定値、
+既存の`resolve_model()`と同じ）。**lock後は、そのrunに対して`.agent-flow.json`が変更されても
+実行モデルは変化しません**（`tools/agent_flow/cli.py`の`_lock_model_policy()`）。
+
+- 2回目以降の呼び出しは常にlock済みpolicyを再利用し、現在のconfigを見に行きません。
+- `resume`も同じ関数を通るため、同様にlock済みpolicyを維持します。
+- 新しい設定を反映したい場合は、原則として**新しいrunを作成**してください。
+
+### CLI override（既存runへの暗黙変更を防ぐ）
+
+既にpolicyがlockされているrunに対して`--model`を指定しても、**無言では反映されません**。
+警告を表示した上でlock済みの値を使い続けます。
+
+```
+警告: このrunのmodel policyは既に固定されています（default=sonnet）。
+--model opus は無視されました。新しい設定で実行するには新しいrunを作成してください。
+```
+
+`--override-model-policy`のような明示フラグは今回実装していません
+（暗黙変更を防ぐという目的には「拒否/警告」で十分と判断したため）。
+
+### config drift の検出（EXTERNAL_CHANGE_DETECTEDとは別扱い）
+
+lock後に`.agent-flow.json`のmodels設定が変わった場合、**実行は変更せず**、
+`model_policy_drift`としてmetadataに記録するだけです。config変更を勝手に元へ戻すことはしません。
+
+```
+locked:
+default=sonnet
+escalation=opus
+
+current config:
+default=opus
+escalation=opus
+
+action:
+run continues using locked policy
+```
+
+これはEXTERNAL_CHANGE_DETECTED（作業ツリーへの想定外の変更）とは別の概念です。
+意図的なconfig編集を異常として扱うものではありません。
+
+### escalationとの整合
+
+`model_policy.default`と`model_policy.escalation`は別々にlockされます。
+通常のplanner/implement/QAは常に`default`（Sonnet）を使い、
+`ESCALATION_READY`後に`agent-flow escalate`を実行したときだけ`escalation`（Opus）を使います。
+HUMAN_REQUIREDのrunはこの仕組みと無関係に、引き続きモデル変更では解決しません
+（`escalation.is_excluded()`が最優先で弾きます）。
+
+### requested / policy / actual の記録
+
+各AI呼び出しの記録に、最低限以下を保存します。
+
+```json
+{
+  "role": "implement",
+  "requested_model": "sonnet",
+  "policy_model": "sonnet",
+  "actual_models": ["claude-sonnet-5", "claude-haiku-4-5-20251001"],
+  "cost_usd": 0.1
+}
+```
+
+`actual_models`はCLIが実際に返した`modelUsage`のキーです。取得できなければ記録しません
+（推測して埋めることはしません）。`models`キーもv0.3互換のため併記しています。
+
+### 4状態分類（単純な文字列比較はしない）
+
+`requested_model != actual_models`という単純比較は禁止しています。実測では、
+`requested_model: sonnet`に対して`modelUsage`が`claude-sonnet-5`と
+`claude-haiku-4-5-20251001`の両方を含むケースが確認されているためです。
+判定は**モデルfamily単位**（`tools/agent_flow/model_audit.py`の`model_family()`）で行います。
+
+| 状態 | 条件 |
+|---|---|
+| `CONSISTENT` | requested familyに対応するactual modelが確認でき、他は無い |
+| `MIXED_USAGE` | requested familyは確認できるが、別familyも同じ呼び出しに含まれる（情報/警告であり、即MISMATCHにはしない） |
+| `UNVERIFIED` | modelUsageが無い／requested/actualのfamilyが確信を持って識別できない |
+| `MODEL_MISMATCH` | requested familyに対応するmodelが無く、observedの全てが確信を持って**別の既知family**だと識別できた場合のみ |
+
+family判定に確信が持てない場合は、**常にUNVERIFIED側へ倒します**（安全側）。
+未知のモデル名を既知のfamilyへ誤って分類することはありません
+（`KNOWN_FAMILIES = ("sonnet", "opus", "haiku", "fable")`。将来のモデル名追加はこのタプルを
+増やすだけで対応できる構造です）。
+
+### metrics追加
+
+`requested_models` / `observed_models` / `model_usage_status` /
+`model_policy_drift` / `model_policy_locked_at`。
+`sonnet_calls`/`opus_calls`等のper-model集計（v0.3）と併せて確認できます。
+role別（planner/implement/qa/escalation）の内訳は`metrics.model_usage_by_role()`から取得できます。
+
+### ChatGPT Review Packet
+
+**通常は何も追加しません**（冗長化を避けるため）。問題がある場合のみ、簡潔なブロックを追記します。
+
+```
+model:
+requested: sonnet
+observed:
+- claude-sonnet-5
+- claude-haiku-4-5-20251001
+status: MIXED_USAGE
+```
+
+```
+status: MODEL_POLICY_DRIFT
+locked: default=sonnet escalation=opus
+current_config: default=opus escalation=opus
+action: run continues using locked policy
+```
+
 ## オーケストレーター自身のテスト
 
 ```bash
