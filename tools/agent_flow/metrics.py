@@ -77,6 +77,12 @@ FIELDS = (
     # neither implies the other. human_total_interventions is their sum
     # plus every other thing human_intervention_count already counted.
     "human_approval_count", "human_total_interventions",
+    # Reconcile v0.6.2: finalizing a run without any additional AI call.
+    # additional_ai_calls/additional_ai_cost are always exactly 0 whenever
+    # reconcile has run at all (never merely absent) -- see
+    # cli._reconcile_finish.
+    "reconcile_count", "reconcile_tests", "reconcile_result", "reconcile_elapsed",
+    "additional_ai_calls", "additional_ai_cost",
 )
 
 UNCACHED_EQUIVALENT_NOTE = (
@@ -433,6 +439,12 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "transient_artifacts_ignored_count": metrics.get("transient_artifacts_ignored_count", 0),
         "human_approval_count": int(metrics.get("human_approval_count", 0) or 0),
         "human_total_interventions": _human_total_interventions(repo_root, run_id, metrics),
+        "reconcile_count": metrics.get("reconcile_count", 0),
+        "reconcile_tests": metrics.get("reconcile_tests", UNKNOWN),
+        "reconcile_result": metrics.get("reconcile_result", UNKNOWN),
+        "reconcile_elapsed": metrics.get("reconcile_elapsed", UNKNOWN),
+        "additional_ai_calls": metrics.get("additional_ai_calls", UNKNOWN),
+        "additional_ai_cost": metrics.get("additional_ai_cost", UNKNOWN),
         **token_values,
     }
     return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})

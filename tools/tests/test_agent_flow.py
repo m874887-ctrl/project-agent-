@@ -3351,5 +3351,234 @@ class RealE2ERegressionFixtureTests(unittest.TestCase):
             shutil.rmtree(repo, ignore_errors=True)
 
 
+class ReconcileTests(unittest.TestCase):
+    """v0.6.2: `agent-flow reconcile <RUN_ID>` finalizes a run whose Opus
+    invocation already succeeded and whose post-invocation tests already
+    passed, but which got stuck at a non-final status (the real
+    2026-09-12 run's EXTERNAL_CHANGE_DETECTED false positive from
+    __pycache__, separately fixed at the classification level by v0.6.1)
+    -- entirely without calling any AI. claude_adapter.invoke is
+    monkeypatched to fail the test immediately if called at all."""
+
+    def setUp(self):
+        self.original_invoke = claude_adapter.invoke
+        claude_adapter.invoke = self._boom
+        self.repo = None
+
+    def tearDown(self):
+        claude_adapter.invoke = self.original_invoke
+        if self.repo:
+            shutil.rmtree(self.repo, ignore_errors=True)
+
+    @staticmethod
+    def _boom(*args, **kwargs):
+        raise AssertionError("reconcile must never call claude_adapter.invoke")
+
+    def _stuck_repo(self, *, test_cmd="python3 -m unittest discover -s tests -v"):
+        """Reproduces the exact shape of the real 2026-09-12 run after
+        Opus fixed calc.py but before the (now separately fixed)
+        __pycache__ false positive halted finalization: calc.py already
+        correctly fixed, tests_after_escalation already recorded as
+        passing, escalation.executed=True, final_status not yet
+        RESOLVED/FAILED, and a halt_snapshot.json pinned to the moment of
+        the halt (including the untracked __pycache__ artifact that
+        falsely triggered it)."""
+        repo = make_fixture_repo()
+        os.makedirs(os.path.join(repo, "tests"), exist_ok=True)
+        with open(os.path.join(repo, "calc.py"), "w", encoding="utf-8") as f:
+            f.write("def apply_discount(price, pct):\n    return price - price * pct / 100\n")
+        with open(os.path.join(repo, "tests", "test_calc.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "import os, sys, unittest\n"
+                "sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))\n"
+                "from calc import apply_discount\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ten_pct(self):\n"
+                "        self.assertEqual(apply_discount(200, 10), 180)\n"
+            )
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({"commands": {"test": test_cmd}, "budget": {"max_opus_calls_per_run": 1}}, f)
+
+        run_id = runstore.create_run(repo, "fix-apply-discount-percentage-bug")
+        cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+        runstore.update_metadata(
+            repo, run_id,
+            escalation=escalation.build_escalation_state(
+                candidate=True, from_model="sonnet", to_model="opus",
+                reason="2回のSonnet修正後もテストが失敗しています（2）", sonnet_attempts=2,
+            ),
+            final_status="ESCALATION_READY",
+            tests_after_escalation="総数 1 / 成功 1 / 失敗 0",
+            tests_after_escalation_counts={"total": 1, "passed": 1, "failed": 0, "failed_bool": False, "exit_code": 0},
+            external_change_detected=True, external_change_phase="test", external_change_moment="during",
+        )
+        meta = runstore.load_metadata(repo, run_id)
+        meta["escalation"] = {**meta["escalation"], "approved": True, "executed": True, "invocation_mode": "fresh"}
+        meta.setdefault("metrics", {})
+        meta["metrics"]["token_usage_by_call"] = [{
+            "role": "escalation", "requested_model": "opus",
+            "actual_models": ["claude-opus-5", "claude-haiku-4-5-20251001"],
+            "cost_usd": 0.3802825, "input_tokens": 11, "output_tokens": 3188,
+            "cache_read_input_tokens": 108259, "cache_creation_input_tokens": 24427,
+        }]
+        meta["metrics"]["opus_invocation_count"] = 1
+        runstore.save_metadata(repo, run_id, meta)
+
+        # The state at the moment of the (since-fixed) halt: calc.py
+        # already fixed, plus the untracked __pycache__ artifact that
+        # falsely triggered EXTERNAL_CHANGE_DETECTED pre-v0.6.1.
+        os.makedirs(os.path.join(repo, "__pycache__"), exist_ok=True)
+        with open(os.path.join(repo, "__pycache__", "calc.cpython-314.pyc"), "w", encoding="utf-8") as f:
+            f.write("compiled")
+        halt_snapshot = fingerprint.build_snapshot(repo, run_dir_rel=cli._run_dir_rel(run_id))
+        runstore.write_run_file(
+            repo, run_id, "halt_snapshot.json",
+            json.dumps(halt_snapshot, ensure_ascii=False, indent=2, sort_keys=True),
+        )
+        self.repo = repo
+        return repo, run_id
+
+    def _reconcile(self, repo, run_id):
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            return cli.cmd_reconcile(argparse.Namespace(run_id=run_id))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_reconcile_resolves_the_real_e2e_stuck_run(self):
+        repo, run_id = self._stuck_repo()
+        rc = self._reconcile(repo, run_id)
+        self.assertEqual(rc, 0)
+        meta = runstore.load_metadata(repo, run_id)
+        self.assertEqual(meta["final_status"], "ESCALATION_RESOLVED")
+        self.assertFalse(meta.get("external_change_detected"))
+        self.assertTrue(meta.get("external_change_reconciled"))
+        m = meta["metrics"]
+        self.assertEqual(m.get("reconcile_count"), 1)
+        self.assertEqual(m.get("reconcile_result"), "ESCALATION_RESOLVED")
+        self.assertEqual(m.get("additional_ai_calls"), 0)
+        self.assertEqual(m.get("additional_ai_cost"), 0)
+        self.assertIn("成功", m.get("reconcile_tests", ""))
+        self.assertNotEqual(m.get("reconcile_elapsed"), metrics_mod.UNKNOWN)
+        # Original Opus usage is untouched by reconcile.
+        self.assertEqual(m.get("opus_invocation_count"), 1)
+        self.assertEqual(len(m.get("token_usage_by_call", [])), 1)
+        review = runstore.read_run_file(repo, run_id, "chatgpt_review_packet.md")
+        self.assertIn("ESCALATION_RESOLVED", review)
+
+    def test_reconcile_rejects_genuine_external_change_since_halt(self):
+        repo, run_id = self._stuck_repo()
+        # A real, unexplained change appearing *after* the halt -- not
+        # present in halt_snapshot.json, not a transient pattern.
+        with open(os.path.join(repo, "unexpected_new_file.py"), "w", encoding="utf-8") as f:
+            f.write("# who wrote this?\n")
+        rc = self._reconcile(repo, run_id)
+        self.assertNotEqual(rc, 0)
+        meta = runstore.load_metadata(repo, run_id)
+        self.assertNotEqual(meta["final_status"], "ESCALATION_RESOLVED")
+        self.assertEqual(meta["metrics"].get("reconcile_result"), "REJECTED_EXTERNAL_CHANGE")
+        self.assertEqual(meta["metrics"].get("additional_ai_calls"), 0)
+        self.assertEqual(meta["metrics"].get("additional_ai_cost"), 0)
+
+    def test_reconcile_rejects_when_tests_currently_fail(self):
+        repo, run_id = self._stuck_repo()
+        # Break the fix after the fact -- current reality no longer passes,
+        # even though it did at halt time.
+        with open(os.path.join(repo, "calc.py"), "w", encoding="utf-8") as f:
+            f.write("def apply_discount(price, pct):\n    return price - pct\n")
+        # Keep halt_snapshot.json consistent with this new state so step 1
+        # (the "anything change since halt" check) passes and step 2 (the
+        # actual test re-run) is what rejects -- this test is specifically
+        # about the "tests FAIL -> reject" path, not the drift-check path.
+        halt_snapshot = fingerprint.build_snapshot(repo, run_dir_rel=cli._run_dir_rel(run_id))
+        runstore.write_run_file(
+            repo, run_id, "halt_snapshot.json",
+            json.dumps(halt_snapshot, ensure_ascii=False, indent=2, sort_keys=True),
+        )
+        rc = self._reconcile(repo, run_id)
+        self.assertNotEqual(rc, 0)
+        meta = runstore.load_metadata(repo, run_id)
+        self.assertNotEqual(meta["final_status"], "ESCALATION_RESOLVED")
+        self.assertEqual(meta["metrics"].get("reconcile_result"), "REJECTED_TESTS_FAILED")
+        self.assertEqual(meta["metrics"].get("additional_ai_calls"), 0)
+        self.assertEqual(meta["metrics"].get("additional_ai_cost"), 0)
+
+    def test_reconcile_never_resolves_human_required(self):
+        repo, run_id = self._stuck_repo()
+        runstore.update_metadata(repo, run_id, executor="HUMAN_REQUIRED", halted_human_required=True)
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with self.assertRaises(SystemExit):
+                cli.cmd_reconcile(argparse.Namespace(run_id=run_id))
+        finally:
+            os.chdir(old_cwd)
+        meta = runstore.load_metadata(repo, run_id)
+        self.assertNotEqual(meta.get("final_status"), "ESCALATION_RESOLVED")
+
+    def test_reconcile_never_resolves_reverted_changes(self):
+        repo, run_id = self._stuck_repo()
+        runstore.update_metadata(repo, run_id, reverted_changes_detected=True)
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with self.assertRaises(SystemExit):
+                cli.cmd_reconcile(argparse.Namespace(run_id=run_id))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_reconcile_requires_ai_invocation_already_executed(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "未実行確認")
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with self.assertRaises(SystemExit):
+                cli.cmd_reconcile(argparse.Namespace(run_id=run_id))
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_reconcile_is_a_noop_when_already_finalized(self):
+        repo, run_id = self._stuck_repo()
+        runstore.update_metadata(repo, run_id, final_status="ESCALATION_RESOLVED")
+        rc = self._reconcile(repo, run_id)
+        self.assertEqual(rc, 0)
+        # A no-op return must not fabricate reconcile bookkeeping either.
+        meta = runstore.load_metadata(repo, run_id)
+        self.assertNotIn("reconcile_count", meta.get("metrics", {}))
+
+    def test_reconcile_does_not_change_opus_usage_or_budget_accounting(self):
+        repo, run_id = self._stuck_repo()
+        rc = self._reconcile(repo, run_id)
+        self.assertEqual(rc, 0)
+        row = metrics_mod.collect_run(repo, run_id)
+        self.assertEqual(row.get("opus_calls"), 1)  # unchanged by reconcile
+        self.assertAlmostEqual(row.get("opus_cost_usd"), 0.3802825)  # unchanged
+        self.assertEqual(row.get("additional_ai_calls"), 0)
+        self.assertEqual(row.get("additional_ai_cost"), 0)
+
+    def test_reconcile_extends_v061_test_attempt_bookkeeping_without_corrupting_it(self):
+        repo, run_id = self._stuck_repo()
+        before_attempts = runstore.load_metadata(repo, run_id)["metrics"].get("test_attempts", 0)
+        rc = self._reconcile(repo, run_id)
+        self.assertEqual(rc, 0)
+        m = runstore.load_metadata(repo, run_id)["metrics"]
+        self.assertEqual(m.get("test_attempts", 0), before_attempts + 1)
+        self.assertEqual(m.get("final_test_result"), "OK")
+        self.assertFalse(m.get("transient_failure_observed"))
+
+    def test_reconcile_falls_back_to_baseline_when_no_halt_snapshot_exists(self):
+        # A run reconcile is not really meant for (no halt_snapshot.json)
+        # must still work via the older baseline_NNN.json mechanism rather
+        # than skipping the drift check outright.
+        repo, run_id = self._stuck_repo()
+        os.remove(runstore.run_path(repo, run_id, "halt_snapshot.json"))
+        runstore.save_baseline_snapshot(repo, run_id, fingerprint.build_snapshot(repo, run_dir_rel=cli._run_dir_rel(run_id)))
+        rc = self._reconcile(repo, run_id)
+        self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

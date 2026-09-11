@@ -353,6 +353,17 @@ def _handle_external_change(
     )
     runstore.mark_step(repo_root, run_id, phase, "halted_external_change")
 
+    # v0.6.2: pin the exact state at the moment of the halt, separately
+    # from the baseline_NNN.json lineage used by _idle_drift_check/resume
+    # --accept-baseline. `reconcile` compares against THIS (not the stale
+    # pre-phase baseline) so an AI's own already-reviewed edit made before
+    # the halt is never itself mistaken for drift when re-verifying later.
+    # Overwritten on every halt -- only the most recent one is meaningful.
+    runstore.write_run_file(
+        repo_root, run_id, "halt_snapshot.json",
+        json.dumps(_snapshot(repo_root, run_id), ensure_ascii=False, indent=2, sort_keys=True),
+    )
+
     _print(f"EXTERNAL_CHANGE_DETECTED（{when}）。自動処理を停止しました: {run_dir_rel}/{report_filename}")
     _print(f"ChatGPT Review Packet: {run_dir_rel}/chatgpt_review_packet.md")
     return EXTERNAL_CHANGE_EXIT_CODE
@@ -2063,6 +2074,144 @@ def _write_escalation_result_report(
     runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
 
 
+RECONCILE_PHASE = "reconcile"
+
+
+def _reconcile_finish(
+    repo_root: str, run_id: str, *, start_time: str, result: str, tests_summary: str = "(not run)",
+) -> None:
+    """v0.6.2: always records the same bookkeeping regardless of which
+    branch of cmd_reconcile exits, so "reconcile made no AI call" is an
+    auditable fact on every attempt (additional_ai_calls/additional_ai_cost
+    are always exactly 0, never merely absent on the paths that don't set
+    them) rather than something only true on the success path."""
+    runstore.bump_metric(repo_root, run_id, "reconcile_count")
+    runstore.set_metric(repo_root, run_id, "reconcile_tests", tests_summary)
+    runstore.set_metric(repo_root, run_id, "reconcile_result", result)
+    runstore.set_metric(
+        repo_root, run_id, "reconcile_elapsed",
+        _seconds_between(start_time, time.strftime("%Y-%m-%dT%H:%M:%S%z")),
+    )
+    runstore.set_metric(repo_root, run_id, "additional_ai_calls", 0)
+    runstore.set_metric(repo_root, run_id, "additional_ai_cost", 0)
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    """v0.6.2: finalize a run whose AI invocation already succeeded (and,
+    typically, whose post-invocation tests already passed) but which ended
+    up stuck at a non-final status for a since-resolved or otherwise
+    transient reason -- most concretely, the real 2026-09-12 run whose
+    Opus fix was correct but whose finalization step hit
+    EXTERNAL_CHANGE_DETECTED from an untracked __pycache__ artifact (a
+    false positive fixed at the classification level by v0.6.1, but this
+    run had already halted under the old rules before that fix existed).
+
+    Calls NO AI whatsoever: re-fingerprints the working tree, re-runs the
+    configured tests, and re-checks the conditions that were true when the
+    AI invocation completed. Never increments any AI-invocation, token, or
+    cost metric (additional_ai_calls/additional_ai_cost are always
+    recorded as exactly 0 -- see _reconcile_finish).
+
+    What "re-verify request/do_not_change/safety" means here, concretely:
+    those cannot be re-verified *semantically* without calling an AI,
+    which this command must never do -- so reconcile does not attempt
+    that. What it verifies mechanically is that nothing has changed in
+    this working tree since the moment the AI invocation finished (the
+    halt_snapshot.json comparison below, written by
+    _handle_external_change at halt time). If that holds, whatever was
+    already reviewed and accepted as the AI's output at halt time is
+    exactly what is being finalized now -- there is no new content that
+    could have newly violated do_not_change or the original request.
+    """
+    repo_root = find_repo_root()
+    run_id = args.run_id
+    if not os.path.isdir(runstore.run_dir(repo_root, run_id)):
+        raise SystemExit(f"runが見つかりません: {run_id}")
+    meta = runstore.load_metadata(repo_root, run_id)
+    config = _load_config(repo_root)
+    run_dir_rel = _run_dir_rel(run_id)
+    start_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    # HUMAN_REQUIRED and REVERTED_CHANGES are never silently resolved by
+    # reconcile -- both need a human, not a mechanical re-verification.
+    # The run's *own* external_change_detected flag from the halt this
+    # command exists to resolve is deliberately NOT treated as a standing
+    # exclusion here (unlike escalation.is_excluded, which would refuse
+    # every run this command is meant to help) -- it is exactly the stale
+    # state reconcile re-evaluates below via halt_snapshot.json.
+    if meta.get("halted_human_required") or meta.get("executor") == "HUMAN_REQUIRED":
+        raise SystemExit(f"{run_id} はHUMAN_REQUIREDです。reconcileでは解決できません（人間の判断が必要です）。")
+    if meta.get("reverted_changes_detected"):
+        raise SystemExit(f"{run_id} はREVERTED_CHANGES_DETECTEDです。reconcileでは解決できません（人間の判断が必要です）。")
+
+    esc = meta.get("escalation") or {}
+    if not esc.get("executed"):
+        raise SystemExit(
+            f"{run_id} はOpus escalationがまだ実行されていません（escalation.executed=false）。"
+            "reconcileはAI呼び出しが既に完了しているrunの再検証専用です。"
+        )
+    if meta.get("final_status") in ("ESCALATION_RESOLVED", "ESCALATION_FAILED"):
+        _print(f"{run_id} は既に確定しています（final_status={meta.get('final_status')}）。reconcileは不要です。")
+        return 0
+
+    # 1. Has anything changed since the AI invocation actually finished?
+    #    Compared against halt_snapshot.json, NOT the stale pre-AI-call
+    #    baseline -- the latter would wrongly flag the AI's own
+    #    already-reviewed edit (e.g. calc.py's fix) as drift.
+    halt_snapshot_raw = runstore.read_run_file(repo_root, run_id, "halt_snapshot.json")
+    reference = (
+        json.loads(halt_snapshot_raw) if halt_snapshot_raw
+        else runstore.load_latest_baseline_snapshot(repo_root, run_id)
+    )
+    if reference is not None:
+        now_snapshot = _snapshot(repo_root, run_id)
+        drift = fingerprint.diff_snapshots(reference, now_snapshot, transient_patterns=_transient_patterns(config))
+        _note_transient_artifacts(repo_root, run_id, drift)
+        if not drift.is_clean:
+            _reconcile_finish(repo_root, run_id, start_time=start_time, result="REJECTED_EXTERNAL_CHANGE")
+            return _handle_external_change(
+                repo_root, run_id, config, meta, RECONCILE_PHASE, drift, moment="idle", resume_command="reconcile",
+            )
+
+    # 2. Re-run the configured tests now -- never trust old cached counts
+    #    alone; the point of reconcile is an independent, fresh check.
+    tests_log_path = runstore.run_path(repo_root, run_id, "tests.log")
+    with open(tests_log_path, "a", encoding="utf-8") as f:
+        f.write(f"\n\n=== {config['commands']['test']} (reconcile, {time.strftime('%Y-%m-%dT%H:%M:%S%z')}) ===\n")
+    summary, combined, counts, test_drift = _run_tests_with_drift_guard(repo_root, run_id, config, tests_log_path + ".tmp")
+    with open(tests_log_path, "a", encoding="utf-8") as f:
+        f.write(combined + f"\n\nsummary: {summary}\n")
+    os.remove(tests_log_path + ".tmp")
+    runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+    _record_test_attempt(repo_root, run_id, counts)
+
+    if not test_drift.is_clean:
+        _reconcile_finish(repo_root, run_id, start_time=start_time, result="REJECTED_EXTERNAL_CHANGE", tests_summary=summary)
+        return _handle_external_change(
+            repo_root, run_id, config, meta, RECONCILE_PHASE, test_drift, moment="during", resume_command="reconcile",
+        )
+
+    ok = bool(counts) and not counts.get("failed_bool")
+    if not ok:
+        _reconcile_finish(repo_root, run_id, start_time=start_time, result="REJECTED_TESTS_FAILED", tests_summary=summary)
+        _print(f"reconcile拒否: 現在のテストが失敗しています（{summary}）。AIは再実行しません。")
+        _print(f"詳細: {run_dir_rel}/tests.log")
+        return 1
+
+    _reconcile_finish(repo_root, run_id, start_time=start_time, result="ESCALATION_RESOLVED", tests_summary=summary)
+    runstore.update_metadata(
+        repo_root, run_id, final_status="ESCALATION_RESOLVED",
+        tests_after_reconcile=summary, tests_after_reconcile_counts=counts,
+        external_change_detected=False, external_change_reconciled=True,
+    )
+    runstore.mark_step(repo_root, run_id, RECONCILE_PHASE, "resolved")
+    target_model = esc.get("to_model") or (meta.get("model_policy") or {}).get("escalation", "opus")
+    meta_for_report = runstore.load_metadata(repo_root, run_id)
+    _write_escalation_result_report(repo_root, run_id, config, meta_for_report, target_model, ok=True, counts=counts)
+    _print(f"ESCALATION_RESOLVED: reconcileにより確定しました（AI呼び出しなし）。テスト {summary}")
+    return 0
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -2232,6 +2381,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="承認だけでなく、実際にOpusを新規独立invocationとして起動する（Managed Escalation, v0.6）",
     )
     p_escalate.set_defaults(func=cmd_escalate)
+
+    p_reconcile = sub.add_parser(
+        "reconcile",
+        help="AI呼び出し済み・テストPASS済みだが確定できなかったrunを、AIを再呼び出しせず再検証して確定する（v0.6.2）",
+    )
+    p_reconcile.add_argument("run_id")
+    p_reconcile.set_defaults(func=cmd_reconcile)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
     p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")
