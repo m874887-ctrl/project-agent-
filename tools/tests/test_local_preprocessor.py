@@ -206,6 +206,21 @@ class EnhancementPipelineTests(unittest.TestCase):
         )
         self.assertEqual(result.enhancement_tier_used, "remote")
 
+    def test_explicit_empty_chain_is_respected_over_config(self):
+        # An explicitly-passed empty list must mean "definitely no
+        # enhancement" and must NOT fall back to building a chain from
+        # config -- only omitting the argument (None) does that.
+        config = {
+            "local_preprocessor": {
+                "enhancement_chain": ["local_llm"],
+                "local_llm": {"command": "cat", "hardware": {}},
+            }
+        }
+        result = local_preprocessor.preprocess_log(
+            SAMPLE_LOG, source_label="tests.log", config=config, enhancement_chain=[],
+        )
+        self.assertIsNone(result.enhancement_tier_used)
+
     def test_real_harmless_binary_as_local_llm_enhancement(self):
         # `cat` again -- tests the real end-to-end subprocess path without
         # any actual model.
