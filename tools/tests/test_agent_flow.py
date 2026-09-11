@@ -822,7 +822,9 @@ class NoDestructiveGitOperationsTests(unittest.TestCase):
             src = f.read()
         # gitutil.py is the single place allowed to build `git <subcommand>`
         # argv lists; it must only ever call read-only subcommands.
-        allowed = {"rev-parse", "branch", "status", "diff"}
+        # ls-files/log added in v0.8 for context_reducer.py (tracked file
+        # list + recent-history signal) -- both are pure reads.
+        allowed = {"rev-parse", "branch", "status", "diff", "ls-files", "log"}
         import re as _re
         for call in _re.findall(r'\["git",\s*"([a-z-]+)"', src):
             self.assertIn(call, allowed, f"unexpected git subcommand in gitutil.py: {call}")

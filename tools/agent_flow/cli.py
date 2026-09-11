@@ -11,8 +11,8 @@ from datetime import datetime
 from typing import Optional
 
 from . import (
-    benchmark, classify, clipboard, config as config_mod, escalation, fingerprint, gitutil, lock,
-    metrics as metrics_mod, model_audit, packet, preflight, runstore, status_sync, templates,
+    benchmark, classify, clipboard, config as config_mod, context_reducer, escalation, fingerprint,
+    gitutil, lock, metrics as metrics_mod, model_audit, packet, preflight, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -2341,6 +2341,37 @@ def cmd_benchmark_report(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Minimal Deterministic Context Reducer (v0.8) -- see docs/AGENT_FLOW.md.
+# Read-only, calls no AI. Writes only into the target run's own directory.
+# ---------------------------------------------------------------------------
+
+def cmd_context_reduce(args: argparse.Namespace) -> int:
+    """Runs the deterministic context reducer against an existing run's
+    Request Packet and writes context_candidates.json + context_packet.md
+    into that run's directory. Read-only: touches no project source file,
+    runs no destructive git command, and calls no AI adapter (this
+    command's code path never imports claude_adapter/codex_adapter)."""
+    repo_root = find_repo_root()
+    run_id = args.run_id
+    if not os.path.isdir(runstore.run_dir(repo_root, run_id)):
+        raise SystemExit(f"runが見つかりません: {run_id}")
+    config = _load_config(repo_root)
+    result = context_reducer.reduce_context(repo_root, run_id, config=config)
+
+    runstore.write_run_file(
+        repo_root, run_id, "context_candidates.json",
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    runstore.write_run_file(repo_root, run_id, "context_packet.md", context_reducer.render_context_packet(result))
+
+    run_dir_rel = _run_dir_rel(run_id)
+    _print(f"confidence: {result.confidence} / selection_incomplete: {result.selection_incomplete}")
+    _print(f"candidates: {len(result.candidates)}件（上限超過による除外 {len(result.excluded_by_limit)}件）")
+    _print(f"書き出し: {run_dir_rel}/context_candidates.json, {run_dir_rel}/context_packet.md")
+    return 0
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -2552,6 +2583,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_breport.add_argument("--budget", type=float, action="append", default=None, help="複数指定可（既定: config）")
     p_breport.set_defaults(func=cmd_benchmark_report)
+
+    p_creduce = sub.add_parser(
+        "context-reduce",
+        help="決定論的処理でrunのRequest Packetから関連候補ファイルを絞り込む（v0.8、read-only・実AI呼び出しなし）",
+    )
+    p_creduce.add_argument("run_id")
+    p_creduce.set_defaults(func=cmd_context_reduce)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
     p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")

@@ -85,6 +85,14 @@ DEFAULT_CONFIG = {
         },
         "budgets_usd": [1, 5, 10],
     },
+    # Minimal Deterministic Context Reducer (v0.8, see docs/AGENT_FLOW.md).
+    # Output caps so a large repository never produces an unbounded
+    # candidate list or context packet.
+    "context_reducer": {
+        "max_candidate_files": 20,
+        "max_matches_per_file": 5,
+        "max_context_bytes": 200000,
+    },
 }
 
 VALID_PROFILES = ("safe", "manual", "auto")

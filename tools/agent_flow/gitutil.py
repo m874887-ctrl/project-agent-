@@ -116,6 +116,38 @@ def status_paths(repo_root: str) -> set[str]:
     return paths
 
 
+def tracked_files(repo_root: str) -> list[str]:
+    """All git-tracked paths (`git ls-files -z`). -z for the same reason
+    as status_entries_z: non-ASCII filenames are otherwise C-quoted/
+    octal-escaped by git, which would silently break exact-path matching
+    elsewhere. Read-only."""
+    proc = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=repo_root, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise GitError(f"git ls-files failed: {proc.stderr.strip()}")
+    return [p for p in proc.stdout.split("\0") if p]
+
+
+def recent_touched_files(repo_root: str, *, limit: int = 20) -> list[str]:
+    """Tracked file paths touched by the most recent `limit` commits, most
+    recently touched first, de-duplicated. Read-only (`git log
+    --name-only`, no destructive operation). Best-effort: a shallow/empty
+    repo simply yields fewer or zero entries, never an error."""
+    proc = subprocess.run(
+        ["git", "log", f"-n{limit}", "--name-only", "--pretty=format:", "-z"],
+        cwd=repo_root, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return []
+    seen: dict[str, None] = {}
+    for entry in proc.stdout.split("\0"):
+        entry = entry.strip()
+        if entry:
+            seen.setdefault(entry, None)
+    return list(seen.keys())
+
+
 def detect_reverted_paths(before: set[str], after: set[str]) -> set[str]:
     """Paths that had uncommitted changes before but no longer show up after.
 
