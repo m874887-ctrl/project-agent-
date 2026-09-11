@@ -450,6 +450,51 @@ Writeツールにより新規作成すること。「仕様確認が必要」の
 """
 
 
+def render_escalation_execute_prompt(
+    *, run_id: str, repo_root: str, run_dir_rel: str, test_command: str,
+    escalation_packet: str, transition_packet: str,
+) -> str:
+    """Managed Escalation (v0.6): the *only* input this Opus invocation
+    receives is these two already-compressed packets -- Sonnet's full
+    conversation/session is never forwarded (see docs/AGENT_FLOW.md's
+    Context Transition section). Embedding the packets directly (rather
+    than telling Opus to go read the files) is intentional: they were
+    already curated to be small, so embedding them is the whole content
+    budget, not a shortcut around it."""
+    spec_ref = spec_reference_path(repo_root)
+    return f"""あなたはこの実装で行き詰まったSonnetから引き継いだ、より強い推論が
+必要な局面のために呼ばれたモデルです。以下はSonnetによる圧縮済みの引き継ぎ
+情報であり、これが今回あなたに渡される文脈の全てです
+（Sonnetとの会話全文は渡されていません。意図的な設計です）。
+
+{escalation_packet}
+
+{transition_packet}
+
+# あなたの役割
+上記の task_for_opus / open_implementation_problem に従い、原因を特定し、
+既存仕様（{spec_ref}）を維持したまま最小変更で修正してください。
+
+# 制約（厳守）
+- 破壊的なgitコマンド（reset/checkout --/restore/clean/push/commit等）を実行しない
+- sudoを使わない
+- このリポジトリの外を変更しない
+- secret/credentialを取得・出力しない
+- 自分でgit commitしない（コミットは人間が行う）
+- do_not_change に記載された項目を変更しない
+- 確定していない仕様を新たに決めない（判断が必要ならその旨を出力に明記し、
+  仕様変更はしないこと）
+
+# テストについて
+修正後のテスト実行（`{test_command}`）はagent-flowが別途行い、その結果で
+ESCALATION_RESOLVED / ESCALATION_FAILED を判定します。あなたが実行する
+必要はありません。
+
+# 出力
+何を原因と特定し、何をどう変更したかを簡潔に出力してください。
+"""
+
+
 # ---------------------------------------------------------------------------
 # final report
 # ---------------------------------------------------------------------------

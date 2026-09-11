@@ -62,6 +62,9 @@ FIELDS = (
     "transition_count", "transition_from_model", "transition_to_model",
     "transition_packet_bytes", "transition_packet_chars",
     "transition_context_files", "full_context_reused",
+    # Managed Escalation v0.6.
+    "opus_elapsed_seconds",
+    "test_attempts", "first_test_result", "final_test_result", "transient_failure_observed",
 )
 
 UNCACHED_EQUIVALENT_NOTE = (
@@ -193,7 +196,7 @@ def per_model_breakdown(records: list[dict], substrings: tuple[str, ...]) -> dic
     """
     matched = [
         r for r in records
-        if any(s in m.lower() for m in (r.get("models") or []) for s in substrings)
+        if any(s in m.lower() for m in (r.get("actual_models") or r.get("models") or []) for s in substrings)
     ]
     out: dict[str, Any] = {"calls": len(matched)}
     zero_or_unknown = 0 if records else UNKNOWN
@@ -396,6 +399,11 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "transition_packet_chars": last_transition.get("packet_chars", 0) if last_transition else 0,
         "transition_context_files": ",".join(last_transition.get("context_files", [])) if last_transition else "",
         "full_context_reused": any(t.get("full_context_reused") for t in transitions) if transitions else False,
+        "opus_elapsed_seconds": metrics.get("opus_elapsed_seconds", UNKNOWN),
+        "test_attempts": metrics.get("test_attempts", UNKNOWN),
+        "first_test_result": metrics.get("first_test_result", UNKNOWN),
+        "final_test_result": metrics.get("final_test_result", UNKNOWN),
+        "transient_failure_observed": metrics.get("transient_failure_observed", False),
         **token_values,
     }
     return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})

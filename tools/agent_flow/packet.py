@@ -520,3 +520,66 @@ false
 
 {TRANSITION_END}
 """
+
+
+def render_escalation_result_review_packet(
+    *,
+    run_id: str,
+    request_title: str,
+    status: str,  # "ESCALATION_RESOLVED" | "ESCALATION_FAILED"
+    sonnet_attempts: int,
+    sonnet_cost,
+    opus_calls: int,
+    opus_requested: Optional[str],
+    opus_observed: list[str],
+    opus_cost,
+    tests_passed: Optional[int],
+    tests_failed: Optional[int],
+    result_summary: str,
+    transition_context: str = "compressed",
+    full_context_reused: bool = False,
+) -> str:
+    """Managed Escalation (v0.6) outcome packet -- posted after `agent-flow
+    escalate --execute` actually ran Opus and re-ran the configured tests.
+    status is always exactly ESCALATION_RESOLVED (tests passed) or
+    ESCALATION_FAILED (Opus errored, or tests still failed) -- Opus
+    finishing without a CLI error is deliberately not enough on its own to
+    report success; see cli.py's _execute_escalation."""
+    def _cost(v):
+        return f"${v}" if isinstance(v, (int, float)) else "unknown"
+
+    tests_line = (
+        f"{tests_passed} passed / {tests_failed} failed"
+        if tests_passed is not None or tests_failed is not None else "unknown"
+    )
+    return f"""{REVIEW_START}
+
+status: {status}
+run: {run_id}
+
+request:
+{request_title}
+
+sonnet:
+  attempts: {sonnet_attempts}
+  cost: {_cost(sonnet_cost)}
+
+opus:
+  calls: {opus_calls}
+  requested: {opus_requested or 'unknown'}
+  observed:
+{_bulleted(opus_observed)}
+  cost: {_cost(opus_cost)}
+
+transition:
+  context: {transition_context}
+  full_context_reused: {'true' if full_context_reused else 'false'}
+
+tests:
+  result: {tests_line}
+
+result:
+{result_summary}
+
+{REVIEW_END}
+"""

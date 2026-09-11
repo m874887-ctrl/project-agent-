@@ -5,10 +5,13 @@ access it actually needs:
 
 - planner : read-only research + write exactly one new report file.
             No Edit, no Bash -- cannot touch existing game code.
-- implement / qa : may Edit/Write and run `npm test`, but every
-            destructive git subcommand is explicitly disallowed at the
-            CLI level (--disallowedTools), not just asked-nicely in the
-            prompt text.
+- implement / qa / escalation : may Edit/Write and run `npm test`, but
+            every destructive git subcommand is explicitly disallowed at
+            the CLI level (--disallowedTools), not just asked-nicely in
+            the prompt text. `escalation` (v0.6, Managed Escalation) is
+            the Opus role: it gets the same normal project-edit scope as
+            implement/qa, not more -- the same DESTRUCTIVE_DISALLOW list
+            applies regardless of which model is invoked with this role.
 
 This module never invokes a git subcommand itself; it only shells out to
 the `claude` binary. All flags used below were confirmed to exist via
@@ -80,7 +83,7 @@ def resolve_tools(role: str, profile: str, config: Optional[dict] = None) -> dic
     *mutating* roles (implement/qa); planner's scope never changes with
     profile, since giving a triage step Edit/Bash access was never the ask.
     """
-    if role not in ("planner", "implement", "qa"):
+    if role not in ("planner", "implement", "qa", "escalation"):
         raise ValueError(f"unknown role: {role}")
     if profile not in ("safe", "manual", "auto"):
         raise ValueError(f"unknown profile: {profile}")

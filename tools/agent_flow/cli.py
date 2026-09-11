@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime
 from typing import Optional
 
 from . import (
@@ -219,6 +220,20 @@ def _lock_model_policy(repo_root: str, run_id: str, config: dict, cli_model: Opt
 EXTERNAL_CHANGE_EXIT_CODE = 4
 
 
+def _seconds_between(start_ts: str, end_ts: str) -> object:
+    """Elapsed seconds between two "%Y-%m-%dT%H:%M:%S%z" timestamps, or
+    "unknown" if either is missing/malformed -- never a guess (same rule as
+    metrics._elapsed_seconds, duplicated here rather than imported to keep
+    metrics.py free of any cli.py dependency)."""
+    if not start_ts or not end_ts:
+        return "unknown"
+    try:
+        fmt = "%Y-%m-%dT%H:%M:%S%z"
+        return round((datetime.strptime(end_ts, fmt) - datetime.strptime(start_ts, fmt)).total_seconds(), 3)
+    except (ValueError, TypeError):
+        return "unknown"
+
+
 def _snapshot(repo_root: str, run_id: str) -> dict:
     return fingerprint.build_snapshot(repo_root, run_dir_rel=_run_dir_rel(run_id))
 
@@ -378,6 +393,26 @@ def _handle_reverted_changes(
     _print(f"REVERTED_CHANGES_DETECTED。自動処理を停止しました: {run_dir_rel}/{report_filename}")
     _print(f"ChatGPT Review Packet: {run_dir_rel}/chatgpt_review_packet.md")
     return EXTERNAL_CHANGE_EXIT_CODE
+
+
+def _record_test_attempt(repo_root: str, run_id: str, counts: Optional[dict]) -> None:
+    """Minimal test-retry/flakiness bookkeeping (v0.6). Each of
+    implement/qa/escalation runs the configured test command once per call
+    (this is not itself a retry loop); across however many such calls a
+    single run makes, the *first* observed result is never overwritten, so
+    a later attempt passing does not erase the fact that an earlier one
+    failed. transient_failure_observed is set once a run has seen both a
+    FAILED and (later) an OK result."""
+    result = "unknown" if not counts else ("FAILED" if counts.get("failed_bool") else "OK")
+    meta = runstore.load_metadata(repo_root, run_id)
+    metrics = meta.get("metrics", {}) or {}
+    attempts = int(metrics.get("test_attempts", 0)) + 1
+    first_result = metrics.get("first_test_result", result)
+    transient = bool(metrics.get("transient_failure_observed", False)) or (first_result == "FAILED" and result == "OK")
+    runstore.set_metric(repo_root, run_id, "test_attempts", attempts)
+    runstore.set_metric(repo_root, run_id, "first_test_result", first_result)
+    runstore.set_metric(repo_root, run_id, "final_test_result", result)
+    runstore.set_metric(repo_root, run_id, "transient_failure_observed", transient)
 
 
 def _run_tests_with_drift_guard(
@@ -834,6 +869,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
             f.write(combined + f"\n\nsummary: {summary}\n")
         os.remove(tests_log_path + ".tmp")
         runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+        _record_test_attempt(repo_root, run_id, counts)
 
         runstore.update_metadata(
             repo_root, run_id, codex_used=codex_used,
@@ -990,6 +1026,7 @@ def cmd_qa(args: argparse.Namespace) -> int:
             f.write(combined + f"\n\nsummary: {summary}\n")
         os.remove(tests_log_path + ".tmp")
         runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+        _record_test_attempt(repo_root, run_id, counts)
 
         runstore.update_metadata(
             repo_root, run_id, tests_after_qa=summary, tests_after_qa_counts=counts,
@@ -1279,16 +1316,21 @@ def cmd_experiment(args: argparse.Namespace) -> int:
 
 
 def cmd_escalate(args: argparse.Namespace) -> int:
-    """Manually approve an Opus escalation for a run already marked
-    ESCALATION_CANDIDATE.
+    """Approve (and, with --execute, actually run) an Opus escalation for a
+    run already marked ESCALATION_CANDIDATE.
 
-    IMPORTANT: this command never calls the real Claude/Opus CLI. Model
-    Escalation v0.3 stops here by explicit instruction for this turn --
-    implementation, selftest, dry-run, and packet generation only. The
-    plumbing (validation, cost guard, target-model resolution, the exact
-    command a human would run) is in place so a later turn can wire the
-    real `claude --model opus` invocation -- and, further out, a
-    `--auto-escalate` flag -- onto exactly this path without redesigning it.
+    Without --execute: validates everything and records approval only --
+    unchanged from v0.3/v0.4/v0.5 behaviour, no AI call.
+
+    With --execute (Managed Escalation, v0.6): after the same validation,
+    this makes one real, independent `claude_adapter.invoke(role=
+    "escalation", model=<locked escalation model>, ...)` call. It is a
+    fresh invocation with a fresh prompt built only from
+    escalation_packet.md + model_transition_packet.md (see
+    templates.render_escalation_execute_prompt) -- there is no session or
+    conversation object from any prior Sonnet call for this to continue;
+    the plumbing structurally cannot forward one because none is captured
+    or threaded through anywhere in this codebase.
     """
     repo_root = find_repo_root()
     run_id = args.run_id
@@ -1309,6 +1351,9 @@ def cmd_escalate(args: argparse.Namespace) -> int:
     packet_path_abs = runstore.run_path(repo_root, run_id, "escalation_packet.md")
     if not os.path.exists(packet_path_abs):
         raise SystemExit(f"escalation_packet.mdが見つかりません: {run_dir_rel}/escalation_packet.md")
+    transition_packet_path_abs = runstore.run_path(repo_root, run_id, "model_transition_packet.md")
+    if not os.path.exists(transition_packet_path_abs):
+        raise SystemExit(f"model_transition_packet.mdが見つかりません: {run_dir_rel}/model_transition_packet.md")
 
     row = metrics_mod.collect_run(repo_root, run_id)
     opus_calls_so_far = row.get("opus_calls")
@@ -1341,14 +1386,137 @@ def cmd_escalate(args: argparse.Namespace) -> int:
     runstore.update_metadata(repo_root, run_id, escalation={**esc, "approved": True, "to_model": target_model})
     runstore.mark_step(repo_root, run_id, "escalate", "approved_not_executed")
 
-    _print(f"escalation承認: {run_id}（{esc.get('from_model', 'sonnet')} → {target_model}）")
-    _print(f"  Escalation Packet: {run_dir_rel}/escalation_packet.md")
-    _print(
-        "実Opus呼び出しは現時点のagent-flowには未実装です（Model Escalation v0.3はこの直前で意図的に停止しています）。\n"
-        f"  将来この文脈で実行される想定コマンド: claude -p --model {target_model} "
-        f"< {run_dir_rel}/escalation_packet.md"
+    if not getattr(args, "execute", False):
+        _print(f"escalation承認: {run_id}（{esc.get('from_model', 'sonnet')} → {target_model}）")
+        _print(f"  Escalation Packet: {run_dir_rel}/escalation_packet.md")
+        _print(
+            f"実行するには: agent-flow escalate {run_id} --execute\n"
+            f"  （承認のみのこのモードでは実Opus呼び出しは行っていません）"
+        )
+        return 0
+
+    return _execute_escalation(repo_root, run_id, config, meta, policy, target_model, run_dir_rel)
+
+
+def _execute_escalation(
+    repo_root: str, run_id: str, config: dict, meta: dict, policy: dict,
+    target_model: str, run_dir_rel: str,
+) -> int:
+    """The actual Opus call (Managed Escalation, v0.6). Never called from
+    anywhere except cmd_escalate's --execute branch, and never called by
+    this session against a real `claude` binary -- every selftest reaching
+    this function monkeypatches claude_adapter.invoke.
+
+    Drift handling mirrors cmd_implement, not cmd_qa: Opus is *expected* to
+    edit project files (that's the point of granting it edit access), so
+    this only guards against an idle-window external edit beforehand and a
+    revert-looking result afterward -- not "any diff at all", which is
+    what cmd_qa's stricter _active_drift_check would wrongly flag here."""
+    halt = _idle_drift_check(repo_root, run_id, config, meta, "escalate")
+    if halt is not None:
+        return halt
+
+    profile = _resolve_profile(argparse.Namespace(profile=None, auto=False), config)
+    escalation_packet_text = runstore.read_run_file(repo_root, run_id, "escalation_packet.md") or ""
+    transition_packet_text = runstore.read_run_file(repo_root, run_id, "model_transition_packet.md") or ""
+    prompt = templates.render_escalation_execute_prompt(
+        run_id=run_id, repo_root=repo_root, run_dir_rel=run_dir_rel,
+        test_command=config["commands"]["test"],
+        escalation_packet=escalation_packet_text, transition_packet=transition_packet_text,
     )
-    return 0
+    runstore.write_run_file(repo_root, run_id, "opus_escalation_prompt.md", prompt)
+
+    before_paths = gitutil.status_paths(repo_root)
+    log_path = runstore.run_path(repo_root, run_id, "opus_escalation_invoke.log")
+    start_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    try:
+        invocation = claude_adapter.invoke(
+            role="escalation", prompt=prompt, repo_root=repo_root, log_path=log_path,
+            profile=profile, config=config, model=target_model,
+        )
+    except claude_adapter.ClaudeUnavailableError as exc:
+        _print(f"claude CLIが利用できません: {exc}")
+        return 1
+    end_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    after_paths = gitutil.status_paths(repo_root)
+    reverted = gitutil.detect_reverted_paths(before_paths, after_paths)
+    if reverted:
+        runstore.update_metadata(repo_root, run_id, reverted_baseline_paths=sorted(reverted))
+        runstore.mark_step(repo_root, run_id, "escalate", "halted_reverted_changes")
+        return _handle_reverted_changes(repo_root, run_id, config, meta, "escalate", reverted)
+
+    runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+    runstore.bump_metric(repo_root, run_id, "opus_invocation_count")
+    _record_token_usage(
+        repo_root, run_id, "escalation", invocation,
+        requested_model=target_model, policy_model=target_model,
+    )
+    runstore.set_metric(repo_root, run_id, "opus_elapsed_seconds", _seconds_between(start_time, end_time))
+
+    esc = meta.get("escalation") or {}
+    pj = getattr(invocation, "parsed_json", None)
+    actual_models = sorted((pj or {}).get("modelUsage", {}).keys())
+    transition_classification = model_audit.classify_transition(target_model, actual_models)
+
+    _write_model_transition_packet(
+        repo_root, run_id, from_model=policy["default"], to_model=target_model,
+        reason="escalation_executed",
+        req=packet.parse_request_packet(runstore.read_run_file(repo_root, run_id, "request_original.md") or ""),
+        current_state=f"opus invocation exit_code={invocation.result.exit_code}",
+        changed_files=[line.split("|")[0].strip() for line in gitutil.diff_stat(repo_root).splitlines() if "|" in line],
+        relevant_files=[], relevant_functions=[],
+        current_diff_summary=gitutil.diff_stat(repo_root),
+        failing_tests=[], tests_passing="(実行前)",
+        previous_agent_findings=f"{run_dir_rel}/opus_escalation_invoke.log を参照",
+        canonical_rules=list((config.get("context", {}) or {}).get("rules", [])),
+        open_implementation_problem="", invocation_mode="fresh",
+    )
+
+    runstore.update_metadata(
+        repo_root, run_id,
+        escalation={
+            **esc, "approved": True, "executed": True, "to_model": target_model,
+            "invocation_mode": "fresh", "context_policy": "compressed", "full_context_reused": False,
+        },
+        model_usage_status_after_escalation=transition_classification["status"],
+    )
+
+    if not invocation.result.ok:
+        runstore.mark_step(repo_root, run_id, "escalate", "failed", exit_code=invocation.result.exit_code)
+        runstore.update_metadata(repo_root, run_id, final_status="ESCALATION_FAILED")
+        _write_escalation_result_report(repo_root, run_id, config, meta, target_model, ok=False, counts=None)
+        _print(f"Opus呼び出しが失敗しました（exit={invocation.result.exit_code}）。ESCALATION_FAILEDとして記録しました。")
+        return 1
+
+    # Opus finishing without error is not success -- only a configured test
+    # PASS counts. This mirrors cmd_implement/cmd_qa's drift-guarded test run.
+    tests_log_path = runstore.run_path(repo_root, run_id, "tests.log")
+    with open(tests_log_path, "a", encoding="utf-8") as f:
+        f.write(f"\n\n=== {config['commands']['test']} (Opus escalation後, {time.strftime('%Y-%m-%dT%H:%M:%S%z')}) ===\n")
+    summary, combined, counts, drift = _run_tests_with_drift_guard(repo_root, run_id, config, tests_log_path + ".tmp")
+    with open(tests_log_path, "a", encoding="utf-8") as f:
+        f.write(combined + f"\n\nsummary: {summary}\n")
+    os.remove(tests_log_path + ".tmp")
+    runstore.bump_metric(repo_root, run_id, "test_invocation_count")
+    _record_test_attempt(repo_root, run_id, counts)
+    runstore.update_metadata(repo_root, run_id, tests_after_escalation=summary, tests_after_escalation_counts=counts)
+
+    if not drift.is_clean:
+        runstore.mark_step(repo_root, run_id, "escalate", "halted_external_change")
+        return _handle_external_change(
+            repo_root, run_id, config, meta, "test", drift, moment="during", resume_command="escalate",
+        )
+
+    ok = bool(counts) and not counts.get("failed_bool")
+    final_status = "ESCALATION_RESOLVED" if ok else "ESCALATION_FAILED"
+    runstore.update_metadata(repo_root, run_id, final_status=final_status)
+    runstore.mark_step(repo_root, run_id, "escalate", "resolved" if ok else "failed_after_execute")
+    _write_escalation_result_report(repo_root, run_id, config, meta, target_model, ok=ok, counts=counts)
+
+    _print(f"{final_status}: テスト {summary}")
+    _print(f"  ログ: {run_dir_rel}/opus_escalation_invoke.log")
+    return 0 if ok else 1
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:
@@ -1741,7 +1909,7 @@ def _write_model_transition_packet(
     req, current_state: str, changed_files: list[str], relevant_files: list[str],
     relevant_functions: list[str], current_diff_summary: str, failing_tests: list[str],
     tests_passing: str, previous_agent_findings: str, canonical_rules: list[str],
-    open_implementation_problem: str,
+    open_implementation_problem: str, invocation_mode: str = "planned",
 ) -> str:
     """Writes model_transition_packet.md and records context-accounting
     metrics for it (transition_count, byte/char size, which files were
@@ -1763,6 +1931,11 @@ def _write_model_transition_packet(
     transition_record = {
         "from_model": from_model,
         "to_model": to_model,
+        # "planned" (ESCALATION_READY, not executed yet) or "fresh" (v0.6:
+        # --execute actually made a brand-new, independent AI invocation
+        # for to_model -- never a continuation of from_model's session).
+        "invocation_mode": invocation_mode,
+        "context_policy": "compressed",
         "packet_bytes": len(text.encode("utf-8")),
         "packet_chars": len(text),
         "context_files": context_files,
@@ -1774,6 +1947,37 @@ def _write_model_transition_packet(
     runstore.append_metric_record(repo_root, run_id, "model_transitions", transition_record)
     runstore.bump_metric(repo_root, run_id, "transition_count")
     return text
+
+
+def _write_escalation_result_report(
+    repo_root: str, run_id: str, config: dict, meta: dict, target_model: str,
+    *, ok: bool, counts: Optional[dict],
+) -> None:
+    """ESCALATION_RESOLVED / ESCALATION_FAILED outcome packet, written after
+    `agent-flow escalate --execute` has actually run Opus (and, if Opus
+    didn't error, re-run the configured tests)."""
+    row = metrics_mod.collect_run(repo_root, run_id)
+    status = "ESCALATION_RESOLVED" if ok else "ESCALATION_FAILED"
+    if ok:
+        result_summary = f"Opusによる修正後、テストが成功しました（{row.get('total_cost_usd')}ドル）。"
+    elif counts is None:
+        result_summary = "Opus呼び出し自体が失敗しました（ログ参照）。"
+    else:
+        failed_desc = counts.get("failed") if counts.get("failed") is not None else f"exit_code={counts.get('exit_code')}"
+        result_summary = f"Opusによる修正後もテストが失敗しています（{failed_desc}）。"
+
+    observed = row.get("observed_models")
+    observed_list = observed.split(",") if isinstance(observed, str) and observed and observed != metrics_mod.UNKNOWN else []
+    review = packet.render_escalation_result_review_packet(
+        run_id=run_id, request_title=meta.get("request_title") or meta.get("request", ""),
+        status=status, sonnet_attempts=(meta.get("escalation") or {}).get("sonnet_attempts", 0),
+        sonnet_cost=row.get("sonnet_cost_usd"), opus_calls=row.get("opus_calls") if isinstance(row.get("opus_calls"), int) else 0,
+        opus_requested=target_model, opus_observed=observed_list, opus_cost=row.get("opus_cost_usd"),
+        tests_passed=counts.get("passed") if counts else None, tests_failed=counts.get("failed") if counts else None,
+        result_summary=result_summary,
+    )
+    runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
+    runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
 
 
 def _write_escalation_ready(
@@ -1936,10 +2140,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_escalate = sub.add_parser(
         "escalate",
-        help="ESCALATION_CANDIDATEのrunを人間が承認する（実Opus呼び出しは未実装）",
+        help="ESCALATION_CANDIDATEのrunを承認する（--executeで実際にOpusを起動）",
     )
     p_escalate.add_argument("run_id")
     p_escalate.add_argument("--model", default=None, help="Opus役として使うmodel（既定: config.models.escalation = opus）")
+    p_escalate.add_argument(
+        "--execute", action="store_true",
+        help="承認だけでなく、実際にOpusを新規独立invocationとして起動する（Managed Escalation, v0.6）",
+    )
     p_escalate.set_defaults(func=cmd_escalate)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")

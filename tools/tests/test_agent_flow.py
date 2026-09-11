@@ -1888,6 +1888,10 @@ class EscalationTests(unittest.TestCase):
             repo, run_id, "escalation_packet.md",
             "--- AGENT-FLOW ESCALATION PACKET ---\nrun: x\n--- END AGENT-FLOW ESCALATION PACKET ---\n",
         )
+        runstore.write_run_file(
+            repo, run_id, "model_transition_packet.md",
+            "--- AGENT-FLOW MODEL TRANSITION ---\nrun: x\n--- END AGENT-FLOW MODEL TRANSITION ---\n",
+        )
         meta = runstore.load_metadata(repo, run_id)
         meta["metrics"] = {"token_usage_by_call": [
             {"role": "escalate", "models": ["claude-opus-5"], "cost_usd": 1.0,
@@ -2183,6 +2187,10 @@ class ModelPolicyTests(unittest.TestCase):
         runstore.write_run_file(
             repo, run_id, "escalation_packet.md",
             "--- AGENT-FLOW ESCALATION PACKET ---\n--- END AGENT-FLOW ESCALATION PACKET ---\n",
+        )
+        runstore.write_run_file(
+            repo, run_id, "model_transition_packet.md",
+            "--- AGENT-FLOW MODEL TRANSITION ---\n--- END AGENT-FLOW MODEL TRANSITION ---\n",
         )
         # config changes AFTER lock -- escalation target must stay the locked "opus".
         with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
@@ -2690,6 +2698,285 @@ class ModelTransitionTests(unittest.TestCase):
             joined = " ".join(imported)
             for forbidden in ("claude_adapter", "codex_adapter", "subprocess", "gitutil"):
                 self.assertNotIn(forbidden, joined, f"{path} must not import {forbidden}")
+
+
+class ManagedEscalationTests(unittest.TestCase):
+    """Managed Escalation v0.6: agent-flow escalate --execute。実Opusは
+    呼ばず、claude_adapter.invoke(role="escalation") を常にmonkeypatchして検証する。"""
+
+    def setUp(self):
+        self.original_invoke = claude_adapter.invoke
+
+    def tearDown(self):
+        claude_adapter.invoke = self.original_invoke
+
+    def _repo_ready_for_execute(self, *, test_cmd="true", max_opus_calls=1):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "execute確認")
+        cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+        runstore.update_metadata(repo, run_id, escalation=escalation.build_escalation_state(
+            candidate=True, from_model="sonnet", to_model="opus",
+            reason="2回のSonnet修正後もテスト失敗", sonnet_attempts=2,
+        ))
+        runstore.write_run_file(
+            repo, run_id, "escalation_packet.md",
+            "--- AGENT-FLOW ESCALATION PACKET ---\nrun: x\ntask_for_opus:\nFIX_THE_BUG_MARKER\n"
+            "--- END AGENT-FLOW ESCALATION PACKET ---\n",
+        )
+        runstore.write_run_file(
+            repo, run_id, "model_transition_packet.md",
+            "--- AGENT-FLOW MODEL TRANSITION ---\nrun: x\n--- END AGENT-FLOW MODEL TRANSITION ---\n",
+        )
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({"commands": {"test": test_cmd}, "budget": {"max_opus_calls_per_run": max_opus_calls}}, f)
+        return repo, run_id
+
+    def _fake_opus_invoke(self, *, actual_models=("claude-opus-5",), ok=True, edit_files=True):
+        captured = {}
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            captured["model"] = model
+            captured["prompt"] = prompt
+            captured["role"] = role
+            if edit_files:
+                with open(os.path.join(repo_root, "fixed_by_opus.py"), "w", encoding="utf-8") as f:
+                    f.write("# fixed\n")
+            pj = {
+                "total_cost_usd": 1.23,
+                "usage": {"input_tokens": 500, "output_tokens": 200,
+                          "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {m: {} for m in actual_models},
+            }
+            result = type("R", (), {"ok": ok, "exit_code": 0 if ok else 1})()
+            return type("I", (), {"result": result, "parsed_json": pj})()
+
+        claude_adapter.invoke = fake_invoke
+        return captured
+
+    def _execute(self, repo, run_id, *, model=None):
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            return cli.cmd_escalate(argparse.Namespace(run_id=run_id, model=model, execute=True))
+        finally:
+            os.chdir(old_cwd)
+
+    # -- 1/2/3: ESCALATION_READY以外・HUMAN_REQUIRED・EXTERNAL_CHANGEは拒否 ---
+
+    def test_execute_requires_escalation_candidate(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "非candidate確認")
+        try:
+            with self.assertRaises(SystemExit):
+                self._execute(repo, run_id)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_rejected_for_human_required(self):
+        repo, run_id = self._repo_ready_for_execute()
+        runstore.update_metadata(repo, run_id, executor="HUMAN_REQUIRED", halted_human_required=True)
+
+        def boom(*a, **k):
+            raise AssertionError("HUMAN_REQUIREDなのにOpusが呼ばれた")
+        claude_adapter.invoke = boom
+        try:
+            with self.assertRaises(SystemExit):
+                self._execute(repo, run_id)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_rejected_for_external_change(self):
+        repo, run_id = self._repo_ready_for_execute()
+        runstore.update_metadata(repo, run_id, external_change_detected=True)
+
+        def boom(*a, **k):
+            raise AssertionError("EXTERNAL_CHANGE_DETECTEDなのにOpusが呼ばれた")
+        claude_adapter.invoke = boom
+        try:
+            with self.assertRaises(SystemExit):
+                self._execute(repo, run_id)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 4/18: cost guard（max_opus_calls_per_run） ---------------------------
+
+    def test_execute_respects_cost_guard(self):
+        repo, run_id = self._repo_ready_for_execute(max_opus_calls=1)
+        meta = runstore.load_metadata(repo, run_id)
+        meta["metrics"] = {"token_usage_by_call": [
+            {"role": "escalation", "requested_model": "opus", "actual_models": ["claude-opus-5"],
+             "cost_usd": 1.0, "input_tokens": 10, "output_tokens": 10,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        ]}
+        runstore.save_metadata(repo, run_id, meta)
+
+        def boom(*a, **k):
+            raise AssertionError("cost guardで拒否されるはずがOpusが呼ばれた")
+        claude_adapter.invoke = boom
+        try:
+            rc = self._execute(repo, run_id)
+            self.assertEqual(rc, 1)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 5/6: escalation modelはlocked policyから取得、config変更後も不変 -----
+
+    def test_execute_uses_locked_escalation_model_regardless_of_config_change(self):
+        repo, run_id = self._repo_ready_for_execute(test_cmd="true")
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["models"] = {"escalation": "fable"}  # changed AFTER the run's policy was locked
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        captured = self._fake_opus_invoke()
+        try:
+            self._execute(repo, run_id)
+            self.assertEqual(captured["model"], "opus", "escalation targetはlock済みの値であるべき")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 7/8/9: fresh invocation、会話全文非継承、compressed packet利用 --------
+
+    def test_execute_invocation_is_recorded_as_fresh(self):
+        repo, run_id = self._repo_ready_for_execute()
+        self._fake_opus_invoke()
+        try:
+            self._execute(repo, run_id)
+            meta = runstore.load_metadata(repo, run_id)
+            transitions = meta["metrics"]["model_transitions"]
+            self.assertEqual(transitions[-1]["invocation_mode"], "fresh")
+            self.assertEqual(transitions[-1]["context_policy"], "compressed")
+            self.assertFalse(transitions[-1]["full_context_reused"])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_prompt_contains_compressed_packets_not_full_conversation(self):
+        repo, run_id = self._repo_ready_for_execute()
+        captured = self._fake_opus_invoke()
+        try:
+            self._execute(repo, run_id)
+            prompt = captured["prompt"]
+            self.assertIn("FIX_THE_BUG_MARKER", prompt)  # escalation_packet.md content made it through
+            self.assertIn("--- AGENT-FLOW MODEL TRANSITION ---", prompt)  # transition packet too
+            self.assertEqual(captured["role"], "escalation")
+            # Nothing resembling a full prior conversation transcript is
+            # constructed anywhere in this path -- the prompt is built only
+            # from the two packet files plus a fixed instruction template.
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 10/11/12: requested_model/actual_models/Opus usage metrics ----------
+
+    def test_execute_records_requested_and_actual_models(self):
+        repo, run_id = self._repo_ready_for_execute()
+        self._fake_opus_invoke(actual_models=("claude-opus-5",))
+        try:
+            self._execute(repo, run_id)
+            meta = runstore.load_metadata(repo, run_id)
+            records = meta["metrics"]["token_usage_by_call"]
+            last = records[-1]
+            self.assertEqual(last["role"], "escalation")
+            self.assertEqual(last["requested_model"], "opus")
+            self.assertEqual(last["actual_models"], ["claude-opus-5"])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_updates_opus_usage_metrics(self):
+        repo, run_id = self._repo_ready_for_execute()
+        self._fake_opus_invoke()
+        try:
+            self._execute(repo, run_id)
+            row = metrics_mod.collect_run(repo, run_id)
+            self.assertEqual(row.get("opus_calls"), 1)
+            self.assertGreater(row.get("opus_cost_usd"), 0)
+            self.assertNotEqual(row.get("opus_elapsed_seconds"), metrics_mod.UNKNOWN)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 13/14: test PASS/FAILによるESCALATION_RESOLVED/FAILED ---------------
+
+    def test_execute_test_pass_resolves(self):
+        repo, run_id = self._repo_ready_for_execute(test_cmd="true")
+        self._fake_opus_invoke()
+        try:
+            rc = self._execute(repo, run_id)
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["final_status"], "ESCALATION_RESOLVED")
+            self.assertIn("ESCALATION_RESOLVED", runstore.read_run_file(repo, run_id, "chatgpt_review_packet.md"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_test_fail_marks_failed(self):
+        repo, run_id = self._repo_ready_for_execute(test_cmd="false")
+        self._fake_opus_invoke()
+        try:
+            rc = self._execute(repo, run_id)
+            self.assertEqual(rc, 1)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["final_status"], "ESCALATION_FAILED")
+            self.assertIn("ESCALATION_FAILED", runstore.read_run_file(repo, run_id, "chatgpt_review_packet.md"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_opus_cli_error_itself_marks_failed_without_running_tests(self):
+        repo, run_id = self._repo_ready_for_execute(test_cmd="true")
+        self._fake_opus_invoke(ok=False)
+        try:
+            rc = self._execute(repo, run_id)
+            self.assertEqual(rc, 1)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["final_status"], "ESCALATION_FAILED")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 15: 失敗後、2回目のOpus呼び出しを自動実行しない -----------------------
+
+    def test_execute_does_not_auto_retry_opus_after_failure(self):
+        repo, run_id = self._repo_ready_for_execute(test_cmd="false", max_opus_calls=1)
+        self._fake_opus_invoke()
+        try:
+            rc1 = self._execute(repo, run_id)
+            self.assertEqual(rc1, 1)
+
+            def boom(*a, **k):
+                raise AssertionError("max_opus_calls_per_run=1のはずが2回目のOpusが呼ばれた")
+            claude_adapter.invoke = boom
+            rc2 = self._execute(repo, run_id)
+            self.assertEqual(rc2, 1)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 16/17: MODEL_MISMATCH / MIXED_USAGE audit ----------------------------
+
+    def test_execute_flags_model_mismatch_when_opus_never_billed(self):
+        repo, run_id = self._repo_ready_for_execute()
+        self._fake_opus_invoke(actual_models=("claude-sonnet-5",))
+        try:
+            self._execute(repo, run_id)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["model_usage_status_after_escalation"], model_audit.STATUS_MODEL_MISMATCH)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_execute_flags_mixed_usage_when_opus_plus_helper_model_billed(self):
+        repo, run_id = self._repo_ready_for_execute()
+        self._fake_opus_invoke(actual_models=("claude-opus-5", "claude-haiku-4-5-20251001"))
+        try:
+            self._execute(repo, run_id)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["model_usage_status_after_escalation"], model_audit.STATUS_MIXED_USAGE)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 23: 破壊的操作なし（claude_adapterのescalation role追加分含む） -------
+
+    def test_claude_adapter_escalation_role_gets_no_extra_destructive_allowance(self):
+        implement_scope = claude_adapter.resolve_tools("implement", "manual")
+        escalation_scope = claude_adapter.resolve_tools("escalation", "manual")
+        self.assertEqual(set(escalation_scope["disallowed"]), set(implement_scope["disallowed"]))
+        for pattern in claude_adapter.DESTRUCTIVE_DISALLOW:
+            self.assertIn(pattern, escalation_scope["disallowed"])
 
 
 if __name__ == "__main__":
