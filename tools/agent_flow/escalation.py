@@ -1,13 +1,23 @@
 """Opus escalation candidate detection.
 
-Model strategy this module exists to enforce:
+Model strategy this module exists to enforce (v0.5: escalation eligibility
+is decided at *runtime*, independent of which workflow the request started
+in -- initial static risk only ever decided which workflow to enter, never
+whether escalation is allowed):
 
-    LOW    -> Sonnet implement only (fast path; see preflight.py)
-    MEDIUM -> Sonnet planner + implement + QA + Sonnet fixes (baseline)
-    HIGH   -> baseline workflow by default. NOT auto-escalated to Opus.
-              Only becomes an escalation *candidate* if a whitelisted
-              condition below is actually met.
+    LOW    -> fast path first. A test failure there can fall back to the
+              full baseline workflow (Sonnet fix rounds), and *that* can
+              still become an escalation candidate -- LOW no longer bans it.
+    MEDIUM -> Sonnet planner + implement + QA + Sonnet fixes (baseline).
+              Exhausting the fix-round budget can become a candidate too.
+    HIGH   -> baseline workflow by default, same candidate path as above.
     (HUMAN_REQUIRED is a separate axis entirely -- see EXCLUDED_STATUSES.)
+
+What actually gates escalation is check_preconditions(): the spec must be
+confirmed, the run must not be HUMAN_REQUIRED/EXTERNAL_CHANGE_DETECTED/
+REVERTED_CHANGES_DETECTED, and there must be no canonical-spec-conflict
+signal from preflight. Only once every precondition holds does evaluate()
+look at the round-count/self-report whitelist below.
 
 Core rule this module must never violate: spec ambiguity is never Opus's
 job to resolve. "A more capable model may decide the spec on its own" is
@@ -16,6 +26,12 @@ an escalation candidate -- the two must never be conflated. Opus is invoked
 (later, manually, by a human running `agent-flow escalate <RUN_ID>`) only to
 apply *more reasoning* to an already-confirmed spec that Sonnet has
 concretely failed to implement within a bounded number of attempts.
+
+Escalation is a staged fallback, never an immediate substitute for a first
+failure: a request only reaches evaluate() with a real chance of becoming a
+candidate after it has already gone through the normal Sonnet fix-round
+loop (see cli.py's _auto_fix_loop) -- there is no code path that jumps a
+LOW-risk fast-path failure straight to Opus.
 
 No real Opus (or Sonnet) call happens anywhere in this module -- it only
 classifies metadata/text that some other part of the pipeline already
@@ -37,6 +53,12 @@ EXCLUDED_STATUSES = (
     "EXTERNAL_CHANGE_DETECTED",
     "REVERTED_CHANGES_DETECTED",
 )
+
+# preflight.py rule IDs that mean "this request conflicts with (or tries to
+# rewrite) the canonical spec". A request carrying one of these can never
+# become an escalation candidate, regardless of risk level -- Opus is not
+# there to arbitrate a spec conflict, only to implement an agreed spec.
+CANONICAL_CONFLICT_SIGNALS = ("R09b_spec_edit", "R09c_self_contradiction")
 
 CONDITION_TEST_FAILURE = "C1_test_failure_after_implementation"
 CONDITION_ROUNDS_EXHAUSTED = "C2_fix_rounds_exhausted"
@@ -109,6 +131,40 @@ def scan_sonnet_escalation_signal(text: str) -> Optional[dict]:
     return {"condition": condition, "reason": m.group("reason").strip()}
 
 
+def check_preconditions(
+    meta: dict, req=None, preflight_signals: Optional[list[str]] = None,
+) -> Optional[EscalationDecision]:
+    """Hard gate, checked before any whitelist condition. Returns a
+    non-candidate EscalationDecision if a precondition fails, else None
+    (meaning: proceed to the round-count/self-report whitelist).
+
+    `req` (a parsed RequestPacket) and `preflight_signals` are optional so
+    every pre-v0.5 caller of evaluate() -- which never supplied them --
+    keeps working unchanged: without a req, the design-confirmed check is
+    skipped (there's nothing to check), and without preflight_signals, the
+    canonical-conflict check is skipped likewise. cli.py's real call sites
+    always supply both."""
+    excluded = is_excluded(meta)
+    if excluded:
+        return EscalationDecision(
+            candidate=False, excluded_by=excluded,
+            reason=f"{excluded} はOpus escalationの対象外（人間の判断が必要な事象のため）",
+        )
+    if req is not None:
+        design_status = (getattr(req, "design_status", None) or "").strip().lower()
+        if design_status != "confirmed":
+            return EscalationDecision(
+                candidate=False,
+                reason="design_statusがconfirmedではないため対象外（仕様不明はHUMAN_REQUIREDへ）",
+            )
+    if preflight_signals and (set(preflight_signals) & set(CANONICAL_CONFLICT_SIGNALS)):
+        return EscalationDecision(
+            candidate=False,
+            reason="canonical仕様との矛盾/書き換えシグナルがあるため対象外",
+        )
+    return None
+
+
 def evaluate(
     meta: dict,
     config: dict,
@@ -116,19 +172,18 @@ def evaluate(
     sonnet_attempts: int,
     test_counts: Optional[dict],
     sonnet_report_text: str = "",
+    req=None,
+    preflight_signals: Optional[list[str]] = None,
 ) -> EscalationDecision:
     """Whether the current failure is an Opus escalation candidate.
 
-    Only ever called for HIGH-risk runs by the caller (cli.py) -- MEDIUM
-    failures use the existing FAILED report, not escalation, per the model
-    strategy above.
+    Called for any risk level (v0.5) -- initial risk decides which
+    workflow a request enters, not whether it may later escalate. What
+    actually gates this is check_preconditions() below.
     """
-    excluded = is_excluded(meta)
-    if excluded:
-        return EscalationDecision(
-            candidate=False, excluded_by=excluded,
-            reason=f"{excluded} はOpus escalationの対象外（人間の判断が必要な事象のため）",
-        )
+    pre = check_preconditions(meta, req, preflight_signals)
+    if pre is not None:
+        return pre
 
     signal = scan_sonnet_escalation_signal(sonnet_report_text)
     if signal:

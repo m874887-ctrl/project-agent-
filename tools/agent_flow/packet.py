@@ -38,6 +38,8 @@ REVIEW_START = "--- CHATGPT REVIEW PACKET ---"
 REVIEW_END = "--- END CHATGPT REVIEW PACKET ---"
 ESCALATION_START = "--- AGENT-FLOW ESCALATION PACKET ---"
 ESCALATION_END = "--- END AGENT-FLOW ESCALATION PACKET ---"
+TRANSITION_START = "--- AGENT-FLOW MODEL TRANSITION ---"
+TRANSITION_END = "--- END AGENT-FLOW MODEL TRANSITION ---"
 
 KNOWN_FIELDS = ("title", "priority", "goal", "requirements", "do_not_change", "design_status", "notes")
 _LIST_FIELDS = ("requirements", "do_not_change")
@@ -263,6 +265,15 @@ def render_escalation_review_packet(
     to_model: str = "Opus",
     opus_context_note: str = "Escalation Packet作成済み",
     human_action: str = "Opus escalationを実行するか確認してください。",
+    # v0.5: runtime escalation no longer depends on initial risk, so the
+    # packet says which risk this run actually started as, and whether it
+    # got here via a fast-path fallback (a LOW-risk request that failed and
+    # fell back to the full baseline before exhausting its fix rounds) --
+    # both optional so pre-v0.5 callers/tests keep working unchanged.
+    initial_risk: Optional[str] = None,
+    fallback_used: Optional[bool] = None,
+    transition_context: str = "compressed",
+    full_context_reused: bool = False,
 ) -> str:
     """ESCALATION_READY variant of the ChatGPT Review Packet -- a distinct
     field shape from render_review_packet() because the audience's question
@@ -277,6 +288,13 @@ def render_escalation_review_packet(
     else:
         tests_line = f"{tests_passed} passed / {tests_failed} failed"
     cost_line = f"${cost_so_far}" if isinstance(cost_so_far, (int, float)) else "unknown"
+    extra = ""
+    if initial_risk is not None or fallback_used is not None:
+        extra = f"""
+initial_risk: {initial_risk or 'unknown'}
+sonnet_attempts: {sonnet_attempts}
+fallback_used: {'true' if fallback_used else 'false'}
+"""
     return f"""{REVIEW_START}
 
 status: ESCALATION_READY
@@ -289,7 +307,7 @@ sonnet:
 - attempts: {sonnet_attempts}
 - tests: {tests_line}
 - cost: {cost_line}
-
+{extra}
 reason:
 {reason}
 
@@ -301,6 +319,12 @@ proposed:
 
 opus_context:
 {opus_context_note}
+
+transition:
+  from: {from_model}
+  to: {to_model}
+  context: {transition_context}
+  full_context_reused: {'true' if full_context_reused else 'false'}
 
 human_action:
 {human_action}
@@ -398,4 +422,101 @@ task_for_opus:
 {task_for_opus}
 
 {ESCALATION_END}
+"""
+
+
+def render_model_transition_packet(
+    *,
+    run_id: str,
+    from_model: str,
+    to_model: str,
+    reason: str,
+    goal: str,
+    confirmed_requirements: list[str],
+    do_not_change: list[str],
+    current_state: str,
+    changed_files: list[str],
+    relevant_files: list[str],
+    relevant_functions: list[str],
+    current_diff_summary: str,
+    failing_tests: list[str],
+    tests_passing: str,
+    previous_agent_findings: str,
+    canonical_rules: list[str],
+    open_implementation_problem: str,
+) -> str:
+    """Generic, direction-agnostic model handoff packet (v0.5).
+
+    Used whenever the acting model's *family* changes (Sonnet -> Opus,
+    and symmetrically Opus -> Sonnet once a future reverse-transition path
+    exists) so the new model gets a compressed, curated handoff instead of
+    the entire prior conversation. `from_model`/`to_model` are just labels
+    here; nothing about this function is Opus-specific, which is what lets
+    the same shape serve a future reverse transition unmodified.
+
+    context_policy is hardcoded to "compressed_handoff" and
+    full_previous_conversation_included is hardcoded to "false" -- this is
+    a structural guarantee of this function, not a configurable knob. A
+    caller cannot accidentally produce a packet that claims to include the
+    full conversation, because there is no parameter for that here.
+
+    Callers MUST NOT pass in: full chat transcripts, a planner's complete
+    raw output, past runs' full contents, full git history, full test
+    logs, or unrelated source files. Every field here is meant to already
+    be a summary/reference (see docs/AGENT_FLOW.md's context-minimization
+    section) -- this function does not truncate or summarize for you.
+    """
+    return f"""{TRANSITION_START}
+
+run: {run_id}
+from_model: {from_model}
+to_model: {to_model}
+reason: {reason}
+
+goal:
+{goal}
+
+confirmed_requirements:
+{_bulleted(confirmed_requirements)}
+
+do_not_change:
+{_bulleted(do_not_change)}
+
+current_state:
+{current_state or '(なし)'}
+
+changed_files:
+{_bulleted(changed_files)}
+
+relevant_files:
+{_bulleted(relevant_files)}
+
+relevant_functions:
+{_bulleted(relevant_functions)}
+
+current_diff_summary:
+{current_diff_summary or '(なし)'}
+
+failing_tests:
+{_bulleted(failing_tests)}
+
+tests_passing:
+{tests_passing or '(不明)'}
+
+previous_agent_findings:
+{previous_agent_findings or '(なし)'}
+
+canonical_rules:
+{_bulleted(canonical_rules)}
+
+open_implementation_problem:
+{open_implementation_problem or '(なし)'}
+
+context_policy:
+compressed_handoff
+
+full_previous_conversation_included:
+false
+
+{TRANSITION_END}
 """

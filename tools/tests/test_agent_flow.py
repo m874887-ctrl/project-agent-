@@ -2317,5 +2317,380 @@ class ModelPolicyTests(unittest.TestCase):
             self.assertNotIn(forbidden, joined, f"model_audit.py must not import {forbidden}")
 
 
+MEDIUM_RISK_PACKET = LOW_RISK_PACKET  # used with make_preflight_repo(with_rules=False) for MEDIUM
+
+
+class ModelTransitionTests(unittest.TestCase):
+    """Context Transition v0.5: newでのpolicy lock、legacy fallback、
+    risk非依存のruntime escalation、model_transition_packet.md、
+    context accounting。実Claude/Opusは呼ばない。"""
+
+    def setUp(self):
+        self.original_invoke = claude_adapter.invoke
+        self.calls: list = []
+
+    def tearDown(self):
+        claude_adapter.invoke = self.original_invoke
+
+    # -- 1/2: new時にlock、new後のconfig変更でも不変 -------------------------
+
+    def test_cmd_new_locks_model_policy_immediately(self):
+        repo = make_fixture_repo()
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write("シンプルな確認用request")
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=None, file="req.md", clipboard=False, model=None)), 0)
+        finally:
+            os.chdir(old_cwd)
+        try:
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertIsNotNone(meta.get("model_policy"), "cmd_newの時点でmodel policyがlockされているべき")
+            self.assertEqual(meta["model_policy"]["default"], "sonnet")
+            self.assertEqual(meta.get("model_transition_policy"), {"mode": "compressed", "inherit_full_context": False})
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_config_change_after_new_does_not_change_the_run(self):
+        repo = make_fixture_repo()
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write("config変更耐性の確認用request")
+            cli.cmd_new(argparse.Namespace(request=None, file="req.md", clipboard=False, model=None))
+            run_id = runstore.get_current(repo)
+            with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+                json.dump({"models": {"default": "opus"}}, f)
+            # plan相当の呼び出し（_lock_model_policy）がlock済みpolicyを再利用するはず。
+            policy = cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+        finally:
+            os.chdir(old_cwd)
+        try:
+            self.assertEqual(policy["default"], "sonnet")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 3: legacy run（cmd_newを経由しない）は最初のAI callでfallback lock ---
+
+    def test_legacy_run_without_cmd_new_locks_on_first_ai_call(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "legacy run確認")  # cmd_newを経由しない
+        meta = runstore.load_metadata(repo, run_id)
+        self.assertIsNone(meta.get("model_policy"), "前提: create_run直後はまだlockされていない")
+        try:
+            policy = cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+            self.assertEqual(policy["default"], "sonnet")
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertIsNotNone(meta.get("model_policy"))
+            self.assertIsNotNone(meta.get("model_transition_policy"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 4/5/6: LOW fast path の段階的escalation ------------------------------
+
+    def _install_fake_low_flow(self, *, always_fail_qa=True):
+        calls = self.calls
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            calls.append(role)
+            run_id = runstore.get_current(repo_root)
+            if role == "planner":
+                runstore.write_run_file(repo_root, run_id, "claude_plan.md", "## 推奨executor\nCLAUDE\n")
+            elif role == "implement":
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", "実行者: CLAUDE\n実装しました。\n")
+            elif role == "qa":
+                if runstore.read_run_file(repo_root, run_id, "claude_qa.md") is None:
+                    suffix = ""
+                else:
+                    n = 2
+                    while runstore.read_run_file(repo_root, run_id, f"claude_qa_{n:03d}.md") is not None:
+                        n += 1
+                    suffix = f"_{n:03d}"
+                runstore.write_run_file(
+                    repo_root, run_id, f"claude_qa{suffix}.md",
+                    "# Claude QA Report\n\n原因を調査したが、この修正では解決できなかった。\n",
+                )
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+
+    def _low_risk_fallback_repo(self, *, max_sonnet_fix_rounds=2, max_auto_fix_rounds=5):
+        repo = make_preflight_repo(fast_path="auto", test_cmd="false")
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["workflow"]["fast_path_on_test_failure"] = "fallback_to_qa"
+        cfg["workflow"]["max_sonnet_fix_rounds"] = max_sonnet_fix_rounds
+        cfg["workflow"]["max_auto_fix_rounds"] = max_auto_fix_rounds
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        return repo
+
+    def _run_low(self, repo):
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write(LOW_RISK_PACKET)
+            return cli.cmd_run(argparse.Namespace(
+                request=None, file="req.md", clipboard=False, auto=True, stop_after_plan=False,
+                no_codex=False, claude_only=False, claude=True, dry_run=False, model=None, mode=None,
+            ))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_low_fast_path_pass_has_no_escalation(self):
+        repo = make_preflight_repo(fast_path="auto", test_cmd="true")
+        self._install_fake_low_flow()
+        try:
+            rc = self._run_low(repo)
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(repo, runstore.get_current(repo))
+            self.assertIsNone(meta.get("escalation"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_low_fast_path_persistent_failure_goes_through_fallback_before_escalating(self):
+        repo = self._low_risk_fallback_repo(max_sonnet_fix_rounds=2, max_auto_fix_rounds=5)
+        self._install_fake_low_flow()
+        try:
+            rc = self._run_low(repo)
+            self.assertEqual(rc, cli.ESCALATION_EXIT_CODE, "LOWでもfix上限到達でescalationできるべき（廃止された制約）")
+            meta = runstore.load_metadata(repo, runstore.get_current(repo))
+            self.assertTrue(meta["escalation"]["candidate"])
+            # Staged, not immediate: this run only reaches escalation because
+            # its LOW-risk fast path failed and fell back to the full
+            # baseline workflow first -- never a direct fast-path-fail-to-
+            # Opus jump.
+            self.assertTrue(meta.get("fast_path_fallback"), "即Opusではなく、baseline fallbackを経由しているべき")
+            self.assertEqual(meta["preflight_risk"], preflight.RISK_LOW, "initial riskはLOWのまま（判定はworkflow選択のみに使う）")
+            self.assertIsNotNone(runstore.read_run_file(repo, runstore.get_current(repo), "model_transition_packet.md"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 7: MEDIUMで修正上限到達 → ESCALATION_READY --------------------------
+
+    def test_medium_risk_persistent_failure_escalates(self):
+        repo = make_preflight_repo(fast_path="off", with_rules=False, test_cmd="false")  # missing spec -> MEDIUM
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["workflow"]["max_sonnet_fix_rounds"] = 2
+        cfg["workflow"]["max_auto_fix_rounds"] = 5
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        self._install_fake_low_flow()
+        try:
+            rc = self._run_low(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["preflight_risk"], preflight.RISK_MEDIUM)
+            self.assertEqual(rc, cli.ESCALATION_EXIT_CODE)
+            self.assertTrue(meta["escalation"]["candidate"])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 9/10: HUMAN_REQUIRED/EXTERNAL_CHANGEはescalation禁止（precondition経由）--
+
+    def test_unconfirmed_design_status_blocks_escalation_even_at_round_limit(self):
+        decision = escalation.evaluate(
+            {}, {"workflow": {"max_sonnet_fix_rounds": 1}}, sonnet_attempts=5,
+            test_counts={"failed_bool": True, "failed": 1},
+            req=packet.parse_request_packet(LOW_RISK_PACKET.replace("confirmed", "draft")),
+            preflight_signals=["R01_design_status"],
+        )
+        self.assertFalse(decision.candidate)
+
+    def test_canonical_conflict_signal_blocks_escalation(self):
+        decision = escalation.evaluate(
+            {}, {"workflow": {"max_sonnet_fix_rounds": 1}}, sonnet_attempts=5,
+            test_counts={"failed_bool": True, "failed": 1},
+            req=packet.parse_request_packet(LOW_RISK_PACKET),
+            preflight_signals=["R09c_self_contradiction"],
+        )
+        self.assertFalse(decision.candidate)
+
+    def test_human_required_blocks_escalation_regardless_of_risk(self):
+        decision = escalation.evaluate(
+            {"executor": "HUMAN_REQUIRED", "halted_human_required": True},
+            {"workflow": {"max_sonnet_fix_rounds": 1}}, sonnet_attempts=5,
+            test_counts={"failed_bool": True, "failed": 1},
+            req=packet.parse_request_packet(LOW_RISK_PACKET), preflight_signals=[],
+        )
+        self.assertFalse(decision.candidate)
+        self.assertEqual(decision.excluded_by, "HUMAN_REQUIRED")
+
+    def test_external_change_blocks_escalation_regardless_of_risk(self):
+        decision = escalation.evaluate(
+            {"external_change_detected": True},
+            {"workflow": {"max_sonnet_fix_rounds": 1}}, sonnet_attempts=5,
+            test_counts={"failed_bool": True, "failed": 1},
+            req=packet.parse_request_packet(LOW_RISK_PACKET), preflight_signals=[],
+        )
+        self.assertFalse(decision.candidate)
+        self.assertEqual(decision.excluded_by, "EXTERNAL_CHANGE_DETECTED")
+
+    # -- 11/12/13/14: model_transition_packet.md ------------------------------
+
+    def test_render_model_transition_packet_contains_required_fields(self):
+        text = packet.render_model_transition_packet(
+            run_id="r1", from_model="sonnet", to_model="opus", reason="fix上限到達",
+            goal="subtractを追加する", confirmed_requirements=["subtract(a,b)を追加"],
+            do_not_change=["add()の既存挙動"], current_state="tests failing",
+            changed_files=["calc.py"], relevant_files=["calc.py"], relevant_functions=["subtract"],
+            current_diff_summary="1 file changed", failing_tests=["test_subtract"],
+            tests_passing="passed=3", previous_agent_findings="原因不明",
+            canonical_rules=["RULES.md"], open_implementation_problem="境界値でずれる",
+        )
+        self.assertIn("--- AGENT-FLOW MODEL TRANSITION ---", text)
+        for label in (
+            "run:", "from_model:", "to_model:", "reason:", "goal:", "confirmed_requirements:",
+            "do_not_change:", "current_state:", "changed_files:", "relevant_files:",
+            "relevant_functions:", "current_diff_summary:", "failing_tests:", "tests_passing:",
+            "previous_agent_findings:", "canonical_rules:", "open_implementation_problem:",
+            "context_policy:", "full_previous_conversation_included:",
+        ):
+            self.assertIn(label, text, f"model_transition_packet.md missing field: {label}")
+        self.assertIn("context_policy:\ncompressed_handoff", text)
+        self.assertIn("full_previous_conversation_included:\nfalse", text)
+        self.assertIn("--- END AGENT-FLOW MODEL TRANSITION ---", text)
+
+    def test_transition_packet_never_embeds_a_full_conversation_marker(self):
+        # The function has no parameter that could carry a full transcript;
+        # this proves passing a deliberately oversized "finding" still only
+        # ends up as exactly what was passed (a summary is the caller's
+        # responsibility), not silently expanded or duplicated.
+        text = packet.render_model_transition_packet(
+            run_id="r1", from_model="sonnet", to_model="opus", reason="x",
+            goal="g", confirmed_requirements=[], do_not_change=[], current_state="s",
+            changed_files=[], relevant_files=[], relevant_functions=[],
+            current_diff_summary="d", failing_tests=[], tests_passing="p",
+            previous_agent_findings="FINDINGS_MARKER", canonical_rules=[],
+            open_implementation_problem="o",
+        )
+        self.assertEqual(text.count("FINDINGS_MARKER"), 1)
+
+    def test_reverse_direction_transition_packet_is_symmetric(self):
+        text = packet.render_model_transition_packet(
+            run_id="r1", from_model="opus", to_model="sonnet", reason="Opusが原因を特定・修正済み",
+            goal="g", confirmed_requirements=[], do_not_change=[], current_state="fixed",
+            changed_files=["calc.py"], relevant_files=["calc.py"], relevant_functions=[],
+            current_diff_summary="d", failing_tests=[], tests_passing="passed=5",
+            previous_agent_findings="Opusの発見内容の要約", canonical_rules=[],
+            open_implementation_problem="(解決済み、通常作業へ復帰)",
+        )
+        self.assertIn("from_model: opus", text)
+        self.assertIn("to_model: sonnet", text)
+        self.assertIn("full_previous_conversation_included:\nfalse", text)
+
+    def test_escalation_writes_a_context_limited_transition_packet(self):
+        repo = self._low_risk_fallback_repo(max_sonnet_fix_rounds=2, max_auto_fix_rounds=5)
+        self._install_fake_low_flow()
+        try:
+            rc = self._run_low(repo)
+            run_id = runstore.get_current(repo)
+            self.assertEqual(rc, cli.ESCALATION_EXIT_CODE)
+            text = runstore.read_run_file(repo, run_id, "model_transition_packet.md")
+            self.assertIsNotNone(text)
+            self.assertIn("from_model: sonnet", text)
+            self.assertIn("to_model: opus", text)
+
+            meta = runstore.load_metadata(repo, run_id)
+            transitions = meta["metrics"]["model_transitions"]
+            self.assertEqual(len(transitions), 1)
+            self.assertEqual(transitions[0]["context_files"], ["model_transition_packet.md"])
+            self.assertFalse(transitions[0]["full_context_reused"])
+
+            row = metrics_mod.collect_run(repo, run_id)
+            self.assertEqual(row.get("transition_count"), 1)
+            self.assertEqual(row.get("transition_from_model"), "sonnet")
+            self.assertEqual(row.get("transition_to_model"), "opus")
+            self.assertGreater(row.get("transition_packet_bytes"), 0)
+            self.assertEqual(row.get("transition_context_files"), "model_transition_packet.md")
+            self.assertFalse(row.get("full_context_reused"))
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 15: Sonnet→Opusは独立invocationとして構成される（会話継続の禁止）------
+
+    def test_escalation_flow_never_invokes_claude_adapter_with_opus(self):
+        repo = self._low_risk_fallback_repo(max_sonnet_fix_rounds=2, max_auto_fix_rounds=5)
+        calls_with_model = []
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            calls_with_model.append(model)
+            run_id = runstore.get_current(repo_root)
+            if role == "planner":
+                runstore.write_run_file(repo_root, run_id, "claude_plan.md", "## 推奨executor\nCLAUDE\n")
+            elif role == "implement":
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", "実行者: CLAUDE\n")
+            elif role == "qa":
+                if runstore.read_run_file(repo_root, run_id, "claude_qa.md") is None:
+                    suffix = ""
+                else:
+                    n = 2
+                    while runstore.read_run_file(repo_root, run_id, f"claude_qa_{n:03d}.md") is not None:
+                        n += 1
+                    suffix = f"_{n:03d}"
+                runstore.write_run_file(repo_root, run_id, f"claude_qa{suffix}.md", "# QA\n直らない。\n")
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+        try:
+            rc = self._run_low(repo)
+            self.assertEqual(rc, cli.ESCALATION_EXIT_CODE)
+            self.assertTrue(all(m != "opus" for m in calls_with_model),
+                             "escalation決定までの全呼び出しはSonnetであるべき（Opusは別invocation）")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 16: Opus→Sonnetもpacket方式（構造のみ、テスト#11相当を逆方向で確認済み）--
+    # test_reverse_direction_transition_packet_is_symmetric で検証済み。
+
+    # -- classify_transition: 期待したto_model familyが確認できない場合 --------
+
+    def test_classify_transition_consistent(self):
+        self.assertEqual(
+            model_audit.classify_transition("opus", ["claude-opus-5"])["status"], model_audit.STATUS_CONSISTENT,
+        )
+
+    def test_classify_transition_mismatch_when_expected_family_absent(self):
+        self.assertEqual(
+            model_audit.classify_transition("opus", ["claude-sonnet-5"])["status"], model_audit.STATUS_MODEL_MISMATCH,
+        )
+
+    def test_classify_transition_unverified_when_no_actual_usage_yet(self):
+        self.assertEqual(
+            model_audit.classify_transition("opus", [])["status"], model_audit.STATUS_UNVERIFIED,
+        )
+
+    # -- 17: max_opus_calls_per_run は維持されている --------------------------
+
+    def test_max_opus_calls_per_run_still_enforced_after_v05_changes(self):
+        allowed, _ = escalation.check_budget(opus_calls_so_far=1, total_cost_so_far=0.0, config={"budget": {"max_opus_calls_per_run": 1}})
+        self.assertFalse(allowed)
+
+    # -- 22: 破壊的git操作なし（今回追加した関数のソース検査） -----------------
+
+    def test_new_v05_functions_do_not_touch_git_or_call_ai_adapters(self):
+        import ast
+        for path in (escalation.__file__, model_audit.__file__):
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            imported: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported += [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    imported.append(node.module or "")
+                    imported += [f"{node.module or ''}.{alias.name}" for alias in node.names]
+            joined = " ".join(imported)
+            for forbidden in ("claude_adapter", "codex_adapter", "subprocess", "gitutil"):
+                self.assertNotIn(forbidden, joined, f"{path} must not import {forbidden}")
+
+
 if __name__ == "__main__":
     unittest.main()

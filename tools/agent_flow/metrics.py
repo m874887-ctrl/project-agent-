@@ -58,6 +58,10 @@ FIELDS = (
     # Model Policy Lock / Model Usage Audit v0.4.
     "requested_models", "observed_models", "model_usage_status",
     "model_policy_drift", "model_policy_locked_at",
+    # Context Transition v0.5.
+    "transition_count", "transition_from_model", "transition_to_model",
+    "transition_packet_bytes", "transition_packet_chars",
+    "transition_context_files", "full_context_reused",
 )
 
 UNCACHED_EQUIVALENT_NOTE = (
@@ -316,6 +320,8 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
 
     model_policy = meta.get("model_policy") or {}
     drift = meta.get("model_policy_drift")
+    transitions = metrics.get("model_transitions") or []
+    last_transition = transitions[-1] if transitions else None
 
     role_counts: dict[str, int] = {}
     for record in records:
@@ -380,6 +386,16 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         # distinct from "never checked". See config.detect_model_policy_drift.
         "model_policy_drift": _describe_drift(drift) if drift else "",
         "model_policy_locked_at": model_policy.get("locked_at", UNKNOWN),
+        "transition_count": len(transitions),
+        # "" / 0 (not UNKNOWN) when there were zero transitions -- that is
+        # itself a known fact ("this run never transitioned models"), not a
+        # measurement gap.
+        "transition_from_model": last_transition.get("from_model", "") if last_transition else "",
+        "transition_to_model": last_transition.get("to_model", "") if last_transition else "",
+        "transition_packet_bytes": last_transition.get("packet_bytes", 0) if last_transition else 0,
+        "transition_packet_chars": last_transition.get("packet_chars", 0) if last_transition else 0,
+        "transition_context_files": ",".join(last_transition.get("context_files", [])) if last_transition else "",
+        "full_context_reused": any(t.get("full_context_reused") for t in transitions) if transitions else False,
         **token_values,
     }
     return RunMetrics(run_id=run_id, values={k: values.get(k, UNKNOWN) for k in FIELDS})

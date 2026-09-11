@@ -96,6 +96,27 @@ def aggregate_status(statuses: list[str]) -> str:
     return max(statuses, key=lambda s: SEVERITY.get(s, SEVERITY[STATUS_UNVERIFIED]))
 
 
+def classify_transition(expected_to_model: Optional[str], actual_models_after: Optional[list[str]]) -> dict:
+    """Whether a model transition's *destination* actually shows up in the
+    post-transition call's billed models (v0.5 context accounting).
+
+    This is deliberately just classify_usage() with the transition's
+    expected destination standing in for "requested_model" -- a
+    Sonnet->Opus transition is, from the audit's point of view, nothing
+    more than "the next call should be billed as the `to_model` family".
+    Kept as its own named entry point (rather than making every caller
+    remember to pass expected_to_model as if it were a request) so the
+    intent at call sites stays clear, and so this is the one place that
+    would need to change if transition auditing ever needs to differ from
+    ordinary requested-vs-actual classification.
+
+    No real Opus call has been made as of v0.5 -- this exists so that
+    when one eventually is, `expected_to_model="opus"` with an empty or
+    non-opus actual_models_after is caught as MODEL_MISMATCH/UNVERIFIED
+    rather than silently assumed to have worked."""
+    return classify_usage(expected_to_model, actual_models_after)
+
+
 ROLES = ("planner", "resume_planner", "implement", "qa", "escalate", "codex", "other")
 
 

@@ -1050,6 +1050,208 @@ current_config: default=opus escalation=opus
 action: run continues using locked policy
 ```
 
+## Context Transition（v0.5）: モデルを変えるときは会話を引き継がない
+
+**設計思想**: モデルを変更する場合、長大な既存会話コンテキストを別モデルへ再送しません。
+代わりに次の構造を使います。
+
+```
+Agent A
+  ↓
+compressed handoff（model_transition_packet.md）
+  ↓
+Agent B（新規・独立invocation）
+```
+
+目的は4つです。
+
+1. **モデル切替時の重複input削減** — 同じ文脈を2度読ませない
+2. **高価なモデルへ不要な文脈を送らない** — Opusには要約と参照だけを渡す
+3. **runの再現性向上** — 「何を渡したか」がpacketとして残り、後から検証できる
+4. **モデル別コスト測定を明確化** — Sonnet分とOpus分の入力規模が混ざらない
+
+### model policy lockのタイミング改善
+
+v0.4では最初のAI呼び出し直前にlockしていましたが、v0.5では**`agent-flow new`でrunを
+作成する時点**でlockします。
+
+```
+Requestを登録（new）
+  ↓ ここでmodel policyをsnapshot
+.agent-flow.json変更
+  ↓
+plan開始
+```
+
+これにより「登録直後にconfigが変わっても、そのrunのモデルは変わらない」という保証が
+plan開始前から成立します。`cmd_new`を経由しない（既存の）runにはmodel_policyが無いため、
+従来通り**最初のAI呼び出し時にfallbackでlock**します（後方互換）。
+
+### runtime escalation: 初期riskは「入口」、escalationは「実行時の証明」
+
+v0.3〜v0.4では、HIGH risk以外はOpus escalation candidateになれませんでした。
+v0.5でこの制約を廃止します。
+
+- 静的な初期risk（LOW/MEDIUM/HIGH）は**どのworkflowに入るか**だけを決めます。
+- Opus escalationは**実行時にSonnetでは解決困難と証明されたか**で判定します。
+
+```
+LOW  → fast path → Sonnet implement → test FAIL
+     → baseline workflowへfallback → Sonnet fix → なお失敗 → ESCALATION_READY
+MEDIUM → Sonnet workflow → 修正上限到達 → ESCALATION_READY
+HIGH → 従来通り候補
+```
+
+**段階的昇格であり、失敗の代替ではありません。** LOW risk fast pathの1回目の失敗で
+即Opusへ上げることはありません。必ずbaseline fallback→Sonnet fix→上限到達、という
+段階を経てから`ESCALATION_READY`になります（`tools/agent_flow/cli.py`の
+`_auto_fix_loop`が唯一のescalation判定経路であり、fast path失敗から直接Opusへ
+向かうコードパスは存在しません）。
+
+### escalationの前提条件（riskに関係なく必須）
+
+- design_statusがconfirmedである（仕様不明はHUMAN_REQUIREDへ）
+- HUMAN_REQUIREDではない
+- canonical rulesとの矛盾/書き換えシグナルがない
+- EXTERNAL_CHANGE_DETECTEDではない
+- REVERTED_CHANGESではない
+- Sonnetの規定修正回数（`max_sonnet_fix_rounds`）を使い切った、または明確な
+  escalation理由（Sonnetの自己申告）がある
+
+いずれか一つでも欠けば`ESCALATION_READY`にはなりません
+（`tools/agent_flow/escalation.py`の`check_preconditions()`）。
+
+### Model Transition Packet（`model_transition_packet.md`）
+
+Opus escalationを含む、あらゆるモデル切替に使える汎用フォーマットです。
+Opus escalation時は既存の`escalation_packet.md`（`agent-flow escalate`が読む主体）に加えて、
+このpacketも生成します。
+
+```
+--- AGENT-FLOW MODEL TRANSITION ---
+
+run: ...
+from_model: sonnet
+to_model: opus
+reason: ...
+
+goal:
+...
+
+confirmed_requirements:
+- ...
+
+do_not_change:
+- ...
+
+current_state:
+...
+
+changed_files:
+- ...
+relevant_files:
+- ...
+relevant_functions:
+- ...
+
+current_diff_summary:
+...
+
+failing_tests:
+- ...
+
+tests_passing:
+...
+
+previous_agent_findings:
+...
+
+canonical_rules:
+- ...
+
+open_implementation_problem:
+...
+
+context_policy:
+compressed_handoff
+
+full_previous_conversation_included:
+false
+
+--- END AGENT-FLOW MODEL TRANSITION ---
+```
+
+**含めないもの**: Claude会話全文 / Plannerの長い出力全文 / 過去run全文 / 全git履歴 /
+全テストログ / 無関係なソースコード。`context_policy`と
+`full_previous_conversation_included`は関数の構造上の保証であり、呼び出し側が
+変更できるパラメータではありません（`packet.render_model_transition_packet()`）。
+
+このフォーマットは方向に依存しません。将来Opusが問題を解決し通常作業へ戻す場合
+（reverse transition）も、Opus会話全文をSonnetへ渡さず、同じpacket方式
+（`from_model=opus, to_model=sonnet`）を使う想定です。今回は実Opusを呼ばないため、
+構造とテストのみ用意しています。
+
+### context accounting
+
+```
+transition_count
+transition_from_model
+transition_to_model
+transition_packet_bytes
+transition_packet_chars
+transition_context_files
+full_context_reused        # 常にfalse（構造上full contextを再利用する経路が無い）
+```
+
+`transition_packet_bytes`/`chars`は実際に書き出したpacketの実測サイズです。
+**token数をCLIから取得できない段階で、文字数から推定してtoken数として記録することは
+しません。** token数はCLIが実際に報告した場合のみ、既存のtoken系metricsに載ります。
+
+### model usage auditとの統合
+
+`CONSISTENT` / `MIXED_USAGE` / `UNVERIFIED` / `MODEL_MISMATCH`
+（v0.4）に加え、`MODEL_POLICY_DRIFT`をそのまま維持します。
+モデル遷移についても同じ枠組みを使います
+（`model_audit.classify_transition(expected_to_model, actual_models_after)`）。
+`expected_to_model="opus"`に対し、実際のmodelUsageにOpus familyが一度も現れなければ
+`MODEL_MISMATCH`（他familyのみ確認できた場合）または`UNVERIFIED`
+（modelUsageが無い、またはfamily識別に確信が持てない場合）として記録できる構造です。
+実AIを呼んでいないため、現時点ではこの分類は構造とテストのみで検証しています。
+
+### budget guardの維持
+
+`max_opus_calls_per_run = 1` / `max_sonnet_fix_rounds = 2` は変更していません。
+Opus transition（`agent-flow escalate`）の前には必ずcost guardが働きます。
+未知の料金を推定して拒否することはせず、呼び出し回数の上限は確実に適用されます。
+
+### ChatGPT Review Packet（ESCALATION_READY、拡張）
+
+```
+status: ESCALATION_READY
+run: ...
+
+sonnet:
+- attempts: 2
+- tests: ...
+- cost: ...
+
+initial_risk: LOW
+sonnet_attempts: 2
+fallback_used: true
+
+reason:
+...
+
+transition:
+  from: Sonnet
+  to: Opus
+  context: compressed
+  full_context_reused: false
+
+human_action:
+Opus escalationを実行するか確認してください。
+```
+
 ## オーケストレーター自身のテスト
 
 ```bash

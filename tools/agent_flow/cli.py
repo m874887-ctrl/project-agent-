@@ -173,22 +173,37 @@ def _resolve_profile(args: argparse.Namespace, config: dict) -> str:
 
 
 def _lock_model_policy(repo_root: str, run_id: str, config: dict, cli_model: Optional[str]) -> dict:
-    """Model Policy Lock (v0.4): a run's model policy is snapshotted once,
-    on its first AI call, and every later call for that run reuses the
+    """Model Policy Lock (v0.4, timing improved in v0.5): a run's model
+    policy is snapshotted once and every later call for that run reuses the
     stored policy -- .agent-flow.json changing mid-run never retargets an
     in-progress run (only MODEL_POLICY_DRIFT gets recorded, informationally).
 
+    As of v0.5, `cmd_new` calls this immediately at run creation, so the
+    normal case locks *before* `plan` ever runs (Request登録 -> config変更
+    -> plan開始 でもmodelが変わらない). This function is also still called
+    from cmd_plan/cmd_implement/cmd_qa/cmd_resume, which makes it double as
+    the backward-compatible fallback for runs created before v0.5 (or by
+    anything that calls runstore.create_run() directly): whichever call
+    finds no model_policy yet is the one that locks it.
+
     `cli_model` is the raw --model value for *this* call (may be None). It
-    only has any effect on the very first call (it becomes part of the
-    locked policy's "default"); on every later call it is compared against
-    the already-locked policy and, if different, ignored with a warning --
-    an existing run's model is never silently changed. Use a new run to
-    pick up a new policy."""
+    only has any effect on the call that actually performs the lock (it
+    becomes part of the locked policy's "default"); on every later call it
+    is compared against the already-locked policy and, if different,
+    ignored with a warning -- an existing run's model is never silently
+    changed. Use a new run to pick up a new policy.
+
+    The same lock event also fixes this run's model_transition_policy
+    (v0.5): compressed-handoff only, never full-context inheritance. See
+    packet.render_model_transition_packet()."""
     meta = runstore.load_metadata(repo_root, run_id)
     policy = meta.get("model_policy")
     if policy is None:
         policy = config_mod.build_model_policy(repo_root, config, cli_model=cli_model)
-        runstore.update_metadata(repo_root, run_id, model_policy=policy)
+        runstore.update_metadata(
+            repo_root, run_id, model_policy=policy,
+            model_transition_policy={"mode": "compressed", "inherit_full_context": False},
+        )
         return policy
 
     drift = config_mod.detect_model_policy_drift(policy, config)
@@ -490,6 +505,13 @@ def cmd_new(args: argparse.Namespace) -> int:
             "preflight_risk": pf.risk,
         },
     )
+    # v0.5: lock the model policy at run creation, before anything else can
+    # change .agent-flow.json. If cmd_new is ever bypassed (e.g. tests that
+    # call runstore.create_run() directly), the same _lock_model_policy()
+    # call inside cmd_plan/cmd_implement/cmd_qa/cmd_resume locks it instead,
+    # on that run's first AI call -- the backward-compatible fallback path.
+    _lock_model_policy(repo_root, run_id, config, getattr(args, "model", None))
+
     initial_snapshot = _snapshot(repo_root, run_id)
     runstore.save_baseline_snapshot(repo_root, run_id, initial_snapshot)
     runstore.mark_step(repo_root, run_id, "new", "completed")
@@ -1369,7 +1391,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     # auto-widened permissions only ever apply when explicitly requested.
     profile = "auto" if args.auto else None
 
-    new_ns = argparse.Namespace(request=args.request, file=args.file, clipboard=args.clipboard)
+    new_ns = argparse.Namespace(request=args.request, file=args.file, clipboard=args.clipboard, model=args.model)
     if cmd_new(new_ns) != 0:
         return 1
     run_id = runstore.get_current(repo_root)
@@ -1625,21 +1647,23 @@ def _auto_fix_loop(
         if args.dry_run or not counts or not counts.get("failed_bool", False):
             return 0
 
-        # Opus escalation is only ever considered for HIGH-risk runs (the
-        # model strategy explicitly does not extend it to MEDIUM/LOW
-        # failures -- those keep using the pre-existing FAILED report
-        # below). Checked every round so a Sonnet self-report (C3-C6) can
-        # fire before max_sonnet_fix_rounds is reached, not only at the end.
-        if meta.get("preflight_risk") == preflight.RISK_HIGH:
-            qa_suffix = "" if round_num == 1 else f"_{round_num:03d}"
-            qa_text = runstore.read_run_file(repo_root, run_id, f"claude_qa{qa_suffix}.md") or ""
-            decision = escalation.evaluate(
-                meta, config, sonnet_attempts=round_num, test_counts=counts,
-                sonnet_report_text=qa_text,
-            )
-            if decision.candidate:
-                _write_escalation_ready(repo_root, run_id, config, meta, decision, round_num, counts)
-                return ESCALATION_EXIT_CODE
+        # Opus escalation eligibility (v0.5) no longer depends on initial
+        # static risk -- LOW/MEDIUM/HIGH are all considered equally here.
+        # escalation.check_preconditions() (called inside evaluate()) is
+        # what actually gates it: design must be confirmed, no
+        # HUMAN_REQUIRED/EXTERNAL_CHANGE/REVERTED_CHANGES, no canonical
+        # conflict signal. Checked every round so a Sonnet self-report
+        # (C3-C6) can fire before max_sonnet_fix_rounds is reached.
+        qa_suffix = "" if round_num == 1 else f"_{round_num:03d}"
+        qa_text = runstore.read_run_file(repo_root, run_id, f"claude_qa{qa_suffix}.md") or ""
+        req = packet.parse_request_packet(runstore.read_run_file(repo_root, run_id, "request_original.md") or "")
+        decision = escalation.evaluate(
+            meta, config, sonnet_attempts=round_num, test_counts=counts,
+            sonnet_report_text=qa_text, req=req, preflight_signals=meta.get("preflight_signals"),
+        )
+        if decision.candidate:
+            _write_escalation_ready(repo_root, run_id, config, meta, decision, round_num, counts)
+            return ESCALATION_EXIT_CODE
 
         if round_num >= max_rounds:
             _print(f"自動修正の上限（{max_rounds}回）に達してもテストが失敗しています。FAILEDとして停止します。")
@@ -1712,6 +1736,46 @@ def _write_failed_report(repo_root: str, run_id: str, config: dict, meta: dict, 
     runstore.mark_step(repo_root, run_id, "qa", "failed_max_rounds")
 
 
+def _write_model_transition_packet(
+    repo_root: str, run_id: str, *, from_model: str, to_model: str, reason: str,
+    req, current_state: str, changed_files: list[str], relevant_files: list[str],
+    relevant_functions: list[str], current_diff_summary: str, failing_tests: list[str],
+    tests_passing: str, previous_agent_findings: str, canonical_rules: list[str],
+    open_implementation_problem: str,
+) -> str:
+    """Writes model_transition_packet.md and records context-accounting
+    metrics for it (transition_count, byte/char size, which files were
+    actually handed over, full_context_reused=false). This is the only
+    thing the *next* model's invocation is meant to receive as context --
+    see docs/AGENT_FLOW.md's Context Transition section for why."""
+    text = packet.render_model_transition_packet(
+        run_id=run_id, from_model=from_model, to_model=to_model, reason=reason,
+        goal=req.goal or "", confirmed_requirements=req.requirements or [],
+        do_not_change=req.do_not_change or [], current_state=current_state,
+        changed_files=changed_files, relevant_files=relevant_files,
+        relevant_functions=relevant_functions, current_diff_summary=current_diff_summary,
+        failing_tests=failing_tests, tests_passing=tests_passing,
+        previous_agent_findings=previous_agent_findings, canonical_rules=canonical_rules,
+        open_implementation_problem=open_implementation_problem,
+    )
+    runstore.write_run_file(repo_root, run_id, "model_transition_packet.md", text)
+    context_files = ["model_transition_packet.md"]
+    transition_record = {
+        "from_model": from_model,
+        "to_model": to_model,
+        "packet_bytes": len(text.encode("utf-8")),
+        "packet_chars": len(text),
+        "context_files": context_files,
+        # Structural guarantee, not a measurement: this codebase has no
+        # code path that forwards a prior conversation wholesale to a new
+        # model. See render_model_transition_packet()'s docstring.
+        "full_context_reused": False,
+    }
+    runstore.append_metric_record(repo_root, run_id, "model_transitions", transition_record)
+    runstore.bump_metric(repo_root, run_id, "transition_count")
+    return text
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -1765,15 +1829,36 @@ def _write_escalation_ready(
     )
     runstore.write_run_file(repo_root, run_id, "escalation_packet.md", escalation_packet_md)
 
+    policy = meta.get("model_policy") or config_mod.build_model_policy(repo_root, config, cli_model=None)
+
+    # v0.5: also produce the generic model_transition_packet.md + context
+    # accounting for this Sonnet->Opus handoff. escalation_packet.md above
+    # remains the primary artifact `agent-flow escalate` reads; this is the
+    # same "compressed handoff, never full conversation" content in the
+    # direction-agnostic shape other transitions (e.g. a future Opus->Sonnet
+    # reverse handoff) will reuse.
+    _write_model_transition_packet(
+        repo_root, run_id, from_model=policy["default"], to_model=policy["escalation"],
+        reason=decision.reason or decision.condition_id or "",
+        req=req, current_state=f"executor={meta.get('executor')}, preflight_risk={meta.get('preflight_risk')}",
+        changed_files=changed_files, relevant_files=changed_files, relevant_functions=[],
+        current_diff_summary=diff_stat,
+        failing_tests=[f"{failed_desc}（{run_dir_rel}/tests.logを参照）"],
+        tests_passing=f"passed={counts.get('passed')}" if counts.get("passed") is not None else "(不明)",
+        previous_agent_findings=f"{run_dir_rel}/claude_qa{qa_suffix}.md を参照",
+        canonical_rules=list((config.get("context", {}) or {}).get("rules", [])),
+        open_implementation_problem=decision.reason or "",
+    )
+
     review = packet.render_escalation_review_packet(
         run_id=run_id, request_title=meta.get("request_title") or meta.get("request", ""),
         sonnet_attempts=round_num, tests_passed=counts.get("passed"), tests_failed=counts.get("failed"),
         cost_so_far=cost_so_far, reason=decision.reason or "", failing_tests=[str(failed_desc)],
+        initial_risk=meta.get("preflight_risk"), fallback_used=bool(meta.get("fast_path_fallback")),
     )
     runstore.archive_if_changed(repo_root, run_id, "chatgpt_review_packet.md", review)
     runstore.write_run_file(repo_root, run_id, "chatgpt_review_packet.md", review)
 
-    policy = meta.get("model_policy") or config_mod.build_model_policy(repo_root, config, cli_model=None)
     state = escalation.build_escalation_state(
         candidate=True, from_model=policy["default"], to_model=policy["escalation"],
         reason=decision.reason, sonnet_attempts=round_num,
@@ -1786,6 +1871,7 @@ def _write_escalation_ready(
     runstore.mark_step(repo_root, run_id, "qa", "escalation_ready", condition=decision.condition_id)
     _print(f"ESCALATION_READY: {decision.reason}")
     _print(f"  Escalation Packet: {run_dir_rel}/escalation_packet.md")
+    _print(f"  Model Transition Packet: {run_dir_rel}/model_transition_packet.md")
     _print(f"  実行するには（実Opus呼び出しは別途承認が必要）: agent-flow escalate {run_id}")
 
 
@@ -1803,6 +1889,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("request", nargs="?", default=None, help="要求文またはRequest Packetを直接指定（省略時はstdin）")
     p_new.add_argument("--file", default=None, help="Request Packetをファイルから読み込む")
     p_new.add_argument("--clipboard", action="store_true", help="Request Packetをクリップボードから読み込む")
+    p_new.add_argument("--model", default=None, help="このrunのmodel policyをlockする際のdefault model（省略時はconfig）")
     p_new.set_defaults(func=cmd_new)
 
     def add_common(p: argparse.ArgumentParser) -> None:
