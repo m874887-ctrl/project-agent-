@@ -28,15 +28,27 @@ UNKNOWN = "unknown"
 
 FIELDS = (
     "run_id", "mode", "executor", "preflight_risk", "fast_path_fallback",
+    "models_used",
     "ai_invocation_total", "ai_invocation_planner", "ai_invocation_implement",
     "ai_invocation_qa", "ai_invocation_other",
     "input_tokens", "output_tokens",
     "cache_read_input_tokens", "cache_creation_input_tokens",
+    # Derived comparison figure, NOT a billed quantity -- see the note in
+    # collect_run() and the caveat printed in comparison.md.
     "uncached_equivalent_input_tokens",
     "total_cost_usd", "elapsed_seconds",
     "test_invocation_count", "human_intervention_count",
     "task_result", "tests_passed", "tests_failed", "changed_file_count",
     "token_source", "notes",
+)
+
+UNCACHED_EQUIVALENT_NOTE = (
+    "uncached_equivalent_input_tokens は "
+    "input + cache_creation + cache_read の単純和です。"
+    "**課金トークン数ではありません。**"
+    "キャッシュの有無を無視したときの入力規模を arm 間で比較するための派生指標であり、"
+    "実際の課金は total_cost_usd を参照してください"
+    "（cache read は通常の入力より大幅に安く、cache creation は割高です）。"
 )
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
@@ -110,6 +122,11 @@ def scan_invoke_logs(repo_root: str, run_id: str) -> list[dict]:
         for key in TOKEN_FIELDS:
             if key in usage:
                 record[key] = usage[key]
+        # The models the CLI actually billed for this call. Recorded verbatim
+        # rather than assuming the requested alias was honoured -- a session
+        # can legitimately involve more than one model.
+        if parsed.get("modelUsage"):
+            record["models"] = sorted(parsed["modelUsage"].keys())
         records.append(record)
     return records
 
@@ -193,12 +210,26 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
     if cost_note:
         notes.append(cost_note)
 
-    # Pure sum of the three prompt-side buckets: the cache-neutral amount of
-    # input the model actually had to be given. No price weighting is applied
-    # -- weights would be an assumption, and cost is reported separately from
-    # the CLI's own measured figure.
+    # Pure sum of the three prompt-side buckets: how much input the model had
+    # to be given, ignoring whether any of it was served from cache.
+    # NOT a billed quantity -- cached reads cost far less than fresh input and
+    # cache writes cost more, so this must never be presented as spend. Cost
+    # is reported separately from the CLI's own measured total_cost_usd.
     parts = [token_values["input_tokens"], token_values["cache_creation_input_tokens"], token_values["cache_read_input_tokens"]]
     uncached_equivalent = sum(parts) if all(p != UNKNOWN for p in parts) else UNKNOWN
+
+    models: list[str] = []
+    for record in records:
+        for model in record.get("models", []):
+            if model not in models:
+                models.append(model)
+    if not models and allow_log_scan:
+        # Metadata written before model recording existed still has the
+        # figures in the raw logs; read them rather than reporting unknown.
+        for record in scan_invoke_logs(repo_root, run_id):
+            for model in record.get("models", []):
+                if model not in models:
+                    models.append(model)
 
     role_counts: dict[str, int] = {}
     for record in records:
@@ -217,6 +248,7 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "executor": meta.get("executor") or UNKNOWN,
         "preflight_risk": meta.get("preflight_risk") or UNKNOWN,
         "fast_path_fallback": bool(meta.get("fast_path_fallback", False)),
+        "models_used": ",".join(models) if models else UNKNOWN,
         "ai_invocation_total": metrics.get("ai_invocation_count", UNKNOWN),
         "ai_invocation_planner": role_counts.get("planner", 0) + role_counts.get("resume_planner", 0) if per_role_known else UNKNOWN,
         "ai_invocation_implement": role_counts.get("implement", 0) if per_role_known else UNKNOWN,

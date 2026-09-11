@@ -129,6 +129,11 @@ def _record_token_usage(repo_root: str, run_id: str, role: str, invocation) -> N
     for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
         if key in usage:
             record[key] = usage[key]
+    # The models actually billed for this call. Recorded from the response
+    # rather than assumed from the requested alias -- a session can involve
+    # more than one model, and the alias is only a request.
+    if pj.get("modelUsage"):
+        record["models"] = sorted(pj["modelUsage"].keys())
     runstore.append_metric_record(repo_root, run_id, "token_usage_by_call", record)
 
     meta = runstore.load_metadata(repo_root, run_id)
@@ -1590,7 +1595,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--order", choices=["alternate", "fixed"], default="alternate")
     p_ab.add_argument("--cooldown-seconds", type=int, default=None,
                       help="arm間の待機秒数（既定330秒。prompt cacheの緩和用）")
-    p_ab.add_argument("--model", default=None)
+    p_ab.add_argument("--model", default="sonnet",
+                      help="両armに明示指定するmodel（既定: sonnet。CLIデフォルト任せにしない）")
     p_ab.add_argument("--cleanup", action="store_true", help="終了後にworktreeを削除する（--forceは使いません）")
     p_ab.add_argument("--dry-run", action="store_true", help="AIを呼ばず、実行計画とコマンドのみ表示")
     p_ab.set_defaults(func=cmd_experiment)

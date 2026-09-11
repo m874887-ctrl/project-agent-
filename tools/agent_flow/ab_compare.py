@@ -44,6 +44,11 @@ DEFAULT_COOLDOWN_SECONDS = 330  # 5-minute ephemeral TTL plus margin
 EPHEMERAL_TTL_SECONDS = 300
 ARM_A, ARM_B = "A", "B"
 TEMP_PREFIX = "agent-flow-ab-"
+# Pinned rather than left to the CLI default: if the default shifted between
+# the two arms, the comparison would silently be measuring models, not
+# workflows. "sonnet" is the alias documented by `claude --help`; the model
+# names actually billed are read back from each response and recorded.
+DEFAULT_MODEL = "sonnet"
 
 
 @dataclass(frozen=True)
@@ -175,7 +180,12 @@ def remove_worktree(repo_root: str, target: str) -> str:
     return f"removed: {target}"
 
 
-CAVEATS = """## 測定上の注意（補正していない事項）
+CAVEATS = f"""## 指標の定義に関する注意
+
+- **`uncached_equivalent_input_tokens` は課金トークン数ではありません。**
+  {metrics_mod.UNCACHED_EQUIVALENT_NOTE}
+
+## 測定上の注意（補正していない事項）
 
 - **prompt cache**: Anthropicのcacheにより、同一prefixを後から実行した側が安くなる場合があります。
   本ハーネスは順序のcounterbalanceとcooldownで緩和していますが、**除去はできません**。
@@ -193,13 +203,52 @@ CAVEATS = """## 測定上の注意（補正していない事項）
 """
 
 
+HEADLINE_FIELDS = (
+    "total_cost_usd", "input_tokens", "output_tokens",
+    "cache_read_input_tokens", "cache_creation_input_tokens",
+    "uncached_equivalent_input_tokens", "ai_invocation_total",
+    "elapsed_seconds", "human_intervention_count", "task_result",
+    "tests_passed", "tests_failed",
+)
+
+
 def render_comparison(rows: list[dict], *, env: dict, request_sha: str, config_diff: list[str]) -> str:
     lines = ["# A/B比較結果", "", "## 実行条件", "",
              f"- Request Packet SHA-256: `{request_sha}`",
              f"- config差分（これ以外は同一）: `{config_diff}`",
+             f"- 指定model: `{env.get('requested_model')}`",
              f"- claude CLI: `{env.get('claude_version')}`",
              f"- baseline HEAD: `{env.get('git_head')}`",
-             f"- python: `{env.get('python_version')}`", "", "## 測定値", ""]
+             f"- python: `{env.get('python_version')}`", ""]
+
+    lines += ["## 主要指標", "",
+              f"> {metrics_mod.UNCACHED_EQUIVALENT_NOTE}", ""]
+    if rows:
+        header = ["指標"] + [f"{r.get('arm')} (pos{r.get('position')})" for r in rows]
+        lines.append("| " + " | ".join(header) + " |")
+        lines.append("|" + "---|" * len(header))
+        label_map = {
+            "total_cost_usd": "total cost USD（実課金）",
+            "input_tokens": "input tokens（非キャッシュ分のみ）",
+            "output_tokens": "output tokens",
+            "cache_read_input_tokens": "cache read tokens",
+            "cache_creation_input_tokens": "cache creation tokens",
+            "uncached_equivalent_input_tokens": "uncached equivalent input（派生指標・非課金）",
+            "ai_invocation_total": "AI invocation count",
+            "elapsed_seconds": "elapsed seconds",
+            "human_intervention_count": "human intervention count",
+            "task_result": "task result",
+            "tests_passed": "tests passed",
+            "tests_failed": "tests failed",
+        }
+        for field in HEADLINE_FIELDS:
+            cells = [str(r.get(field, metrics_mod.UNKNOWN)) for r in rows]
+            lines.append(f"| {label_map[field]} | " + " | ".join(cells) + " |")
+        lines += ["", "使用model（CLIが実際に課金した内訳）:"]
+        for row in rows:
+            lines.append(f"- {row.get('arm')}: `{row.get('models_used', metrics_mod.UNKNOWN)}`")
+
+    lines += ["", "## 全測定値", ""]
     if rows:
         columns = ["arm", "position", "exit_code", "cache_confound", "cooldown_s"] + list(metrics_mod.FIELDS)
         lines.append("| " + " | ".join(columns) + " |")
@@ -220,7 +269,7 @@ def run_experiment(
     repeats: int = 1,
     order: str = "alternate",
     cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
-    model: Optional[str] = None,
+    model: Optional[str] = DEFAULT_MODEL,
     agent_flow_bin: Optional[str] = None,
     cleanup: bool = False,
     dry_run: bool = False,
@@ -257,7 +306,9 @@ def run_experiment(
     shutil.copy2(request_file, os.path.join(session_dir, "request.md"))
     request_sha = sha256_of_file(request_file)
     env = collect_env(baseline_repo)
-    with open(os.path.join(session_dir, "env.json"), "w", encoding="utf-8") as f:
+    env["requested_model"] = model or "CLI default (not pinned)"
+    env_path = os.path.join(session_dir, "env.json")
+    with open(env_path, "w", encoding="utf-8") as f:
         json.dump({**env, "request_sha256": request_sha, "config_diff": diff,
                    "cooldown_seconds": cooldown_seconds, "order": order, "repeats": repeats},
                   f, ensure_ascii=False, indent=2, sort_keys=True)
@@ -325,6 +376,16 @@ def run_experiment(
             else:
                 row["cache_confound"] = "unknown"
             rows.append(row)
+
+        # Record what was actually billed, not just what was asked for.
+        observed = sorted({m for row in rows for m in str(row.get("models_used", "")).split(",") if m and m != metrics_mod.UNKNOWN})
+        if observed:
+            with open(env_path, encoding="utf-8") as f:
+                stored = json.load(f)
+            stored["models_actually_used"] = observed
+            with open(env_path, "w", encoding="utf-8") as f:
+                json.dump(stored, f, ensure_ascii=False, indent=2, sort_keys=True)
+            env["models_actually_used"] = observed
 
         with open(os.path.join(session_dir, "runs.jsonl"), "w", encoding="utf-8") as f:
             for row in rows:

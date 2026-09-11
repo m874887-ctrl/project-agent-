@@ -1471,6 +1471,38 @@ class MetricsCollectionTests(unittest.TestCase):
         self.assertEqual(row.get("input_tokens"), metrics_mod.UNKNOWN)
         self.assertEqual(row.get("token_source"), "unavailable")
 
+    def test_models_used_is_read_back_from_metadata_records(self):
+        self._write_meta(metrics={"token_usage_by_call": [
+            {"role": "planner", "models": ["claude-sonnet-5"]},
+            {"role": "implement", "models": ["claude-haiku-4-5-20251001", "claude-sonnet-5"]},
+        ]})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertIn("claude-sonnet-5", row.get("models_used"))
+        self.assertIn("claude-haiku-4-5-20251001", row.get("models_used"))
+
+    def test_models_used_falls_back_to_logs_when_metadata_predates_the_field(self):
+        """Regression: the first real A/B run reported models_used=unknown
+        because metadata carried token figures (so no log scan happened) but
+        no model names. Metadata without models must still consult the logs."""
+        payload = {
+            "total_cost_usd": 0.1,
+            "usage": {"input_tokens": 5, "output_tokens": 10,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "modelUsage": {"claude-sonnet-5": {"inputTokens": 5}},
+        }
+        log = ("$ claude -p\ncwd: /x\nexit_code: 0\n\n--- stdout ---\n"
+               + json.dumps(payload) + "\n\n--- stderr ---\n\n")
+        runstore.write_run_file(self.repo, self.run_id, "claude_implement_invoke.log", log)
+        # Metadata has usage but no "models" key -- the shape produced before
+        # the fix.
+        self._write_meta(metrics={"token_usage_by_call": [
+            {"role": "implement", "cost_usd": 0.1, "input_tokens": 5, "output_tokens": 10,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        ]})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("token_source"), "metadata")
+        self.assertEqual(row.get("models_used"), "claude-sonnet-5")
+
     def test_render_table_never_emits_a_blank_measurement_cell(self):
         row = metrics_mod.collect_run(self.repo, self.run_id)
         table = metrics_mod.render_table([row], fmt="md")
