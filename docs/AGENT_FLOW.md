@@ -1252,6 +1252,96 @@ human_action:
 Opus escalationを実行するか確認してください。
 ```
 
+## Managed Escalation（v0.6）: `escalate --execute`で実際にOpusを実行する
+
+v0.3〜v0.5は`ESCALATION_READY`（承認記録のみ、実Opus呼び出しなし）で止まって
+いました。v0.6は`agent-flow escalate <RUN_ID> --execute`を追加し、承認済みの
+runに対して実際にOpusを1回起動します。
+
+```bash
+./tools/agent-flow escalate <RUN_ID>              # 従来通り: 承認のみ、Opusは呼ばない
+./tools/agent-flow escalate <RUN_ID> --execute    # v0.6: 承認 + 実際にOpusを起動
+```
+
+### fresh invocation（Sonnet会話の非継承）
+
+`--execute`が行うのは、Sonnetのセッションを引き継ぐことではなく、**新規・
+独立したAI呼び出し**です。
+
+```
+claude_adapter.invoke(role="escalation", model=<locked escalation model>, ...)
+```
+
+Sonnetとの会話全文・思考過程・過去run全体は一切渡しません。Opusへ渡す文脈は
+以下の2つの**圧縮済みpacketのみ**です（[Context Transition（v0.5）](#context-transitionv05-モデルを変えるときは会話を引き継がない)
+と同じ思想）。
+
+- `escalation_packet.md`（`agent-flow escalate`承認時に生成済み）
+- `model_transition_packet.md`（`from_model`/`to_model`・確定要求・
+  do_not_change・現在の差分要約などを含む圧縮済みハンドオフ）
+
+`invocation_mode: "fresh"` / `context_policy: "compressed"` /
+`full_context_reused: false` としてmetadataに記録されます
+（`full_context_reused`はコード構造上、常にfalse以外になり得ません）。
+
+### locked escalation model
+
+呼び出すモデルは、そのrunの`new`時点（または最初のAI呼び出し時点、
+後方互換の場合）にlockされた`model_policy.escalation`です
+（[Model Policy Lock（v0.4）](#model-policy-lock--model-usage-auditv04)参照）。
+`--execute`実行時に`.agent-flow.json`のescalation設定を変更していても、
+lock済みの値がそのまま使われます（無言で追従することはありません）。
+
+### cost guard（`max_opus_calls_per_run`）
+
+`--execute`の前に、そのrunで過去に成功したOpus呼び出し回数を
+`max_opus_calls_per_run`（既定1）と比較します。上限に達していれば拒否し、
+Opusは一度も呼ばれません。1回目の`--execute`が失敗した場合でも、
+同じrunに対する2回目の`--execute`は自動的には再実行されません
+（人間が明示的にもう一度コマンドを実行する必要があります。もう一度実行しても
+cost guardが上限を見て拒否するので、無限リトライにはなりません）。
+
+### Opus後は必ずconfigured testsを再実行する
+
+Opusの呼び出しがCLIエラー無く終わったこと自体は成功を意味しません。
+`--execute`はOpus完了後に必ず`.agent-flow.json`の`commands.test`
+（既定`npm test`相当）を再実行し、その結果だけで最終状態を判定します。
+
+| 結果 | 最終状態 |
+|---|---|
+| Opus呼び出し自体が失敗（exit_code != 0等） | `ESCALATION_FAILED`（テストは再実行しない） |
+| Opus完了 → 再テストPASS | `ESCALATION_RESOLVED` |
+| Opus完了 → 再テストFAIL | `ESCALATION_FAILED` |
+
+どちらの場合も`chatgpt_review_packet.md`が
+`render_escalation_result_review_packet()`により上書き生成されます
+（旧版は`archive_if_changed`で退避してから上書き、他のReview Packetと同じ
+履歴保存ルール）。
+
+### requested / actual model audit
+
+Opus呼び出し後、実際に課金された`modelUsage`のfamilyを
+[Model Usage Audit（v0.4）](#model-policy-lock--model-usage-auditv04)と同じ
+4状態分類（`CONSISTENT`/`MIXED_USAGE`/`UNVERIFIED`/`MODEL_MISMATCH`）で判定し、
+`model_usage_status_after_escalation`としてmetadataに記録します。要求した
+familyのモデルが一度も課金されていなければ`MODEL_MISMATCH`、要求family以外も
+混在していれば`MIXED_USAGE`です。
+
+### transient/flakyなテスト結果を隠さない
+
+`implement`/`qa`/`escalate`のいずれかがテストを実行するたびに、そのrun内で
+初めて観測した結果（`first_test_result`）を記録し、以後上書きしません。
+後の呼び出しでテストがPASSに転じても、`first_test_result`が`FAILED`だった
+事実は消えず、`transient_failure_observed`としてmetadataに残ります
+（`final_test_result`は直近の結果）。「最終的に直った」ことと「一度失敗した」
+ことの両方を、どちらか一方で隠さずに残す設計です。
+
+### 手動escalate（v0.3）との関係
+
+`agent-flow escalate <RUN_ID>`（`--execute`無し）の挙動はv0.3〜v0.5から
+変更していません。承認記録のみでOpusは呼びません。`--execute`は既存の
+承認フローの後段に追加した拡張です。
+
 ## オーケストレーター自身のテスト
 
 ```bash
