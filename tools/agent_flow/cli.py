@@ -12,7 +12,8 @@ from typing import Optional
 
 from . import (
     benchmark, classify, clipboard, config as config_mod, context_reducer, escalation, fingerprint,
-    gitutil, lock, metrics as metrics_mod, model_audit, packet, preflight, runstore, status_sync, templates,
+    gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet, preflight, runstore,
+    status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -2372,6 +2373,43 @@ def cmd_context_reduce(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Optional Local Preprocessor (v0.8.5) -- see docs/AGENT_FLOW.md.
+# Deterministic extraction always runs; the optional enhancement stage is
+# a local/LAN-remote runtime (runtime_adapter.py), never a hosted cloud
+# AI. Read-only w.r.t. project source; only reads the target run's own
+# log file and writes into that run's own directory.
+# ---------------------------------------------------------------------------
+
+def cmd_preprocess_log(args: argparse.Namespace) -> int:
+    """Runs the deterministic (+ optional local/remote enhancement, if
+    configured and available) log preprocessor against an existing run's
+    log file and writes preprocessed_log.json into that run's directory.
+    Calls no Sonnet/Opus/Haiku/Codex adapter."""
+    repo_root = find_repo_root()
+    run_id = args.run_id
+    if not os.path.isdir(runstore.run_dir(repo_root, run_id)):
+        raise SystemExit(f"runが見つかりません: {run_id}")
+    log_filename = args.file or "tests.log"
+    text = runstore.read_run_file(repo_root, run_id, log_filename)
+    if text is None:
+        raise SystemExit(f"ログファイルが見つかりません: {_run_dir_rel(run_id)}/{log_filename}")
+
+    config = _load_config(repo_root)
+    result = local_preprocessor.preprocess_log(
+        text, source_label=log_filename, config=config, repo_root=repo_root,
+    )
+    runstore.write_run_file(
+        repo_root, run_id, "preprocessed_log.json",
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, sort_keys=True),
+    )
+    run_dir_rel = _run_dir_rel(run_id)
+    _print(f"source: {result.source}")
+    _print(f"findings: {len(result.findings)}件（findings_truncated={result.findings_truncated}）")
+    _print(f"書き出し: {run_dir_rel}/preprocessed_log.json")
+    return 0
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -2590,6 +2628,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_creduce.add_argument("run_id")
     p_creduce.set_defaults(func=cmd_context_reduce)
+
+    p_preprocess = sub.add_parser(
+        "preprocess-log",
+        help="決定論的処理(+設定済みならlocal/remote enhancement)でrunのログから構造化findingsを抽出する（v0.8.5、実AI呼び出しなし）",
+    )
+    p_preprocess.add_argument("run_id")
+    p_preprocess.add_argument("--file", default=None, help="run directory内の対象ログファイル名（既定: tests.log）")
+    p_preprocess.set_defaults(func=cmd_preprocess_log)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
     p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")

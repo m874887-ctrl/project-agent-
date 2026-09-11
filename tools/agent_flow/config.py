@@ -93,6 +93,21 @@ DEFAULT_CONFIG = {
         "max_matches_per_file": 5,
         "max_context_bytes": 200000,
     },
+    # Optional Local Preprocessor (v0.8.5, see docs/AGENT_FLOW.md).
+    # Deterministic extraction always runs regardless of this section.
+    # enhancement_chain is empty by default -- "no local LLM / remote
+    # worker configured" is the normal, fully-supported state, not a
+    # degraded one. Hardware fields are intentionally generic/empty here;
+    # a project fills in its own real values. This project never
+    # hardcodes a specific GPU (e.g. RTX3070) into default config or
+    # runtime logic -- see docs/AGENT_FLOW.md for that as a documented
+    # reference/test hardware example only.
+    "local_preprocessor": {
+        "enhancement_chain": [],  # e.g. ["local_llm", "remote"], order = try-first
+        "local_llm": {"command": None, "hardware": {"kind": "unknown", "vram_gb": "unknown", "location": "local", "label": ""}},
+        "remote": {"host": None, "port": None, "hardware": {"kind": "unknown", "vram_gb": "unknown", "location": "remote", "label": ""}},
+        "limits": {"max_findings": 50, "max_input_bytes": 5000000, "max_line_chars": 300},
+    },
 }
 
 VALID_PROFILES = ("safe", "manual", "auto")

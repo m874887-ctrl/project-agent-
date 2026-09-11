@@ -1512,6 +1512,125 @@ attemptのうち1つでもcostが不明なら、そのtaskの`total_cost_usd`は
 形で行うことを想定しています（このコマンド自体は実験の実行系ではなく、
 既に得られた結果の会計・集計系です）。
 
+## Minimal Deterministic Context Reducer（v0.8）
+
+**目的**: 高価なクラウドAIにリポジトリ全体を探索させる前に、非LLM・
+決定論的な処理（`tools/agent_flow/context_reducer.py`）で検索空間を
+縮小する。実AIは一切呼び出さない。
+
+```bash
+./tools/agent-flow context-reduce <RUN_ID>
+```
+そのrunの`request_original.md`を読み、5種の決定論的シグナルで候補
+ファイルをスコアリングし、`context_candidates.json`・`context_packet.md`
+をrunディレクトリへ書き出す（read-only、project sourceは変更しない）。
+
+シグナルと配点（`RANKING_WEIGHTS`、完全公開、ブラックボックスなし）:
+
+| シグナル | 点数 |
+|---|---|
+| changed_file（`git status`） | +10 |
+| filename_match（キーワード1件につき） | +5 |
+| content_match（ripgrepまたはPython実装フォールバック） | +3 |
+| referenced_by_changed（簡易import/require解析） | +6 |
+| recent_history（`git log`直近20件） | +2 |
+
+各候補は`score`だけでなく`reasons`（理由の文字列）と`evidence`
+（file/line_range/content_hash/match）を必ず保持する。`confidence`
+（LOW/MEDIUM/HIGH）と`selection_incomplete`も明示的なルールで決定し、
+0件は0件のまま正直に報告する（モデルの自己申告は一切使わない）。
+
+`node_modules/`・`dist/`・画像/バイナリ拡張子・`docs/agent_runs/`
+（agent-flow自身のrun記録）等は候補生成から除外する。
+
+`ContextAccounting`（v0.7スキーマをそのまま再利用）は、binary/generated/
+vendorを除いた**eligible text corpusのみ**を基準に算出する:
+
+- `repository_total_bytes`: 参考値のみ（全tracked files、binary含む）。削減量計算には**使用しない**
+- `raw_candidate_context`: eligible text corpusの推定トークン数（`estimated`）
+- `deterministic_filtered_context`: 選択された候補のうちeligibleなものだけの推定トークン数（`estimated`）
+- `avoided_context`: 上記2つの差（`derived`）
+
+変更されたbinaryファイルは候補リストには出るが（`changed_file`シグナル
+経由で提示する価値はあるため）、`deterministic_filtered_context`の
+バイト数には算入しない。binary/generated/vendorを除外したことを
+「AI token削減」として計上することは決してしない。
+
+出力上限は`.agent-flow.json`の`context_reducer`（`max_candidate_files`・
+`max_matches_per_file`・`max_context_bytes`、既定20/5/200000）で設定可能。
+
+## Optional Local Preprocessor（v0.8.5）
+
+**最初の用途を極力限定**: 大きなbuild/testログ → 決定論的前処理 →
+（設定されていれば）optional local LLM/remote worker → evidence付き
+structured JSON。
+
+**境界**: `LocalPreprocessor` → `RuntimeAdapter` → local/remote実装、
+という差し替え可能な境界を`tools/agent_flow/runtime_adapter.py`と
+`tools/agent_flow/local_preprocessor.py`に分けて実装している。
+
+```bash
+./tools/agent-flow preprocess-log <RUN_ID> [--file tests.log]
+```
+
+### 決定論的抽出（常に動作する、Local LLM不要）
+
+`FAILURE_MARKERS`（`Traceback`/`AssertionError`/`Exception`/`FAIL`/
+`ERROR`、完全公開の小さな一覧）に一致する行を`LogFinding`として抽出。
+各findingは元ログの行番号・内容ハッシュへのEvidence（v0.8の`Evidence`
+形式を再利用）を必ず持ち、Pythonトレースバックの`File "path", line N`
+形式・`path:N`形式のどちらからも、**実際にtrackedなファイルとして
+存在する場合のみ**追加のEvidenceとして解決する（存在しないパスを
+でっち上げることはしない）。`max_findings`・`max_input_bytes`・
+`max_line_chars`で出力を制限する（`.agent-flow.json`の
+`local_preprocessor.limits`、既定50/5000000/300）。
+
+### RuntimeAdapter抽象化（optional enhancement段のみ）
+
+決定論的抽出そのものはRuntimeAdapterではない（常に直接実行される）。
+**optionalな拡張段**（local_llmまたはremote）だけがこの抽象を通す。
+
+```python
+class RuntimeAdapter(Protocol):
+    TIER: str
+    def is_available(self) -> bool: ...
+    def describe(self) -> HardwareProfile: ...
+    def run(self, text: str, *, timeout: float | None = None) -> RuntimeResult: ...
+```
+
+- `LocalLlmRuntimeAdapter`: ユーザー設定のシェルコマンド経由（例:
+  ollama/llama.cppのラッパー）。特定のバイナリ・モデルの存在を仮定
+  しない。コマンド未設定またはPATH上に無ければ`is_available() = False`
+  （これが今夜の既定状態であり、劣化ではなく正常な状態として扱う）。
+- `RemoteRuntimeAdapter`: LAN上の`host:port`という単一の設定可能な境界
+  のみ。独自cluster・job queue・distributed inferenceは実装しない。
+  `is_available()`は短いread-onlyのTCP接続確認のみ行い（設定変更なし）、
+  未設定なら常に`False`。`run()`は**正直に未実装**（実際に疎通する
+  remote workerが無い状態でwireプロトコルを推測して実装することはしない）。
+
+**ハードウェアの抽象化**: `HardwareProfile`（kind/vram_gb/location/label）
+は純粋なデータであり、コード内のどこにも特定GPUの分岐は存在しない。
+RTX3070 8GBは、このドキュメントおよびテストにおける
+**reference/test hardwareの一例**として扱うのみで、既定configや
+実行ロジックにハードコードしていない（`config.DEFAULT_CONFIG`の
+`local_preprocessor`セクションは全てgeneric/未設定）。将来
+CPU-only／4-8GB／12-16GB／24GB+／LAN上の別マシンへ拡張する際も、
+`HardwareProfile`と`enhancement_chain`の設定を追加するだけでよい構造。
+
+### パイプラインの実行順序
+
+```
+決定論的抽出（常に実行、常に十分）
+  ↓
+enhancement_chain中で最初にis_available()==Trueなadapterを1つだけ試す
+  ↓（利用可能なadapterが無い、または失敗した場合）
+deterministic-onlyの結果をそのまま返す（enhancement_tier_used=None）
+```
+
+Local LLM/remoteが存在しない場合でも、この構造により常に正常な
+`PreprocessorResult`（`source="deterministic"`）が返る。実Sonnet/Opus/
+Haiku/Codexは一切呼び出さない（この経路には存在しない）。
+
 ## オーケストレーター自身のテスト
 
 ```bash
