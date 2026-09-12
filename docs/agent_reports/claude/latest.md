@@ -1,61 +1,62 @@
-> agent-flow run: `docs/agent_runs/2026-09-13_040025_待ち伏せと移動プレビューの乖離を検証する回帰テストを追加/`（詳細は同ディレクトリのclaude_qa.mdを参照）
+> agent-flow run: `docs/agent_runs/2026-09-13_053152_勝利条件が成立しても画面に何も表示されない状態を修正する/`（詳細は同ディレクトリのclaude_qa.mdを参照）
 
 # Claude QA Report
 
 ## 対象
 - Date: 2026-09-13
 - Branch: experiment/managed-escalation-v0.6
-- HEAD: 1f32030d7297602fde4044a3906259ec854929b8
-- 開始時 git status:
-```
- M tests/qa.test.mjs
-?? docs/agent_runs/.current_run
-?? docs/agent_runs/2026-09-13_032628_.../
-?? docs/agent_runs/2026-09-13_035918_.../
-?? docs/agent_runs/2026-09-13_035945_.../
-?? docs/agent_runs/2026-09-13_040025_待ち伏せと移動プレビューの乖離を検証する回帰テストを追加/
-```
-（`tests/qa.test.mjs`以外はすべて`docs/agent_runs`配下の過去ラウンドの記録・メタデータで、今回のコード変更対象ではない）
+- HEAD: ea8b4f95acb4db5f44d657476c110a5d6a48a547（実装差分はワーキングツリーの未コミット変更として存在）
+- 開始時 git status: `dist/index.html`・`dist/ui.mjs` に変更あり（post_codex.mdのdiffと一致）。他は`docs/agent_runs/*`配下の未追跡ディレクトリ（他タスクの記録）のみで、本タスクとは無関係。
 
 ## Codex報告確認
-- 読んだCodex report: `docs/agent_reports/codex/latest.md`（2026-09-11のUI実装ラウンド報告。今回のタスクでは更新されていない＝今回はCodex実装ラウンドではなくCLAUDE単独実装）。
-- 今回検証対象とした変更: `request_normalized.md` / `claude_plan.md` / `post_codex.md`（実行者CLAUDE）に基づき、`tests/qa.test.mjs`へ追加された回帰テスト1件
-  （`qa-M move preview shows full arrival while an ambush reaction actually halts the unit mid-route`）。
+- 読んだCodex report: `docs/agent_reports/codex/latest.md`
+- この報告は2026-09-11の「移動確認UI」実装ラウンドのものであり、今回の勝敗表示タスク（2026-09-13）とは対象が異なる。今回の実装はCodexではなくCLAUDEが担当しており、`docs/agent_reports/codex/latest.md`は本タスクについて更新されていない。今回検証対象とした変更はこのCodex報告ではなく、`post_codex.md`に記載されたCLAUDEの実装内容そのもの。
+- 今回検証対象とした変更: `dist/ui.mjs`の`render()`への`g.winner`参照追加（1行）と、`dist/index.html`への`#victory`要素追加（1箇所）。
 
 ## 実行したテスト
-- `npm test`（独立に再実行し、実装直後の`tests.log`と同じ結果になることを確認）
-- コードリーディングによる数値の裏取り：`dist/engine.mjs`の`move`/`movefire`ケース内の待ち伏せ判定ループ（`watcher.ambushUntil>this.time && arc(...)<=1 && ... && dist(...)<=range && watcher.pp.fire>0`）、`shoot()`/`validateShot()`のヒット率・ダメージ式、`dist/preview.mjs`の`projectMove()`（待ち伏せ・地雷・衝突を一切シミュレートせず経路全体をそのまま`Object.assign`するのみ）を実際に読み、テスト中の座標・HP・射程・ダメージの数値がすべて実装と整合することを手計算で確認した。
-  - 待ち伏せ側`a`（infantry, facing 0）と移動側`m`（sniper, (5,0)→(2,0)）で、`(3,0)`地点（dist=3=rifle射程、arc=0）でのみ待ち伏せ条件が満たされ、`(4,0)`（dist=4、射程外）では発火しないことを確認。
-  - `rifle.damage=24`、`sniper.hp=24`、装甲なし（factor=1）、`men/30=1`より命中時ダメージ=24でちょうどHP0＝戦闘不能になることを確認。
-  - `pp.fire`初期値6→射撃1回で5、`ambushUntil`は発射直後に0クリアされることを確認。
-- E2E/ブラウザ確認: 未実施。今回の変更はテストファイルのみの追加でUI・エンジンの挙動変更を伴わないため不要と判断。
+- npm test（実装直後の`tests.log`記録：82/82 PASS を確認済み。QA側でも修正後に再実行し再確認）
+- E2E: 未実施
+- 手動/ブラウザ確認: 未実施（後述の理由・前例あり）
+- その他: コードレビュー（`render()`の全分岐、`Game.act()`のcaptureケース、`advance()`のAIループ終了条件、`index.html`/`style.css`の該当箇所を追跡）
 
 ## 結果
 - 総テスト数: 82
 - 成功: 82
 - 失敗: 0
+（QA側の修正適用後に`npm test`を再実行し、同じく82/82 PASSを確認）
 
 ## 発見した不具合
-なし。
 
-- `git diff`は`tests/qa.test.mjs`への30行追加のみで、`dist/engine.mjs`・`dist/preview.mjs`・`dist/ui.mjs`は`do_not_change`どおり無変更であることを確認した。
-- 追加テストの意図（要求の3項目：①待ち伏せ射程内を通過する移動の計画、②プレビューが経路全体の到達を示すこと、③固定乱数で実行すると経路上で待ち伏せ射撃を受けプレビューと状態が食い違うこと）はすべてテスト内のアサーションでカバーされている。
-- `DESIGN.md`の「反応遅延｜待ち伏せトリガーと反応射撃」「射撃体勢と待ち伏せ｜...60TUの予約式待ち伏せ」の記述、および`docs/agent_reports/codex/latest.md`「仕様と異なる暫定実装」節（プレビューは到達を仮定し、実行時の妨害を予測しない旨を既知の仕様として明記）と矛盾しない。
-- 既存テスト（`tests/core.test.mjs`の待ち伏せテスト、`tests/preview.test.mjs`、`tests/qa.test.mjs`の既存A〜Lテスト）は変更されておらず、新規テストは末尾に追記されているのみで既存アサーションの意図は変わっていない。
-- 表示（プレビュー）と内部判定（実行結果）の不一致は、まさに本テストが固定化しようとしている既知仕様であり、バグではない。
+### BUG-001
+期待される仕様: 「g.winnerがnullでなくなったら、既存の.victoryクラスを使った要素で勝敗を表示する」（requirements 1点目）。この条件にrender()呼び出し時の他の状態（自軍部隊の生存状況など）は含まれていない。
+
+実際の挙動: `render()`は冒頭で`const u=g.live(0).find(...)||g.live(0)[0]`により自軍の生存部隊を取得し、`if(!u){message('全部隊が戦闘不能です。再開始できます。');return}`で早期returnしていた。実装で追加された`$('victory').textContent=...`はこの早期returnの**後**（元の行番号で29行目）に置かれていたため、自軍が全滅して`u`が`undefined`になるパスでは`.victory`の更新コードに到達せず、`g.winner`がその後どう変化しても画面に一切反映されない。
+
+再現手順（コードトレース）:
+1. 自軍（side 0）の全ユニットが`alive=false`になり`g.live(0)`が空になる（`damage()`が最後の1体を戦闘不能にする等）。
+2. この時点では`this.bases.every(v=>v.side===u.side)`が真になっていなければ`g.winner`は`null`のまま。`advance()`のAIループは`this.ready()[0].side===0||this.winner!==null`でのみ停止するが、自軍が全滅していれば`ready()[0].side`が0になることはないため、winner確定まで（ガード上限100 tickまで、複数回のプレイヤー操作にまたがって）敵AIの行動が継続しうる。
+3. 敵AIが残り陣地を占領し尽くし、`Game.act()`の`capture`ケース（`dist/engine.mjs:73`）で`this.bases.every(v=>v.side===u.side)`が真になり`this.winner=1`が設定される。
+4. この時点で呼ばれる`render()`は、`g.live(0)`が空のままなので`u`は`undefined`。修正前のコードでは24行目の早期returnで即`return`し、29行目の`.victory`更新には到達しない。結果として`g.winner=1`（敗北）が成立しているにもかかわらず、画面には「全部隊が戦闘不能です。再開始できます。」というメッセージのみが表示され続け、`.victory`要素は空のまま（敗北を示す文言が一切出ない）。
+
+原因: `.victory`更新コードの挿入位置が、無関係な既存の早期return（自軍全滅時のメッセージ表示)よりも後ろだったため。両者は独立した表示要素（`#victory`と`#message`）であるにもかかわらず、片方の早期returnがもう片方の更新をブロックしてしまっていた。
+
+修正: `dist/ui.mjs`の`render()`内で、`$('victory').textContent=...`の行を`if(!u){...return}`より前に移動した（1行の順序変更のみ）。これにより、自軍の生存状況に関わらず`g.winner`の値が毎回`.victory`に反映される。`Game.capture`／`winner`判定ロジック自体、既存テストケースは変更していない。
+
+回帰テスト: `npm test`を修正後に再実行し、既存82件すべてPASSを確認（失敗0）。本バグはDOM依存のため既存のnode --testスイートでは再現・検証できない性質のもの（`dist/ui.mjs`はimport時にトップレベルでDOM APIを呼ぶため、jsdom等の追加依存なしにはNode上で直接テストできないという制約は`claude_plan.md`の分析どおり）。自動回帰テストの追加は見送り、次回のブラウザQA観点に追記した（下記「次回QA推奨」参照）。
 
 ## 修正したファイル
-なし（明白なバグが見つからなかったため、追加の修正は行っていない）。
+- `dist/ui.mjs`: `render()`内で`$('victory').textContent=...`の行を、自軍全滅時の早期return（`if(!u){message(...);return}`）より前に移動。
 
 ## 仕様確認が必要
-なし。本タスクは`design_status: confirmed`の既知仕様（プレビューが待ち伏せ反応射撃を予測しない）を固定する回帰テストの追加のみであり、今回のQAで新たな仕様判断を要する論点は見つからなかった。
-
-参考（本タスクとは無関係の既存の申し送り事項。今回は調査・修正していない）:
-- `docs/agent_reports/codex/latest.md`「既知の問題」に記載の衛生兵`emergency`フラグの永久ロック疑義は、前回QAから仕様確認待ちのまま継続している別件であり、今回のスコープ外。
+- なし。本タスクの範囲（UI表示の追加のみ、勝敗判定ロジック自体は変更しない）に収まる小規模な修正であり、仕様変更を伴わない。
 
 ## 未解決
-なし（本タスクの範囲内では）。
+- 自軍全滅かつ相手が全陣地占領という複合状態が実プレイでどの程度発生しうるか（AIの陣地占領速度・ガード上限100tickとの兼ね合い）は、コードトレースでは到達可能と判断したが、実プレイでの再現は未確認。
+- 手動ブラウザQA（勝利/敗北文言の表示、勝利後も操作継続可能なこと、コンソールエラーなし）は今回未実施。理由：本リポジトリは依存ゼロで`dist/ui.mjs`をNode上で直接import・実行できず、GUIブラウザ操作（前回ラウンドで使われた`claude-in-chrome`等のブラウザ自動化)が今回のQA実行環境では利用できなかったため。直近の同種コミット（`68c11fa`待ち伏せ状態表示、`ea8b4f9`武装破壊状態表示）も同じ制約下で自動テストなし・手動ブラウザ確認のみで完了した前例があり、今回もその前例に倣った。
 
 ## 次回QA推奨
-- 衛生兵`emergency`フラグの仕様確認（別件、継続の申し送り事項）。
-- 今回追加した`qa-M`テストが依拠する数値（`W.rifle.range/damage`、`U.sniper.hp`など）は`dist/data.mjs`のバランス調整時に変更され得るため、将来そのファイルを変更する際はこのテストの座標・期待値も合わせて見直すこと。
+1. ブラウザで実際に自軍が全陣地を占領するシナリオを進め、`#victory`に勝利文言が表示されること、勝利後も部隊選択・移動確定・射撃などの操作が引き続き可能であること（README「勝利後も支援操作を試せます」）を確認する。
+2. 敵側が全陣地を占領するシナリオ（可能ならセーブデータ改変等で`g.winner=1`を再現）を進め、敗北文言が表示され勝利文言と混同しないことを確認する。
+3. **BUG-001の回帰確認**: 自軍を全滅させた状態（`g.live(0)`が空）を作った上で、敵に残り陣地をすべて占領させ、「全部隊が戦闘不能です。再開始できます。」というメッセージと同時に（または画面のどこかに）`.victory`の敗北文言が表示されることを確認する。修正前はこのケースで敗北文言が一切表示されなかった。
+4. 勝敗成立前（`g.winner===null`）は`#victory`が空文字で、レイアウト上余計な隙間や枠線が出ないことを確認する。
+5. コンソールエラーが出ないこと。

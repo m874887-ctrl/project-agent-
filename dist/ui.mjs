@@ -21,6 +21,7 @@ function refreshQueries(){
 function choose(id){selected=id;plan=new MovePlan(g,id);target=null;hover=null;aiming=false;render();}
 function render(){
   const u=g.live(0).find(v=>v.id===selected)||g.live(0)[0];
+  $('victory').textContent=g.winner===null?'':g.winner===0?'西方遠征隊の勝利：東岸陣地をすべて確保しました。':'西方遠征隊の敗北：陣地をすべて奪われました。';
   if(!u){message('全部隊が戦闘不能です。再開始できます。');return}
   if(u.id!==selected){selected=u.id;plan=new MovePlan(g,selected)}
   refreshQueries();const ready=g.ready();
