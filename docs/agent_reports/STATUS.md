@@ -21,7 +21,7 @@
 ## 現在のプロジェクト状態
 
 - Current branch: `experiment/managed-escalation-v0.6`
-- Current HEAD: `b8101f9ae89947dc4a448c2bc7de069528648ff6`
+- Current HEAD: `b1a01c6d8cad4693497a66796c573cafe6af8b3a`
 - 上記は本ファイル整備時点（2026-09-10）の値。**必ず以下のコマンドで最新値を再確認すること**（このファイルの値は更新が追いつかず古くなる可能性がある）:
   ```bash
   git rev-parse --show-toplevel

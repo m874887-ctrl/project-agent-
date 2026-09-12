@@ -88,6 +88,22 @@ test('qa-F a target that just moved is harder to hit', () => {
   assert.equal(trial(true), false);
 });
 
+test('qa-F a target on a full-strength friendly base is harder to hit than the same target off-base', () => {
+  const trial = (hasBase) => {
+    const g = arena(); g.rand = () => 0.7;
+    const shooter = g.add('sniper', 0, 0, 0);
+    const target = g.add('infantry', 1, 3, 0);
+    intel(g, shooter, target);
+    if (hasBase) g.bases.push({q: target.q, r: target.r, side: target.side, hp: 150, maxHp: 150});
+    g.act(shooter.id, 'fire', target);
+    return shooter.lastHit;
+  };
+  // dist 3, plain terrain, no base: acc = .9 - 3*.04 = .78 -> rand .7 hits
+  // full-strength base: cover = (0 + 150/150*.2)*1 = .2 -> acc = .78 - .2 = .58 -> rand .7 misses
+  assert.equal(trial(false), true);
+  assert.equal(trial(true), false);
+});
+
 test('qa-F an assault trooper firing while still marching is more accurate than an equivalent infantry unit', () => {
   const trial = (type) => {
     const g = arena(); g.rand = () => 0.6;
