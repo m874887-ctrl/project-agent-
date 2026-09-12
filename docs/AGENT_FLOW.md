@@ -1631,6 +1631,39 @@ Local LLM/remoteが存在しない場合でも、この構造により常に正�
 `PreprocessorResult`（`source="deterministic"`）が返る。実Sonnet/Opus/
 Haiku/Codexは一切呼び出さない（この経路には存在しない）。
 
+### Release hardening（`LocalLlmRuntimeAdapter`）
+
+- **shell injection**: 設定コマンドは`shlex.split`で argv リストへ変換して直接実行（`shell=True`は使わない）。`text`は常にstdin経由で渡し、コマンド文字列へ埋め込むことはしないため、注入面が構造的に存在しない
+- **出力上限**: `max_output_chars`（既定10万文字、`.agent-flow.json`の`local_preprocessor.local_llm.max_output_chars`）で切り詰め、切り詰めた事実を`notes`に明記。無制限dumpをしない
+- **timeout**: `timeout_seconds`（既定60秒、同じく設定可能）。ハングしたプロセスは確実に打ち切る
+- **malformed output**: 標準出力・標準エラーの非UTF-8バイトは`errors="replace"`でデコードし、`UnicodeDecodeError`で例外を送出しない（`run()`は必ず`RuntimeResult(ok=False)`に落ちる契約を維持）
+- **invalid JSON**: このモジュールは出力をJSONとしてパースしない（不透明な文字列として保持）ため、壊れる経路自体が存在しない
+- **secret leakage**: 設定コマンドの出力に含まれうるsecretのスキャン・redactionは意図的に未実装（スコープ外、docstringに明記）。secretを含みうるコマンドを設定しないことは利用者の責任
+
+### Interface完成（Task D、wire protocolは未実装のまま）
+
+将来の実`RemoteRuntimeAdapter`に必要な要素を整理し、後方互換を壊さない
+最小追加のみ行った:
+
+| 要素 | 対応 |
+|---|---|
+| request | `run()`の`text`引数 |
+| response | `RuntimeResult.output` |
+| evidence | `RuntimeResult.evidence`（新規、既定は空リスト） |
+| timeout | `run()`の`timeout`引数 |
+| error | `RuntimeResult.ok`/`.notes`に加え、新規`error_kind`（固定語彙: `VALID_ERROR_KINDS`） |
+| capability | 新規`RuntimeAdapter.capabilities() -> RuntimeCapabilities` |
+| model/runtime metadata | `RuntimeCapabilities.model_name`/`.runtime_name` |
+
+`error_kind`/`evidence`は`RuntimeResult`への追加フィールド（既定値あり）
+のため、既存の`to_dict`/`from_dict`との後方互換性は壊れていない
+（旧形式の辞書からの復元も引き続き動作することをテストで確認済み）。
+`capabilities()`は両adapterで既定`RuntimeCapabilities()`（全て`unknown`）
+を返す — 任意のシェルコマンドやまだ接続していないremote workerからは
+実際のモデル名・runtime名を知りようがないため。wireプロトコル自体は
+今回も実装していない（実際に疎通するworkerが無い状態で推測実装しない
+という方針を継続）。
+
 ## オーケストレーター自身のテスト
 
 ```bash

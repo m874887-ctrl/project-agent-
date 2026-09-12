@@ -60,6 +60,55 @@ class HardwareProfile:
         )
 
 
+# Fixed, documented vocabulary for RuntimeResult.error_kind -- a caller
+# can branch on this without parsing free-text notes. None (the default)
+# means "ok, or a kind not worth categorizing yet"; new kinds are added
+# to this tuple only, never invented ad hoc at a call site.
+ERROR_KIND_NOT_CONFIGURED = "not_configured"
+ERROR_KIND_UNAVAILABLE = "unavailable"
+ERROR_KIND_TIMEOUT = "timeout"
+ERROR_KIND_START_FAILED = "start_failed"
+ERROR_KIND_NONZERO_EXIT = "nonzero_exit"
+ERROR_KIND_UNREACHABLE = "unreachable"          # for a future real RemoteRuntimeAdapter
+ERROR_KIND_PROTOCOL_ERROR = "protocol_error"    # for a future real RemoteRuntimeAdapter
+ERROR_KIND_NOT_IMPLEMENTED = "not_implemented"
+VALID_ERROR_KINDS = (
+    ERROR_KIND_NOT_CONFIGURED, ERROR_KIND_UNAVAILABLE, ERROR_KIND_TIMEOUT,
+    ERROR_KIND_START_FAILED, ERROR_KIND_NONZERO_EXIT, ERROR_KIND_UNREACHABLE,
+    ERROR_KIND_PROTOCOL_ERROR, ERROR_KIND_NOT_IMPLEMENTED,
+)
+
+
+@dataclass(frozen=True)
+class RuntimeCapabilities:
+    """What a runtime can do and which model/software is actually behind
+    it -- distinct from HardwareProfile (which describes *where* it runs).
+    Every field defaults to "unknown" -- an adapter that cannot introspect
+    this (true for LocalLlmRuntimeAdapter today: an arbitrary shell
+    command reports nothing about itself) must not guess. This exists so
+    a future real RemoteRuntimeAdapter has somewhere to put what a
+    worker's capability handshake reports, without changing
+    RuntimeAdapter's other methods."""
+    model_name: str = UNKNOWN
+    runtime_name: str = UNKNOWN      # e.g. "ollama", "llama.cpp" -- self-reported, never guessed
+    max_context_tokens: object = UNKNOWN
+    supports_streaming: object = UNKNOWN  # True/False/"unknown"
+
+    def to_dict(self) -> dict:
+        return {
+            "model_name": self.model_name, "runtime_name": self.runtime_name,
+            "max_context_tokens": self.max_context_tokens, "supports_streaming": self.supports_streaming,
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> "RuntimeCapabilities":
+        return RuntimeCapabilities(
+            model_name=d.get("model_name", UNKNOWN), runtime_name=d.get("runtime_name", UNKNOWN),
+            max_context_tokens=d.get("max_context_tokens", UNKNOWN),
+            supports_streaming=d.get("supports_streaming", UNKNOWN),
+        )
+
+
 @dataclass
 class RuntimeResult:
     tier: str
@@ -67,11 +116,25 @@ class RuntimeResult:
     output: object = UNKNOWN
     elapsed_seconds: object = UNKNOWN
     notes: list = field(default_factory=list)
+    # v0.8.5 Task D interface completion (additive, backward-compatible --
+    # both default to "empty"/None so existing construction call sites
+    # and to_dict/from_dict round-trips of old data are unaffected).
+    error_kind: Optional[str] = None            # one of VALID_ERROR_KINDS, or None
+    evidence: list = field(default_factory=list)  # list[context_reducer.Evidence]-shaped dicts;
+                                                    # kept as plain dicts here (not imported) to
+                                                    # avoid a context_reducer<->runtime_adapter
+                                                    # import cycle -- local_preprocessor.py, which
+                                                    # already imports both, does the conversion.
+
+    def __post_init__(self):
+        if self.error_kind is not None and self.error_kind not in VALID_ERROR_KINDS:
+            raise ValueError(f"unknown error_kind: {self.error_kind!r} (must be one of {VALID_ERROR_KINDS} or None)")
 
     def to_dict(self) -> dict:
         return {
             "tier": self.tier, "ok": self.ok, "output": self.output,
             "elapsed_seconds": self.elapsed_seconds, "notes": list(self.notes),
+            "error_kind": self.error_kind, "evidence": list(self.evidence),
         }
 
     @staticmethod
@@ -79,6 +142,7 @@ class RuntimeResult:
         return RuntimeResult(
             tier=d["tier"], ok=d["ok"], output=d.get("output", UNKNOWN),
             elapsed_seconds=d.get("elapsed_seconds", UNKNOWN), notes=list(d.get("notes", [])),
+            error_kind=d.get("error_kind"), evidence=list(d.get("evidence", [])),
         )
 
 
@@ -90,6 +154,7 @@ class RuntimeAdapter(Protocol):
         TIER: str  (one of VALID_TIERS)
         def is_available(self) -> bool
         def describe(self) -> HardwareProfile
+        def capabilities(self) -> RuntimeCapabilities
         def run(self, text: str, *, timeout: float | None = None) -> RuntimeResult
 
     is_available() must be cheap and side-effect-free (a local `which`
@@ -98,12 +163,31 @@ class RuntimeAdapter(Protocol):
     RuntimeResult(ok=False, ...) rather than raise when the tier turns out
     not to actually work, so a caller can always fall back to the next
     tier (or to deterministic-only) without a try/except per adapter.
+
+    request/response/evidence/timeout/error/capability/model-runtime-
+    metadata (v0.8.5 Task D interface review) map onto this shape as:
+        request      -> run()'s `text` argument (+ `timeout`)
+        response     -> RuntimeResult.output
+        evidence     -> RuntimeResult.evidence (empty unless the tier
+                        actually produces structured findings; today
+                        neither concrete adapter populates it)
+        timeout      -> run()'s `timeout` argument
+        error        -> RuntimeResult.ok + .notes + .error_kind (a fixed
+                        vocabulary, see VALID_ERROR_KINDS)
+        capability   -> capabilities() -> RuntimeCapabilities
+        model/runtime metadata -> RuntimeCapabilities.model_name /
+                        .runtime_name
+    This is the full interface a future real RemoteRuntimeAdapter needs;
+    no wire protocol implementing it exists yet (see RemoteRuntimeAdapter's
+    own docstring) -- only this shape, so wiring one in later is additive,
+    not a redesign.
     """
 
     TIER: str
 
     def is_available(self) -> bool: ...
     def describe(self) -> HardwareProfile: ...
+    def capabilities(self) -> "RuntimeCapabilities": ...
     def run(self, text: str, *, timeout: Optional[float] = None) -> RuntimeResult: ...
 
 
@@ -157,11 +241,18 @@ class LocalLlmRuntimeAdapter:
     def __init__(
         self, *, command: Optional[str], hardware: Optional[HardwareProfile] = None,
         timeout_default: float = 60.0, max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+        capabilities: Optional["RuntimeCapabilities"] = None,
     ):
         self._command = command
         self._hardware = hardware or HardwareProfile(kind="gpu", location="local")
         self._timeout_default = timeout_default
         self._max_output_chars = max_output_chars
+        # An arbitrary shell command cannot be introspected for what
+        # model/runtime it actually is -- unknown by default, exactly
+        # like every other "never guess" field in this codebase. A
+        # project may supply real values via config if it happens to know
+        # them (e.g. it always points this at the same fixed model).
+        self._capabilities = capabilities or RuntimeCapabilities()
 
     def _argv(self) -> Optional[list]:
         if not self._command:
@@ -180,6 +271,9 @@ class LocalLlmRuntimeAdapter:
     def describe(self) -> HardwareProfile:
         return self._hardware
 
+    def capabilities(self) -> "RuntimeCapabilities":
+        return self._capabilities
+
     @staticmethod
     def _cap(text: str, max_chars: int) -> tuple:
         if len(text) <= max_chars:
@@ -189,7 +283,10 @@ class LocalLlmRuntimeAdapter:
     def run(self, text: str, *, timeout: Optional[float] = None) -> RuntimeResult:
         argv = self._argv()
         if not argv or not self.is_available():
-            return RuntimeResult(tier=self.TIER, ok=False, notes=["local_llm command not configured or not found on PATH"])
+            return RuntimeResult(
+                tier=self.TIER, ok=False, error_kind=ERROR_KIND_UNAVAILABLE,
+                notes=["local_llm command not configured or not found on PATH"],
+            )
         effective_timeout = timeout or self._timeout_default
         start = time.time()
         try:
@@ -197,14 +294,19 @@ class LocalLlmRuntimeAdapter:
                 argv, input=text, capture_output=True, text=True, errors="replace", timeout=effective_timeout,
             )
         except subprocess.TimeoutExpired:
-            return RuntimeResult(tier=self.TIER, ok=False, elapsed_seconds=effective_timeout,
-                                  notes=[f"local_llm command timed out after {effective_timeout}s"])
+            return RuntimeResult(
+                tier=self.TIER, ok=False, elapsed_seconds=effective_timeout, error_kind=ERROR_KIND_TIMEOUT,
+                notes=[f"local_llm command timed out after {effective_timeout}s"],
+            )
         except OSError as exc:
-            return RuntimeResult(tier=self.TIER, ok=False, notes=[f"local_llm command failed to start: {exc}"])
+            return RuntimeResult(
+                tier=self.TIER, ok=False, error_kind=ERROR_KIND_START_FAILED,
+                notes=[f"local_llm command failed to start: {exc}"],
+            )
         elapsed = round(time.time() - start, 3)
         if proc.returncode != 0:
             stderr_capped, _ = self._cap(proc.stderr.strip(), 300)
-            return RuntimeResult(tier=self.TIER, ok=False, elapsed_seconds=elapsed,
+            return RuntimeResult(tier=self.TIER, ok=False, elapsed_seconds=elapsed, error_kind=ERROR_KIND_NONZERO_EXIT,
                                   notes=[f"exit_code={proc.returncode}: {stderr_capped}"])
         output_capped, was_truncated = self._cap(proc.stdout, self._max_output_chars)
         notes = [f"output truncated at {self._max_output_chars} chars"] if was_truncated else []
@@ -227,11 +329,17 @@ class RemoteRuntimeAdapter:
 
     TIER = TIER_REMOTE
 
-    def __init__(self, *, host: Optional[str], port: Optional[int], hardware: Optional[HardwareProfile] = None, connect_timeout: float = 1.0):
+    def __init__(
+        self, *, host: Optional[str], port: Optional[int], hardware: Optional[HardwareProfile] = None,
+        connect_timeout: float = 1.0, capabilities: Optional["RuntimeCapabilities"] = None,
+    ):
         self._host = host
         self._port = port
         self._hardware = hardware or HardwareProfile(kind="remote", location="remote")
         self._connect_timeout = connect_timeout
+        # No capability handshake exists yet (see run()) -- unknown until
+        # a real wire protocol can ask the worker what it actually is.
+        self._capabilities = capabilities or RuntimeCapabilities()
 
     def is_available(self) -> bool:
         if not self._host or not self._port:
@@ -245,9 +353,12 @@ class RemoteRuntimeAdapter:
     def describe(self) -> HardwareProfile:
         return self._hardware
 
+    def capabilities(self) -> "RuntimeCapabilities":
+        return self._capabilities
+
     def run(self, text: str, *, timeout: Optional[float] = None) -> RuntimeResult:
         return RuntimeResult(
-            tier=self.TIER, ok=False,
+            tier=self.TIER, ok=False, error_kind=ERROR_KIND_NOT_IMPLEMENTED,
             notes=["remote runtime wire protocol not implemented yet (v0.8.5 is interface/probe-only)"],
         )
 

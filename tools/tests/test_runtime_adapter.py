@@ -58,6 +58,85 @@ class HardwareProfileTests(unittest.TestCase):
         self.assertEqual(chain_cfg["enhancement_chain"], [])
 
 
+class RuntimeCapabilitiesTests(unittest.TestCase):
+    """v0.8.5 Task D: interface completion for a future real
+    RemoteRuntimeAdapter (model/runtime metadata) -- no wire protocol
+    implemented, only the data shape."""
+
+    def test_defaults_are_all_unknown_not_guessed(self):
+        c = runtime_adapter.RuntimeCapabilities()
+        self.assertEqual(c.model_name, "unknown")
+        self.assertEqual(c.runtime_name, "unknown")
+        self.assertEqual(c.max_context_tokens, "unknown")
+        self.assertEqual(c.supports_streaming, "unknown")
+
+    def test_round_trips_through_dict(self):
+        c = runtime_adapter.RuntimeCapabilities(
+            model_name="example-model-7b", runtime_name="ollama", max_context_tokens=8192, supports_streaming=True,
+        )
+        self.assertEqual(runtime_adapter.RuntimeCapabilities.from_dict(c.to_dict()), c)
+
+    def test_both_adapters_expose_capabilities_unknown_by_default(self):
+        local = runtime_adapter.LocalLlmRuntimeAdapter(command="cat")
+        remote = runtime_adapter.RemoteRuntimeAdapter(host="127.0.0.1", port=1)
+        self.assertEqual(local.capabilities(), runtime_adapter.RuntimeCapabilities())
+        self.assertEqual(remote.capabilities(), runtime_adapter.RuntimeCapabilities())
+
+    def test_capabilities_can_be_supplied_explicitly(self):
+        caps = runtime_adapter.RuntimeCapabilities(model_name="known-model")
+        adapter = runtime_adapter.LocalLlmRuntimeAdapter(command="cat", capabilities=caps)
+        self.assertEqual(adapter.capabilities(), caps)
+
+
+class RuntimeResultErrorKindTests(unittest.TestCase):
+    """v0.8.5 Task D: error_kind is a fixed, documented vocabulary a
+    caller can branch on instead of parsing free-text notes."""
+
+    def test_invalid_error_kind_is_rejected(self):
+        with self.assertRaises(ValueError):
+            runtime_adapter.RuntimeResult(tier="local_llm", ok=False, error_kind="something_made_up")
+
+    def test_none_error_kind_is_always_valid(self):
+        runtime_adapter.RuntimeResult(tier="local_llm", ok=True, error_kind=None)  # must not raise
+
+    def test_unavailable_local_llm_reports_unavailable_error_kind(self):
+        result = runtime_adapter.LocalLlmRuntimeAdapter(command=None).run("x")
+        self.assertEqual(result.error_kind, runtime_adapter.ERROR_KIND_UNAVAILABLE)
+
+    def test_timeout_reports_timeout_error_kind(self):
+        result = runtime_adapter.LocalLlmRuntimeAdapter(command="sleep 5").run("x", timeout=0.1)
+        self.assertEqual(result.error_kind, runtime_adapter.ERROR_KIND_TIMEOUT)
+
+    def test_nonzero_exit_reports_nonzero_exit_error_kind(self):
+        result = runtime_adapter.LocalLlmRuntimeAdapter(command="false").run("x")
+        self.assertEqual(result.error_kind, runtime_adapter.ERROR_KIND_NONZERO_EXIT)
+
+    def test_successful_run_has_no_error_kind(self):
+        result = runtime_adapter.LocalLlmRuntimeAdapter(command="cat").run("hello")
+        self.assertIsNone(result.error_kind)
+
+    def test_remote_run_reports_not_implemented_error_kind(self):
+        result = runtime_adapter.RemoteRuntimeAdapter(host="127.0.0.1", port=1).run("x")
+        self.assertEqual(result.error_kind, runtime_adapter.ERROR_KIND_NOT_IMPLEMENTED)
+
+    def test_runtime_result_round_trips_including_new_fields(self):
+        r = runtime_adapter.RuntimeResult(
+            tier="local_llm", ok=False, error_kind=runtime_adapter.ERROR_KIND_TIMEOUT,
+            evidence=[{"file": "x.log", "line_range": "1"}],
+        )
+        restored = runtime_adapter.RuntimeResult.from_dict(r.to_dict())
+        self.assertEqual(restored.error_kind, runtime_adapter.ERROR_KIND_TIMEOUT)
+        self.assertEqual(restored.evidence, [{"file": "x.log", "line_range": "1"}])
+
+    def test_old_style_dict_without_new_fields_still_loads(self):
+        # Backward compatibility: a RuntimeResult serialized before Task D
+        # added error_kind/evidence must still deserialize cleanly.
+        old_style = {"tier": "local_llm", "ok": True, "output": "hi", "elapsed_seconds": 0.1, "notes": []}
+        restored = runtime_adapter.RuntimeResult.from_dict(old_style)
+        self.assertIsNone(restored.error_kind)
+        self.assertEqual(restored.evidence, [])
+
+
 class LocalLlmRuntimeAdapterTests(unittest.TestCase):
     def test_unavailable_when_no_command_configured(self):
         adapter = runtime_adapter.LocalLlmRuntimeAdapter(command=None)
