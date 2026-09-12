@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Optional
 
 from . import (
-    benchmark, classify, clipboard, config as config_mod, context_reducer, escalation, fingerprint,
+    benchmark, classify, clipboard, config as config_mod, context_reducer, doctor, escalation, fingerprint,
     gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet, preflight, runstore,
     status_sync, templates,
 )
@@ -2456,6 +2456,23 @@ def cmd_preprocess_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """v0.9: read-only environment diagnostics -- the first command a
+    fresh machine/fresh user should run. Never installs anything, never
+    changes OS/environment state, never executes a configured local LLM
+    command or contacts a remote worker beyond a short TCP probe (see
+    doctor.py's module docstring). Always exits 0 -- this is a report,
+    not a gate; a run's own preflight/permission checks are what
+    actually stop unsafe actions."""
+    repo_root = find_repo_root()
+    report = doctor.run_doctor(repo_root)
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(doctor.format_report(report))
+    return 0
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -2682,6 +2699,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_preprocess.add_argument("run_id")
     p_preprocess.add_argument("--file", default=None, help="run directory内の対象ログファイル名（既定: tests.log）")
     p_preprocess.set_defaults(func=cmd_preprocess_log)
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="環境診断（read-only、v0.9）: git/python/node/npm/ripgrep/claude/codex/設定済みlocal runtime/GPU参考情報/commandsを確認する。自動installやOS変更は一切行わない",
+    )
+    p_doctor.add_argument("--json", action="store_true", help="人間可読の代わりにJSONで出力する")
+    p_doctor.set_defaults(func=cmd_doctor)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
     p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")

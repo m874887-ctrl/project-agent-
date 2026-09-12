@@ -1,0 +1,235 @@
+"""Read-only environment diagnostics (v0.9 `agent-flow doctor`).
+
+Built for the "fresh machine, tomorrow, real dogfooding" scenario: the
+very first command a new user on a new PC should run before touching
+anything else. Every check here is read-only --
+
+  - version/`--which`-style probes of external tools (git/python/node/
+    npm/ripgrep/claude/codex): never installs, never modifies PATH or
+    any config.
+  - the *configured* local/remote runtime is only ever probed via the
+    same read-only checks runtime_adapter.py's own adapters already use
+    for is_available() (a PATH lookup for local_llm, a short TCP
+    connect for remote) -- this module never executes a configured
+    local LLM command and never sends anything to a remote worker.
+  - GPU information is collected purely as reference metadata (best-
+    effort `nvidia-smi`, ignored entirely if absent) -- nothing in this
+    module or elsewhere in agent-flow branches its behavior on a
+    specific GPU vendor/model. A CPU-only machine, a non-NVIDIA GPU, or
+    no GPU at all are all fully supported, unremarkable states.
+
+Never calls claude_adapter/codex_adapter (only checks whether their
+underlying CLIs exist on PATH -- it never invokes them with a prompt).
+"""
+from __future__ import annotations
+
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import Optional
+
+from . import config as config_mod, runtime_adapter
+
+UNKNOWN = "unknown"
+CHECK_TIMEOUT_SECONDS = 3.0
+
+
+@dataclass
+class CheckResult:
+    category: str
+    name: str
+    found: bool
+    detail: str = UNKNOWN
+    notes: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {"category": self.category, "name": self.name, "found": self.found,
+                "detail": self.detail, "notes": list(self.notes)}
+
+
+@dataclass
+class DoctorReport:
+    checks: list
+
+    def to_dict(self) -> dict:
+        return {"checks": [c.to_dict() for c in self.checks]}
+
+    def any_critical_missing(self) -> bool:
+        """git and python are the only two this tool cannot function
+        without at all; everything else (node/npm/ripgrep/claude/codex/
+        local runtime) is legitimately optional depending on what a
+        given run actually needs."""
+        critical = {"git", "python"}
+        found_names = {c.name for c in self.checks if c.found}
+        return not critical.issubset(found_names)
+
+
+def _probe_version(name: str, argv: list, *, category: str) -> CheckResult:
+    exe = shutil.which(argv[0])
+    if not exe:
+        return CheckResult(category=category, name=name, found=False, detail=UNKNOWN,
+                            notes=["PATH上に見つかりません"])
+    try:
+        proc = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", timeout=CHECK_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return CheckResult(category=category, name=name, found=True, detail=UNKNOWN,
+                            notes=[f"path={exe}", f"バージョン確認に失敗しました: {exc}"])
+    text_out = (proc.stdout or proc.stderr or "").strip()
+    detail = text_out.splitlines()[0] if text_out else UNKNOWN
+    notes = [f"path={exe}"]
+    if proc.returncode != 0:
+        notes.append(f"--versionがexit_code={proc.returncode}を返しました（バイナリ自体は見つかっています）")
+    return CheckResult(category=category, name=name, found=True, detail=detail, notes=notes)
+
+
+def probe_gpu_reference_info() -> CheckResult:
+    """Best-effort, NVIDIA-only, reference metadata. Absence of
+    nvidia-smi (non-NVIDIA GPU, CPU-only machine, or just not
+    installed) is not an error and is never used to change any
+    behavior -- see the module docstring."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return CheckResult(
+            category="hardware_reference", name="gpu", found=False, detail=UNKNOWN,
+            notes=["nvidia-smiが見つかりません（非NVIDIA環境／未インストールの可能性）。",
+                   "参考metadataが取れないだけで、diagnosisにも動作にも影響しません。"],
+        )
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            capture_output=True, text=True, errors="replace", timeout=CHECK_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return CheckResult(category="hardware_reference", name="gpu", found=True, detail=UNKNOWN,
+                            notes=[f"nvidia-smiの実行に失敗しました: {exc}"])
+    text_out = proc.stdout.strip()
+    detail = text_out.splitlines()[0] if text_out else UNKNOWN
+    return CheckResult(
+        category="hardware_reference", name="gpu", found=True, detail=detail,
+        notes=["参考metadataのみ。agent-flowはこの値でロジックを分岐しません（特定GPUへの依存なし）。"],
+    )
+
+
+def check_local_runtime(config: dict) -> list:
+    rt = runtime_adapter.load_runtime_config(config)
+    active_tiers = set(rt["enhancement_chain"])
+    results = []
+
+    llm_command = rt["local_llm"]["command"]
+    if not llm_command:
+        results.append(CheckResult(
+            category="local_runtime", name="local_preprocessor.local_llm", found=False, detail="未設定",
+            notes=["これは正常な既定状態です。preprocess-logはdeterministic-onlyで完全に動作します。"],
+        ))
+    else:
+        adapter = runtime_adapter.LocalLlmRuntimeAdapter(
+            command=llm_command, hardware=rt["local_llm"]["hardware"],
+            timeout_default=rt["local_llm"]["timeout_seconds"],
+            max_output_chars=rt["local_llm"]["max_output_chars"],
+        )
+        available = adapter.is_available()  # PATH lookup only -- never executes the command
+        hw = adapter.describe()
+        results.append(CheckResult(
+            category="local_runtime", name="local_preprocessor.local_llm", found=available, detail=llm_command,
+            notes=[
+                "enhancement_chainに含まれています" if "local_llm" in active_tiers
+                else "enhancement_chainに含まれていません（設定のみで未使用）",
+                f"hardware(参考metadata): kind={hw.kind} vram_gb={hw.vram_gb} label={hw.label or UNKNOWN}",
+            ],
+        ))
+
+    host, port = rt["remote"]["host"], rt["remote"]["port"]
+    if not host or not port:
+        results.append(CheckResult(
+            category="local_runtime", name="local_preprocessor.remote", found=False, detail="未設定",
+            notes=["これは正常な既定状態です。"],
+        ))
+    else:
+        adapter = runtime_adapter.RemoteRuntimeAdapter(host=host, port=port, hardware=rt["remote"]["hardware"])
+        available = adapter.is_available()  # short read-only TCP connect probe only
+        results.append(CheckResult(
+            category="local_runtime", name="local_preprocessor.remote", found=available, detail=f"{host}:{port}",
+            notes=[
+                "enhancement_chainに含まれています" if "remote" in active_tiers
+                else "enhancement_chainに含まれていません（設定のみで未使用）",
+                "TCP接続確認のみ（wireプロトコルは未実装、run()は常にnot_implementedを返します）。",
+            ],
+        ))
+    return results
+
+
+def check_configured_commands(config: dict) -> list:
+    results = []
+    for key in ("test", "start", "build", "lint"):
+        cmd = (config.get("commands", {}) or {}).get(key)
+        if not cmd:
+            results.append(CheckResult(category="commands", name=f"commands.{key}", found=False, detail="未設定"))
+            continue
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            results.append(CheckResult(category="commands", name=f"commands.{key}", found=False, detail=cmd,
+                                        notes=["シェル引数として解析できません"]))
+            continue
+        exe = shutil.which(argv[0]) if argv else None
+        results.append(CheckResult(
+            category="commands", name=f"commands.{key}", found=bool(exe), detail=cmd,
+            notes=[f"実行可能ファイル: {exe or '見つかりません'}", "このコマンド自体は実行していません（解決可否のみ確認）"],
+        ))
+    return results
+
+
+def run_doctor(repo_root: str) -> DoctorReport:
+    checks = [
+        _probe_version("git", ["git", "--version"], category="vcs"),
+        CheckResult(category="runtime", name="python", found=True,
+                    detail=f"{platform.python_version()} ({sys.executable})"),
+        _probe_version("node", ["node", "--version"], category="runtime"),
+        _probe_version("npm", ["npm", "--version"], category="runtime"),
+        _probe_version("ripgrep", ["rg", "--version"], category="tooling"),
+        _probe_version("claude", ["claude", "--version"], category="ai_cli"),
+        _probe_version("codex", ["codex", "--version"], category="ai_cli"),
+    ]
+
+    try:
+        config = config_mod.load_config(repo_root)
+        has_override = os.path.exists(os.path.join(repo_root, config_mod.CONFIG_FILENAME))
+        checks.append(CheckResult(
+            category="config", name=".agent-flow.json", found=has_override,
+            detail="読み込み成功" if has_override else "未配置（既定値を使用、これは正常です）",
+        ))
+    except ValueError as exc:
+        config = deepcopy(config_mod.DEFAULT_CONFIG)
+        checks.append(CheckResult(
+            category="config", name=".agent-flow.json", found=False, detail=str(exc),
+            notes=["既定値へは自動フォールバックしていません。まずこのJSON構文エラーを修正してください。"],
+        ))
+
+    checks.extend(check_local_runtime(config))
+    checks.append(probe_gpu_reference_info())
+    checks.extend(check_configured_commands(config))
+    return DoctorReport(checks=checks)
+
+
+def format_report(report: DoctorReport) -> str:
+    lines = []
+    last_category: Optional[str] = None
+    for c in report.checks:
+        if c.category != last_category:
+            lines.append(f"-- {c.category} --")
+            last_category = c.category
+        mark = "OK" if c.found else "--"
+        lines.append(f"[{mark}] {c.name}: {c.detail}")
+        for note in c.notes:
+            lines.append(f"      {note}")
+    if report.any_critical_missing():
+        lines.append("")
+        lines.append("[警告] git または python が見つかりません。agent-flowはこれらなしでは動作できません。")
+    return "\n".join(lines)
