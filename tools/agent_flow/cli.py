@@ -2463,9 +2463,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     command or contacts a remote worker beyond a short TCP probe (see
     doctor.py's module docstring). Always exits 0 -- this is a report,
     not a gate; a run's own preflight/permission checks are what
-    actually stop unsafe actions."""
-    repo_root = find_repo_root()
-    report = doctor.run_doctor(repo_root)
+    actually stop unsafe actions.
+
+    Deliberately does NOT use find_repo_root() (which raises SystemExit
+    outside a git repository) -- unlike every other subcommand, doctor
+    must still run and report something useful on a fresh checkout that
+    isn't a git repository yet (e.g. a zip download extracted before
+    `git init`). It falls back to the current directory and surfaces
+    the git error as its own diagnostic line instead of refusing to run
+    (a real gap found during 2026-09-13 install/uninstall testing)."""
+    try:
+        repo_root = gitutil.toplevel(os.getcwd())
+        git_error = None
+    except gitutil.GitError as exc:
+        repo_root = os.getcwd()
+        git_error = str(exc)
+    report = doctor.run_doctor(repo_root, git_error=git_error)
     if getattr(args, "json", False):
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
     else:

@@ -186,9 +186,32 @@ def check_configured_commands(config: dict) -> list:
     return results
 
 
-def run_doctor(repo_root: str) -> DoctorReport:
+def run_doctor(repo_root: str, *, git_error: Optional[str] = None) -> DoctorReport:
+    """`repo_root` is the directory doctor should treat as the project
+    root for config/commands checks. `git_error` (from the caller's own
+    attempt to resolve a real git toplevel, e.g. gitutil.toplevel()) is
+    optional: when given, doctor still runs every other check using
+    `repo_root` as a best-effort fallback (normally os.getcwd()) instead
+    of refusing to run at all -- doctor's whole purpose is telling a
+    fresh user what's missing, and "not inside a git repository yet" is
+    exactly the kind of thing it should report, not choke on. Every
+    other agent-flow subcommand still requires a real git repository;
+    this fallback is doctor-only."""
     checks = [
         _probe_version("git", ["git", "--version"], category="vcs"),
+    ]
+    if git_error is not None:
+        checks.append(CheckResult(
+            category="vcs", name="git repository (cwd)", found=False, detail="not a git repository",
+            notes=[
+                git_error,
+                "以降の.agent-flow.json/commands等の確認は、暫定的にこのディレクトリ自体を"
+                "repo_rootとして行っています（正式なgitリポジトリではないため不正確な可能性があります）。",
+            ],
+        ))
+    else:
+        checks.append(CheckResult(category="vcs", name="git repository (cwd)", found=True, detail=repo_root))
+    checks += [
         CheckResult(category="runtime", name="python", found=True,
                     detail=f"{platform.python_version()} ({sys.executable})"),
         _probe_version("node", ["node", "--version"], category="runtime"),
@@ -232,4 +255,11 @@ def format_report(report: DoctorReport) -> str:
     if report.any_critical_missing():
         lines.append("")
         lines.append("[警告] git または python が見つかりません。agent-flowはこれらなしでは動作できません。")
+    not_a_repo = any(c.name == "git repository (cwd)" and not c.found for c in report.checks)
+    if not_a_repo:
+        lines.append("")
+        lines.append(
+            "[警告] 現在のディレクトリはgitリポジトリではありません。doctor以外のほとんどの"
+            "agent-flowコマンド（new/plan/implement/qa/report等）はgitリポジトリの中でのみ動作します。"
+        )
     return "\n".join(lines)

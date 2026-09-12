@@ -1775,6 +1775,16 @@ AIプロンプト（Sonnet/Opusへの指示文）へ自動注入することは�
 （診断であって実行ゲートではない）。git・pythonの両方が見つからない
 場合のみ末尾に警告行が付く。
 
+**doctorはgitリポジトリの外でも動作する（2026-09-13の
+install/uninstall検証で発見・修正）。** 他の全サブコマンド
+（`new`/`plan`/`implement`/`qa`/`report`等）は`find_repo_root()`経由で
+実gitリポジトリを必須とするが、doctorだけは「フレッシュな環境で
+最初に安全に実行できる」という目的上、zip展開直後で`git init`前の
+ディレクトリ等でも例外を投げず、「git repository (cwd): not a git
+repository」という診断項目として報告した上で、残りのチェック
+（git/python/node/npm/ripgrep/claude/codex等の存在確認）は
+そのままcwdを暫定repo_rootとして続行する。
+
 ## Local Dashboard（v0.9、read-only）
 
 `docs/agent_runs/<RUN_ID>/`の既存成果物（metadata/metrics/Request

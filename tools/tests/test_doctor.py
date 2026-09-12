@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 
@@ -102,6 +103,74 @@ class MissingToolsAreReportedNotFatalTests(unittest.TestCase):
         report = doctor.run_doctor(self.repo)
         text = doctor.format_report(report)
         self.assertIn("警告", text)
+
+
+class NonGitRepositoryTests(unittest.TestCase):
+    """v0.9 hardening (found during 2026-09-13 install/uninstall
+    testing): doctor is meant to be the one command safe to run on a
+    completely fresh checkout, including one that isn't a git
+    repository yet (e.g. a zip download extracted before `git init`).
+    Every other subcommand still legitimately requires a real git
+    repository -- only doctor gets this fallback."""
+
+    def setUp(self):
+        self.plain_dir = tempfile.mkdtemp(prefix="agent-flow-non-git-")
+
+    def tearDown(self):
+        shutil.rmtree(self.plain_dir, ignore_errors=True)
+
+    def test_run_doctor_with_git_error_reports_it_instead_of_raising(self):
+        report = doctor.run_doctor(self.plain_dir, git_error="fatal: not a git repository")
+        repo_check = next(c for c in report.checks if c.name == "git repository (cwd)")
+        self.assertFalse(repo_check.found)
+        self.assertEqual(repo_check.detail, "not a git repository")
+        self.assertIn("fatal: not a git repository", repo_check.notes[0])
+
+    def test_run_doctor_without_git_error_reports_repository_found(self):
+        repo = make_fixture_repo()
+        try:
+            report = doctor.run_doctor(repo, git_error=None)
+            repo_check = next(c for c in report.checks if c.name == "git repository (cwd)")
+            self.assertTrue(repo_check.found)
+            self.assertEqual(repo_check.detail, repo)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_other_checks_still_run_when_not_a_git_repository(self):
+        report = doctor.run_doctor(self.plain_dir, git_error="fatal: not a git repository")
+        names = {c.name for c in report.checks}
+        self.assertIn("python", names)
+        self.assertIn(".agent-flow.json", names)
+        self.assertIn("commands.test", names)
+
+    def test_format_report_warns_clearly_when_not_a_git_repository(self):
+        report = doctor.run_doctor(self.plain_dir, git_error="fatal: not a git repository")
+        text = doctor.format_report(report)
+        self.assertIn("gitリポジトリではありません", text)
+
+    def test_cmd_doctor_cli_path_runs_and_exits_zero_outside_a_git_repository(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.plain_dir)
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.cmd_doctor(argparse.Namespace(json=False))
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        self.assertIn("git repository (cwd)", buf.getvalue())
+        self.assertIn("gitリポジトリではありません", buf.getvalue())
+
+    def test_other_subcommands_are_unaffected_and_still_require_a_git_repository(self):
+        # This fallback is doctor-only -- find_repo_root() (used by every
+        # other subcommand) must still raise outside a git repository.
+        old_cwd = os.getcwd()
+        os.chdir(self.plain_dir)
+        try:
+            with self.assertRaises(SystemExit):
+                cli.find_repo_root()
+        finally:
+            os.chdir(old_cwd)
 
 
 class MalformedConfigTests(unittest.TestCase):
