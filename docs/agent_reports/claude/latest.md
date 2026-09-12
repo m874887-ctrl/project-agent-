@@ -1,84 +1,57 @@
+> agent-flow run: `docs/agent_runs/2026-09-13_032628_移動予定パネルの中断警告を視覚的に強調する/`（詳細は同ディレクトリのclaude_qa.mdを参照）
+
 # Claude QA Report
 
 ## 対象
-- Date: 2026-09-11
-- Branch: main
-- HEAD: `9893050d0ce88a4678b650fef802ac1e0acb39ba`（未コミット差分あり。initial commitのまま）
+- Date: 2026-09-13
+- Branch: experiment/managed-escalation-v0.6
+- HEAD: c600106257ae4216796b8f9c1540d07f5508d06d
 - 開始時 git status:
-  ```
-   M DESIGN.md
-   M README.md
-   M dist/engine.mjs
-   M dist/index.html
-   M dist/style.css
-   M dist/ui.mjs
-  ?? .gitignore
-  ?? dist/preview.mjs
-  ?? dist/scenario.mjs
-  ?? docs/
-  ?? tests/preview.test.mjs
-  ?? tests/qa.test.mjs
-  ?? tests/scenario.test.mjs
-  ?? tools/
-  ```
+```
+ M dist/style.css
+ M dist/ui.mjs
+ M tools/agents/codex_adapter.py
+?? docs/agent_runs/.current_run
+?? "docs/agent_runs/2026-09-13_032628_移動予定パネルの中断警告を視覚的に強調する/"
+?? tools/tests/test_codex_adapter.py
+```
+（`tools/agents/codex_adapter.py`と`tools/tests/test_codex_adapter.py`は今回のrequest開始前から存在した無関係な変更・未追跡ファイルであり、本タスクの実装対象ではない。`metadata.json`の`baseline_status_short`/`baseline_diff_stat`に同じ内容が記録されており、実装者もこれらに触れていないことを確認した。）
 
 ## Codex報告確認
-- **`docs/agent_reports/codex/latest.md`は本ラウンドの報告ではない**（重要・プロセス上の指摘、詳細は後述「仕様確認が必要」参照）。同ファイルはmtimeベースで2026-09-10 18:53頃に書かれた内容で、プレビュー機能の初期実装＋マップ拡張（26×9化）を扱ったもの。今回ユーザーから指示された「移動・攻撃プレビューUIの実装」の実体は `docs/UI_PREVIEW_QA.md`（確認日：2026-09-11、Codex作成）に書かれていた。
-- 実際に今回のQA対象として読んだCodex側の記録: `docs/UI_PREVIEW_QA.md`
-- 今回検証対象とした変更: `dist/preview.mjs`（新規）、`dist/engine.mjs`（validateMove/path・validateShotを実行と共用の読み取り専用メソッドへ整理）、`dist/ui.mjs`（自動ハイライト・経路・ゴースト・Facing・確認パネル・移動＋射撃UIへ全面更新）、`dist/index.html`・`dist/style.css`（確認パネル・凡例・オーバーレイ表示）、`tests/preview.test.mjs`（11件）。`dist/data.mjs`・`dist/scenario.mjs`は今回未変更（バイト一致を確認）。
+- 読んだCodex report: `docs/agent_reports/codex/latest.md`（2026-09-11のUI実装ラウンド報告。今回のタスクに対する新規Codexレビューはなし＝Claude単独実装案件）
+- 今回検証対象とした変更: `dist/ui.mjs`の`renderPanel()`内、`<small>`要素へのクラス追加、および`dist/style.css`への`.plan-warning`ルール追加（`git diff`で確認、`post_codex.md`の報告内容と完全一致）
 
 ## 実行したテスト
-- `npm test`（`node --test tests/*.test.mjs`）: 81件実行
-- E2E: 実施（claude-in-chromeでの実ブラウザ操作。詳細は下記）
-- 手動/ブラウザ確認: `http://localhost:4173/`（既存のCodexサーバー、PID 58843、dist/ui.mjsとmd5一致を確認してから使用）で以下を実操作
-  - 移動可能範囲・攻撃可能範囲の自動ハイライト表示
-  - 移動先クリック→経路線・ゴースト・「現在」「予定」ラベル表示
-  - 予定Facing変更→ゴースト矢印の回転（DOM上で`rotate(180,...)`等のtransform値を直接検証し、実部隊のFacingは変化しないことも確認）
-  - キャンセル→HP/PP/次回行動/Facing/ステルス等が全て元の値に復元されることを確認
-  - 移動予定先の変更（再クリックでの上書き）→古い予定の残留なしを確認
-  - 移動確定→戦闘記録ログに`[0 TU] u1 move / 次回 11 TU`が記録され、パネル・roster双方の次回行動TUと一致
-  - 制圧射撃モードへの切替→移動後攻撃範囲（紫点線）の表示→「移動後の射撃対象を指定」→対象hexクリック→「移動＋射撃を実行」→戦闘記録に`[0 TU] u2 movefire / 次回 64 TU`が記録され、事前パネル表示（64TU・弾薬2回分）と一致
-  - 対戦車射撃モードへの切替→斥候（装備が`small`でlightATを持たない）で0hexと表示され、`validateShot`のAT装備チェックと整合することを確認
-- その他: `dist/engine.mjs`・`dist/preview.mjs`・`dist/ui.mjs`・`dist/data.mjs`・`dist/index.html`の全文を読み、`validateMove`/`path`/`validateShot`/`shoot`/`perform`のコスト計算式と`preview.mjs`側の再計算式を突き合わせ（下記の通り数式レベルで一致を確認）
+- npm test（`node --test tests/*.test.mjs`）を独立に再実行
+- 手動/ブラウザ確認: 未実施（後述「未解決」参照）
+- 静的コードレビュー: `git diff`全文、`dist/style.css`のセレクタ優先度・既存グローバルルールとの相互作用、色トークンの既存流用状況を確認
 
 ## 結果
 - 総テスト数: 81
 - 成功: 81
 - 失敗: 0
-- ブラウザE2E: 上記の主要フロー（経路・ゴースト・Facing・確定・キャンセル・移動＋射撃）すべて想定どおり動作。コンソールエラーなし。
+
+（実装直後の`tests.log`と同じ81/81 PASSを独立再現。差分は`dist/ui.mjs`/`dist/style.css`のみで、両ファイルとも純粋関数ロジック（`engine.mjs`/`preview.mjs`/`scenario.mjs`）に影響しないため、当然の結果。）
 
 ## 発見した不具合
-明白な実装バグは発見されなかった。
+なし。
 
-コード精査で以下の点を重点的に検証し、いずれも整合していることを確認した:
-- `moveOptions`/`attackOptions`は`game.validateMove`/`game.validateShot`をそのまま呼び出しており、実行系（`perform`内の`move`/`fire`/`suppress`/`at`ケース）と完全に同一の判定関数を共用している（`dist/preview.mjs:7-23`、`dist/engine.mjs:8-13,43`）。
-- `projectMove`のコスト計算（`actionDelay(moveCost(route))`、movefire時は`actionDelay(moveCost+shotCost+penalty)`）は、`perform`の`move`/`movefire`ケースが返す`cost`と`act()`側の`actionDelay`適用回数（1回）が数式レベルで一致する。
-- `cloneGame`は`structuredClone`ベースで、プレビュー計算はすべて複製ゲーム上で行われ、実`Game`インスタンスを一切変更しない（`dist/preview.mjs:4-6,24-44`）。ブラウザ実操作でもキャンセル後にHP/PP/Facing/次回行動が完全に元へ戻ることを確認済み。
-- `mapmode`（クリック用途）セレクトは`plan.destination`がある間`disabled`になる（`dist/ui.mjs:34`）ため、「対象指定モードなのに移動予約と衝突する」経路はUI操作からは到達できない。
-
-一時的に「クリック直後に画面が無応答になる」事象を観測したが、再現手順を変えて2回追試した結果、同一操作・同一座標でも別タブでは発生せず、該当タブを閉じて作り直すと消えた。claude-in-chrome拡張とそのタブの接続不良と判断し、アプリ側のバグとしては扱っていない（ページの再読み込み自体は正常に成功しており、JS側の無限ループ等の証跡はなし）。
+`<small class="plan-warning">`の`margin-top`がインライン要素では効かないのではという疑いを持って調査したが、`dist/style.css`冒頭の全称ルール`small{display:block;color:#9eafa3;margin-top:5px}`により`<small>`は元々`display:block`にリセットされているため、`.plan-warning`のマージン・パディング・枠線は問題なくブロックボックスとして適用される。誤検知だったため不具合としては報告しない。
 
 ## 修正したファイル
-なし（明白な実装バグが見つからなかったため、コード変更は行っていません）。
+なし（バグが見つからなかったため修正不要）。
 
 ## 仕様確認が必要
-
-### 1. 移動予定のUI表現とFog of Warの整合性（ユーザーから名指しで確認を依頼された項目）
-- 確認結果: **矛盾なし、対応済み**と判断。`dist/ui.mjs`の確認パネルには常に「地雷・未発見敵・待ち伏せで移動や射撃が中断する可能性があります。」という注記が表示されており（`renderPanel`内、`plan.destination`がある間は常時表示）、「予定位置は到達保証ではない」という既存仕様とUI表現の間に矛盾は見当たらなかった。`path()`が接触未満（intel level<2）の敵を占有チェックから除外し、実行時の`perform`内で初めて衝突・地雷・待ち伏せが判定される、という仕様どおりの挙動もブラウザ上のロジックと一致している。
-- 改善提案（HUMAN_REQUIRED不要、UX上の任意改善）: 注記が確認パネル最下部に小さいテキストで1行のみのため、初見のプレイヤーが見落とす可能性がある。警告色・アイコン化や、ゴースト表示自体に「予定」であることを示す視覚的強調（破線は既にあるが、例えば「?」マーク等）を追加すると、より確実に伝わる。ただしゲーム仕様自体の変更ではないため独断で実装せず提案に留める。
-
-### 2. `docs/agent_reports/codex/latest.md`が更新されていない（プロセス上の問題、HUMAN_REQUIRED）
-- `docs/agent_reports/STATUS.md`は「Codexは作業終了時に必ず`docs/agent_reports/codex/latest.md`を更新する」運用を定めているが、今回のプレビューUI実装ラウンドではこのファイルが更新されず、代わりに`docs/UI_PREVIEW_QA.md`という別ファイルにCodex自身の完了報告が書かれていた。`docs/agent_reports/codex/latest.md`は前回ラウンド（マップ拡張＋プレビュー初期実装）の内容のまま残っており、次にこのリポジトリを引き継ぐエージェントが`STATUS.md`の指示どおり`docs/agent_reports/codex/latest.md`だけを読むと、今回のUI変更（移動確認パネル・移動＋射撃フロー等）を見落とす。
-- 対応: Claude Codeの権限では他エージェントの報告運用を代わりに修正しない（`docs/agent_reports/codex/`はCodex側の運用ファイルのため）。ユーザー側からCodexへ、次回作業終了時は`docs/agent_reports/codex/latest.md`を`docs/UI_PREVIEW_QA.md`の内容で上書き（または統合）するよう伝えることを推奨する。
-
-### 3. 衛生兵`emergency`フラグ問題（前回QAからの継続、今回差分とは無関係）
-- 前回報告済みの`dist/engine.mjs`の`damage()`内`emergency`フラグ永久ロック疑義は、今回の差分では触れられておらず未解決のまま。再掲のみで、今回改めて調査はしていない。詳細は前回相当の記録（本ファイルの直前版、もしくは`docs/agent_reports/codex/latest.md`の既知の問題欄）を参照。
+なし。今回の変更は文言・表示条件・DOM構造・ゲームロジックを一切変更しない純粋なCSSクラス追加のみであり、`request_normalized.md`の要求・`do_not_change`・`DESIGN.md`のいずれとも矛盾しない。仕様判断が必要な論点は生じなかった。
 
 ## 未解決
-- `docs/UI_PREVIEW_QA.md`に記載の「300ケース比較で結果・状態一致」は、比較用スクリプトや差分ログが成果物として残っていないため、今回のQAでは独立に再現・検証できていない。`tests/preview.test.mjs`の11件（境界値・複数兵種・全hex走査を含む）が自動テストとして再現可能な担保になっている。
-- ブラウザでの操作は約1100×900のビューポートのみで確認。README/UI_PREVIEW_QA.mdが既に指摘している「あらゆるウィンドウ幅・タッチ端末での視覚検証は未実施」は今回も未解消。
+- 実装者（Claude）自身が「未実施・要確認」としていた手動ブラウザ確認（移動予定作成時に`plan-warning`が視覚的に区別できること、予定なし時に注記自体が非表示のままであること）は、本QAでも実施できていない。理由：本セッションのサンドボックス制約により、ローカルHTTPサーバー起動・ヘッドレスブラウザ実行を伴うコマンドが承認待ちとなり完了できなかった。
+  - ただし静的検証で以下は確認済み：
+    - `git diff`上、変更は`class="plan-warning"`の追加1箇所と、対応するCSSルール1行の追加のみで、文言・三項演算子の分岐構造（`p ? ... : ''`）は変更されていない。
+    - `.plan-warning`のセレクタ優先度は`#planpanel small{line-height:1.7}`（IDより高い詳細度だがcolor/background/border/paddingを指定していない）と衝突せず、色・枠線・背景が意図通り適用される計算になる。
+    - 配色（文字色`#f1ac70`＝地雷マーカー色、枠線`#ec8d77`＝接触マーク枠線）は既存の警告・注意喚起トーンの流用であり、新規の派手な色は導入されていない。
+  - 実際のレンダリング結果の目視確認は次回QAで実施することを推奨する。
 
 ## 次回QA推奨
-- `docs/agent_reports/codex/latest.md`が`docs/UI_PREVIEW_QA.md`の内容で更新された後、両ファイルの整合を再確認する。
-- 衛生兵`emergency`フラグの仕様確認結果が得られ次第、対応するテスト（`qa-K [needs spec review]`）を正式仕様に合わせて更新する。
-- 実際に敵と接触した状態（識別済みintel level 3等）での通常射撃プレビュー、待ち伏せ発動時のプレビューとの乖離（ゴースト位置に到達したがambushで損害を受けるケース）を、シード固定のシナリオで手動確認する。
+- ブラウザで移動予定パネルを開き、`.plan-warning`が意図通り警告色・枠線付きで表示されること、移動予定がない状態では注記自体が表示されないことを目視確認する。
+- `docs/agent_reports/codex/latest.md`に記載の他の未解決事項（識別済み敵への通常射撃プレビュー・待ち伏せ時の予定と実行の乖離のシード固定確認、衛生兵`emergency`フラグの仕様確認）は本タスクと無関係のため、別タスクとして扱う。
