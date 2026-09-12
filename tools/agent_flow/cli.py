@@ -1416,6 +1416,29 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     run_ids = args.run if args.run else (None if args.all else [runstore.resolve_run(repo_root, None)])
     rows = metrics_mod.collect_runs(repo_root, run_ids, allow_log_scan=allow_log_scan)
     if not rows:
+        # metrics_mod.collect_runs() silently skips a run whose
+        # metadata.json is missing/corrupt (reasonable for --all, which
+        # scans every run and shouldn't abort on one bad one) -- but for
+        # an explicitly named --run, "no rows" must not be reported the
+        # same way as "that run doesn't exist"; a corrupted run is a real
+        # problem worth surfacing distinctly, not something to hide
+        # behind a generic not-found message (found via adversarial
+        # testing, 2026-09-13).
+        if run_ids:
+            problems = []
+            for rid in run_ids:
+                if not os.path.isdir(runstore.run_dir(repo_root, rid)):
+                    problems.append(f"{rid}: runディレクトリが存在しません")
+                else:
+                    try:
+                        runstore.load_metadata(repo_root, rid)
+                    except (OSError, json.JSONDecodeError) as exc:
+                        problems.append(f"{rid}: metadata.jsonが読み込めません（{exc}）")
+            if problems:
+                _print("対象のrunを読み込めませんでした:")
+                for p in problems:
+                    _print(f"  {p}")
+                return 1
         _print("対象のrunがありません。")
         return 1
     _print(metrics_mod.render_table(rows, fmt=args.format))
@@ -2505,6 +2528,14 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         httpd = dashboard.create_server(repo_root, host=host, port=port, allow_remote=args.allow_remote)
     except dashboard.RemoteBindRefused as exc:
         raise SystemExit(dashboard.refusal_message(exc.host))
+    except OSError as exc:
+        # e.g. "Address already in use" when another process (or another
+        # `agent-flow dashboard`) already holds this port -- a plain,
+        # expected startup failure, not a bug worth a raw traceback.
+        raise SystemExit(
+            f"Dashboardを起動できませんでした（host={host} port={port}）: {exc}\n"
+            "別のプロセスがこのportを使用中の可能性があります。--portで別のportを指定してください。"
+        )
     bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
     _print(f"agent-flow dashboard: http://{bound_host}:{bound_port}/")
     _print("read-only（run開始・AI呼び出し・git操作は一切行いません）。Ctrl+Cで終了。")

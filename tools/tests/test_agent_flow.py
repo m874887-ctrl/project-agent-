@@ -855,6 +855,71 @@ class NoDestructiveGitOperationsTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+class GitutilNoCommitsTests(unittest.TestCase):
+    """v0.9 adversarial testing (2026-09-13): a freshly `git init`'d
+    repository with zero commits is a real, plausible state (a brand
+    new project's very first `agent-flow new`/`status`), not just a
+    theoretical edge case -- gitutil.head() used to raise GitError
+    (unhandled all the way up to main()'s generic "gitエラー: ..."
+    handler) instead of reporting it as a normal, displayable value."""
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(prefix="agent-flow-no-commits-")
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def test_head_reports_no_commits_yet_instead_of_raising(self):
+        self.assertEqual(gitutil.head(self.repo), "(no commits yet)")
+
+    def test_head_reflects_the_first_commit_once_it_exists(self):
+        self.assertEqual(gitutil.head(self.repo), "(no commits yet)")
+        with open(os.path.join(self.repo, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("x")
+        subprocess.run(["git", "add", "a.txt"], cwd=self.repo, check=True)
+        subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t",
+                         "commit", "-q", "-m", "first"], cwd=self.repo, check=True)
+        head_after = gitutil.head(self.repo)
+        self.assertNotEqual(head_after, "(no commits yet)")
+        self.assertEqual(len(head_after), 40)  # a real commit sha
+
+    def test_other_gitutil_reads_are_unaffected_by_zero_commits(self):
+        # branch/status_short/diff_stat must keep working exactly as
+        # they already did -- only head() needed this fallback.
+        self.assertEqual(gitutil.status_short(self.repo), "")
+        self.assertIsInstance(gitutil.branch(self.repo), str)
+
+    def test_cmd_status_succeeds_on_a_zero_commit_repository(self):
+        import contextlib
+
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.cmd_status(argparse.Namespace())
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        self.assertIn("(no commits yet)", buf.getvalue())
+
+    def test_build_snapshot_succeeds_on_a_zero_commit_repository(self):
+        snap = fingerprint.build_snapshot(self.repo, run_dir_rel="docs/agent_runs/dummy")
+        self.assertEqual(snap["head"], "(no commits yet)")
+
+    def test_a_genuine_git_failure_other_than_missing_head_still_raises(self):
+        # head() must not swallow every git error -- only the specific
+        # "HEAD doesn't resolve yet" case. A repo whose .git is missing
+        # entirely (not just commit-less) is a different, real failure.
+        not_a_repo = tempfile.mkdtemp(prefix="agent-flow-not-a-repo-")
+        try:
+            with self.assertRaises(gitutil.GitError):
+                gitutil.head(not_a_repo)
+        finally:
+            shutil.rmtree(not_a_repo, ignore_errors=True)
+
+
 class PermissionProfileTests(unittest.TestCase):
     """権限プロファイルの解決とツールスコープの確認"""
 
@@ -1541,6 +1606,60 @@ class MetricsCollectionTests(unittest.TestCase):
         for line in table.splitlines():
             if line.startswith("| ") and "---" not in line:
                 self.assertNotIn("|  |", line, "an empty cell hides whether a value was measured")
+
+
+class MetricsCorruptRunReportingTests(unittest.TestCase):
+    """v0.9 adversarial testing (2026-09-13): `metrics --run X` used to
+    report a run with a corrupted metadata.json the exact same way as a
+    run that simply doesn't exist ("対象のrunがありません"), because
+    metrics_mod.collect_runs() silently skips unreadable runs (correct
+    for --all, which shouldn't abort a bulk scan over one bad run, but
+    misleading for an explicitly named --run -- a human debugging "why
+    is my run missing" needs to know it exists but is corrupted, not
+    guess they mistyped the id)."""
+
+    def setUp(self):
+        self.repo = make_fixture_repo()
+        self.run_id = runstore.create_run(self.repo, "corrupt metadata確認")
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _cmd_metrics(self, **overrides):
+        defaults = dict(run=None, all=False, compare=None, format="md", no_log_scan=False)
+        defaults.update(overrides)
+        import contextlib
+
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.cmd_metrics(argparse.Namespace(**defaults))
+            return rc, buf.getvalue()
+        finally:
+            os.chdir(old_cwd)
+
+    def test_corrupt_metadata_is_distinguished_from_a_missing_run(self):
+        with open(runstore.metadata_path(self.repo, self.run_id), "w", encoding="utf-8") as f:
+            f.write("{ not valid json")
+        rc, out = self._cmd_metrics(run=[self.run_id])
+        self.assertEqual(rc, 1)
+        self.assertIn("読み込めませんでした", out)
+        self.assertIn(self.run_id, out)
+
+    def test_a_truly_nonexistent_run_still_gets_a_clear_message(self):
+        rc, out = self._cmd_metrics(run=["no-such-run-at-all"])
+        self.assertEqual(rc, 1)
+        self.assertIn("存在しません", out)
+
+    def test_all_runs_scan_still_silently_skips_one_bad_run_among_good_ones(self):
+        good_run = runstore.create_run(self.repo, "正常なrun")
+        with open(runstore.metadata_path(self.repo, self.run_id), "w", encoding="utf-8") as f:
+            f.write("{ not valid json")
+        rc, out = self._cmd_metrics(all=True)
+        self.assertEqual(rc, 0)
+        self.assertIn(good_run, out)
 
 
 class AbHarnessTests(unittest.TestCase):

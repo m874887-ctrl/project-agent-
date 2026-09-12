@@ -34,7 +34,19 @@ def branch(repo_root: str) -> str:
 
 
 def head(repo_root: str) -> str:
-    return _run(repo_root, ["rev-parse", "HEAD"]).strip()
+    """`git rev-parse HEAD`, or the literal "(no commits yet)" on a
+    freshly initialized repository that has no commits at all -- a
+    real, plausible state (a brand-new project's very first
+    `agent-flow new`), not an error every caller should have to
+    special-case. Any other git failure still raises GitError as
+    before; only the specific "HEAD doesn't resolve yet" case is
+    treated as a normal, reportable value rather than a fatal one."""
+    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True)
+    if proc.returncode != 0:
+        if "unknown revision or path not in the working tree" in proc.stderr:
+            return "(no commits yet)"
+        raise GitError(f"git rev-parse HEAD failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
 
 
 def status_short(repo_root: str) -> str:

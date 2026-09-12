@@ -21,7 +21,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from agent_flow import config as config_mod, dashboard, runstore  # noqa: E402
+from agent_flow import cli, config as config_mod, dashboard, runstore  # noqa: E402
 from agents import claude_adapter  # noqa: E402
 
 from test_agent_flow import make_fixture_repo  # noqa: E402
@@ -360,6 +360,37 @@ class DoctorPageTests(_LiveServerTestCase):
         self.assertEqual(status, 200)
         self.assertIn("Environment Doctor", body)
         self.assertIn("git", body)
+
+
+class PortConflictTests(unittest.TestCase):
+    """Found via adversarial testing (2026-09-13): a second `agent-flow
+    dashboard` on a port already held by another process/instance used
+    to surface as a raw, unhandled OSError traceback through cmd_dashboard
+    -- unlike every other agent-flow command, which always fails with a
+    clean message. cmd_dashboard must fail the same clean way."""
+
+    def setUp(self):
+        self.repo = make_fixture_repo()
+        self.occupying_server = dashboard.create_server(self.repo, host="127.0.0.1", port=0)
+        self.occupied_port = self.occupying_server.server_address[1]
+
+    def tearDown(self):
+        self.occupying_server.server_close()
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def test_cmd_dashboard_fails_cleanly_not_with_a_raw_traceback(self):
+        import argparse
+
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                cli.cmd_dashboard(argparse.Namespace(host=None, port=self.occupied_port, allow_remote=False))
+        finally:
+            os.chdir(old_cwd)
+        message = str(ctx.exception)
+        self.assertIn("起動できませんでした", message)
+        self.assertIn("--port", message)
 
 
 if __name__ == "__main__":
