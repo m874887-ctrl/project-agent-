@@ -417,3 +417,57 @@ test('qa-M move preview shows full arrival while an ambush reaction actually hal
   assert.equal(a.pp.fire, 5);
   assert.equal(a.ambushUntil, 0);
 });
+
+// --- N. disarm / snipe ---
+test('qa-N disarm is rejected against a healthy enemy', () => {
+  const g = arena();
+  const a = g.add('infantry', 0, 1, 1);
+  const e = g.add('infantry', 1, 2, 1);
+  intel(g, a, e);
+  assert.throws(() => g.act(a.id, 'disarm', {target: e.id}));
+});
+
+test('qa-N disarm succeeds against a critically wounded adjacent enemy on a low roll', () => {
+  const g = arena();
+  const a = g.add('infantry', 0, 1, 1);
+  const e = g.add('infantry', 1, 2, 1); e.hp = g.maxHP(e) * 0.25;
+  intel(g, a, e);
+  g.rand = () => 0;
+  g.act(a.id, 'disarm', {target: e.id});
+  assert.equal(e.disarmed, true);
+  assert.equal(e.pp.fire, 0);
+  assert.equal(e.pp.at, 0);
+  assert.equal(e.pp.suppress, 0);
+});
+
+test('qa-N a failed disarm attempt leaves the enemy armed', () => {
+  const g = arena();
+  const a = g.add('infantry', 0, 1, 1);
+  const e = g.add('infantry', 1, 2, 1); e.hp = g.maxHP(e) * 0.25;
+  intel(g, a, e);
+  g.rand = () => 0.99;
+  g.act(a.id, 'disarm', {target: e.id});
+  assert.ok(!e.disarmed);
+  assert.equal(e.pp.fire, 6);
+  assert.equal(e.pp.at, 2);
+  assert.equal(e.pp.suppress, 4);
+});
+
+test('qa-N snipe requires full identification of the target', () => {
+  const g = arena();
+  const a = g.add('sniper', 0, 1, 1);
+  const e = g.add('infantry', 1, 2, 1);
+  intel(g, a, e, 2);
+  assert.throws(() => g.act(a.id, 'snipe', {target: e.id}));
+});
+
+test('qa-N a successful snipe strips the target\'s radio equipment for 45 TU', () => {
+  const g = arena();
+  const a = g.add('sniper', 0, 1, 1);
+  const e = g.add('infantry', 1, 2, 1);
+  intel(g, a, e, 3);
+  g.rand = () => 0;
+  g.act(a.id, 'snipe', {target: e.id});
+  assert.equal(e.equipment, 'none');
+  assert.equal(e.radioRestore, g.time + 45);
+});
