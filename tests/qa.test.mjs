@@ -227,6 +227,23 @@ test('qa-I penetrating anti-tank fire can immobilize armored vehicles', () => {
   assert.equal(target.mobility, 2);
 });
 
+test('qa-I vehicle resistance shifts the mobility-damage threshold at the same boundary roll', () => {
+  const mobilityAfterHit = (type) => {
+    const g = arena();
+    const seq = [0.05, 0.3, 0.05]; let calls = 0;
+    g.rand = () => seq[calls++ % seq.length];
+    const shooter = g.add('hunter', 0, 0, 0);
+    const target = g.add(type, 1, 3, 0);
+    target.facing = direction(target, shooter);
+    intel(g, shooter, target);
+    g.act(shooter.id, 'at', target);
+    return target.mobility;
+  };
+  // 境界乱数 0.3 は resistance未設定(既定 .2) を上回るが、戦車の resistance .4 は下回る
+  assert.equal(mobilityAfterHit('command'), 2);
+  assert.equal(mobilityAfterHit('tank'), 0);
+});
+
 test('qa-I repeated small-arms fire against armor never causes mobility loss', () => {
   const g = arena(); g.rand = () => 0.05;
   const shooter = g.add('infantry', 0, 0, 0);
