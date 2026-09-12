@@ -494,6 +494,48 @@ def _record_test_attempt(repo_root: str, run_id: str, counts: Optional[dict]) ->
     runstore.set_metric(repo_root, run_id, "last_test_code_state_hash", code_hash)
 
 
+def _maybe_preprocess_failed_test_log(
+    repo_root: str, run_id: str, config: dict, counts: Optional[dict], log_filename: str = "tests.log",
+) -> None:
+    """Optional (v0.8.5 Task A) bridge from the real QA/test-failure path
+    into the Local Preprocessor. Opt-in via
+    local_preprocessor.auto_run_on_qa_failure (default False) -- with it
+    left at the default, this function is a no-op and every existing
+    implement/qa/escalate/reconcile call site behaves exactly as before
+    (no new file, no new metric, nothing). This is deliberately called
+    from the same 4 sites _record_test_attempt already is, right after
+    tests.log is finalized for that attempt.
+
+    When enabled and the attempt actually failed, runs the deterministic
+    (+ optional local/remote enhancement, same as `preprocess-log`)
+    pipeline against that same tests.log and saves
+    preprocessed_log.json into this run's directory -- an artifact only.
+    This does NOT inject anything into any AI prompt (that would be a
+    larger workflow change, out of scope here; see docs/AGENT_FLOW.md).
+
+    Never allowed to affect the calling phase's own success/failure: any
+    exception here is caught, recorded in metadata for visibility, and
+    swallowed. A bug in this optional preprocessing step must never hide
+    or replace the real test-failure information that already lives in
+    tests.log and *_counts -- that information was already fully written
+    before this function is ever called."""
+    if not (config.get("local_preprocessor", {}) or {}).get("auto_run_on_qa_failure", False):
+        return
+    if not counts or not counts.get("failed_bool"):
+        return
+    try:
+        text = runstore.read_run_file(repo_root, run_id, log_filename)
+        if text is None:
+            return
+        result = local_preprocessor.preprocess_log(text, source_label=log_filename, config=config, repo_root=repo_root)
+        runstore.write_run_file(
+            repo_root, run_id, "preprocessed_log.json",
+            json.dumps(result.to_dict(), ensure_ascii=False, indent=2, sort_keys=True),
+        )
+    except Exception as exc:  # noqa: BLE001 -- deliberately broad, see docstring
+        runstore.update_metadata(repo_root, run_id, preprocess_log_auto_run_error=str(exc)[:500])
+
+
 def _run_tests_with_drift_guard(
     repo_root: str, run_id: str, config: dict, log_path: str
 ) -> tuple[str, str, Optional[dict], "fingerprint.DriftResult"]:
@@ -952,6 +994,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
         os.remove(tests_log_path + ".tmp")
         runstore.bump_metric(repo_root, run_id, "test_invocation_count")
         _record_test_attempt(repo_root, run_id, counts)
+        _maybe_preprocess_failed_test_log(repo_root, run_id, config, counts)
 
         runstore.update_metadata(
             repo_root, run_id, codex_used=codex_used,
@@ -1109,6 +1152,7 @@ def cmd_qa(args: argparse.Namespace) -> int:
         os.remove(tests_log_path + ".tmp")
         runstore.bump_metric(repo_root, run_id, "test_invocation_count")
         _record_test_attempt(repo_root, run_id, counts)
+        _maybe_preprocess_failed_test_log(repo_root, run_id, config, counts)
 
         runstore.update_metadata(
             repo_root, run_id, tests_after_qa=summary, tests_after_qa_counts=counts,
@@ -1586,6 +1630,7 @@ def _execute_escalation(
     os.remove(tests_log_path + ".tmp")
     runstore.bump_metric(repo_root, run_id, "test_invocation_count")
     _record_test_attempt(repo_root, run_id, counts)
+    _maybe_preprocess_failed_test_log(repo_root, run_id, config, counts)
     runstore.update_metadata(repo_root, run_id, tests_after_escalation=summary, tests_after_escalation_counts=counts)
 
     if not drift.is_clean:
@@ -2185,6 +2230,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     os.remove(tests_log_path + ".tmp")
     runstore.bump_metric(repo_root, run_id, "test_invocation_count")
     _record_test_attempt(repo_root, run_id, counts)
+    _maybe_preprocess_failed_test_log(repo_root, run_id, config, counts)
 
     if not test_drift.is_clean:
         _reconcile_finish(repo_root, run_id, start_time=start_time, result="REJECTED_EXTERNAL_CHANGE", tests_summary=summary)

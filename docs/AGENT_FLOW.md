@@ -1664,6 +1664,51 @@ Haiku/Codexは一切呼び出さない（この経路には存在しない）。
 今回も実装していない（実際に疎通するworkerが無い状態で推測実装しない
 という方針を継続）。
 
+### 実QAフローへの接続（Task A、`auto_run_on_qa_failure`）
+
+`preprocess-log`サブコマンド（手動実行）とは別に、`implement`/`qa`/
+escalation実行/`reconcile`の4箇所（テストコマンドを実行し`tests.log`
+を確定させた直後、`_record_test_attempt`のすぐ後）に
+`cli._maybe_preprocess_failed_test_log`という橋渡しを追加した。
+
+```
+テストFAIL → tests.log確定（既存の挙動そのまま）
+  ↓
+auto_run_on_qa_failureがtrueで、かつ今回の試行がFAILのときだけ
+  ↓
+決定論的抽出（＋設定されていればenhancement）を tests.log に対して実行
+  ↓
+preprocessed_log.json をrunディレクトリへ保存（成果物のみ）
+```
+
+満たしている条件（すべて実装で担保、テストで確認済み）:
+
+- **既定はオフ**: `.agent-flow.json`の`local_preprocessor.auto_run_on_qa_failure`
+  （既定`false`）。オフのままなら4呼び出し箇所とも何も起きない
+  （新規ファイルなし・新規メトリクスなし）— 既存のimplement/qa/
+  escalate/reconcileの挙動はバイト単位で変わらない
+- **opt-in**: 上記フラグを`true`にした場合のみ動作する
+- **Local LLM未設定でも正常動作**: `enhancement_chain`が空のままなら
+  `source="deterministic"`の結果がそのまま保存される
+- **QA自体は失敗しない**: 呼び出しは`try/except Exception`で包み、
+  例外は`preprocess_log_auto_run_error`としてrunのmetadataへ記録した
+  上で握りつぶす。呼び出し元（`cmd_implement`/`cmd_qa`/
+  `_execute_escalation`/`cmd_reconcile`）の戻り値・exit codeには一切
+  影響しない
+- **元のtest failure情報を隠さない**: `tests.log`自体は本関数の実行
+  より前に確定済み。本関数が失敗しても`tests.log`はそのまま残る
+- **evidence保持・元ログへの参照保持**: 生成される`LogFinding`はすべて
+  `source_label=tests.log`を指す`Evidence`を持つ（既存の
+  `deterministic_extract`のcontract通り）
+- **追加のAI呼び出しなし**: このパスに`claude_adapter`/`codex_adapter`
+  の呼び出しは存在しない（`local_preprocessor.py`が構造的にimportし
+  ていない、既存テストで確認済み）
+
+**あえてやらなかったこと**: 生成された`preprocessed_log.json`を既存の
+AIプロンプト（Sonnet/Opusへの指示文）へ自動注入することはしていない。
+これは既存のプロンプト構築ロジックに触れる変更になり、今回のスコープ
+（成果物生成までで安全に止める）を超えるため、意図的に見送った。
+
 ## オーケストレーター自身のテスト
 
 ```bash

@@ -114,6 +114,14 @@ DEFAULT_CONFIG = {
         },
         "remote": {"host": None, "port": None, "hardware": {"kind": "unknown", "vram_gb": "unknown", "location": "remote", "label": ""}},
         "limits": {"max_findings": 50, "max_input_bytes": 5000000, "max_line_chars": 300},
+        # v0.8.5 Task A: opt-in bridge from the real QA/test-failure path.
+        # False means every existing implement/qa/escalate/reconcile call
+        # site behaves exactly as before this existed -- no new file, no
+        # new metric. Only when explicitly set True does a failed test
+        # attempt also get deterministically preprocessed into
+        # preprocessed_log.json (an artifact only; nothing is injected
+        # into any AI prompt).
+        "auto_run_on_qa_failure": False,
     },
 }
 

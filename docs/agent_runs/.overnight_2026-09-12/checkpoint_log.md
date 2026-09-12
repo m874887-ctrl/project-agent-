@@ -60,3 +60,51 @@ Preprocessorの設計・安全実装へ進む。実AI追加呼び出しは行わ
 - 以降は優先順位（correctness > recoverability > test coverage > useful
   progress > feature count）に従い、機能追加よりedge case/docs/技術的
   負債の確認を優先する方針
+
+## checkpoint 2: v0.8.5タグ作成 + 当日タスク（実運用接続を最優先）
+
+- HEAD (この日の開始時点): `66331a9` に
+  `agent-flow-v0.8.5-local-preprocessor-boundary`タグを作成済み
+  （selftest 336/336, npm 81/81, 追加AI呼び出し0, ローカルLLM実行なし,
+  ハードウェア分岐なしを確認済み。push禁止のため未push）
+- 優先順位: 1.実運用への接続 > 2.correctness > 3.safety > 4.dogfooding
+  準備 > 5.installability/docs > 6.feature count
+
+### Task C: `LocalLlmRuntimeAdapter`のrelease hardening — 完了（コミット済み）
+- commit `9944427`。shell injection対策（`shlex.split`+argv実行、
+  `shell=True`不使用）、`max_output_chars`による出力上限、
+  `timeout_seconds`、`errors="replace"`によるmalformed output耐性、
+  stderr抜粋の300文字キャップ。selftestに反映済み。
+
+### Task D: `RemoteRuntimeAdapter`インターフェース確認 — 完了（コミット済み）
+- commit `f266ad2`。wire protocolは未実装のまま
+  （`ERROR_KIND_NOT_IMPLEMENTED`を正直に返す）。`RuntimeResult`へ
+  `error_kind`/`evidence`を後方互換の形で追加、`RuntimeAdapter.capabilities()`
+  を新設。独自cluster/job queueは作らず、既存の最小拡張のみ。
+
+### Task A: `preprocess-log`を実QAフローへ安全に接続 — 完了（このチェックポイントでコミット）
+- `cli._maybe_preprocess_failed_test_log`を追加し、
+  `_record_test_attempt`の直後（`cmd_implement`/`cmd_qa`/
+  `_execute_escalation`/`cmd_reconcile`の4箇所）から呼び出す。
+- 既定`local_preprocessor.auto_run_on_qa_failure=false`でオフ、
+  opt-inでのみ動作。例外は`try/except Exception`で握りつぶし
+  `preprocess_log_auto_run_error`としてmetadataに記録するのみで、
+  呼び出し元の成否には一切影響しない。
+- 新規selftest 8件（`LocalPreprocessorQaIntegrationTests`）:
+  既定オフでの完全no-op、成功時no-op、失敗時のみ成果物生成、
+  counts無しでのno-op、内部例外の握りつぶし確認、ログ欠落時の
+  no-op、実`cmd_reconcile`呼び出し口を通したE2E確認
+  （`ReconcileTests._stuck_repo()`を再利用し、テスト失敗を作り出して
+  `preprocessed_log.json`が実際に生成されることを確認）。
+- 実装時に`replace_all`の部分文字列衝突で2箇所が二重挿入される
+  バグを自己検出（grepで発見）、手動修正して`grep`+`py_compile`で
+  再確認済み。
+- selftest: **364/364 PASS**、npm test: 81/81 PASS、
+  `git diff --check`: clean。
+- 見送った範囲（意図的、大規模化回避）: 生成した
+  `preprocessed_log.json`を既存のAIプロンプトへ自動注入することは
+  していない（成果物生成までで止める、というユーザー指示に明示的に
+  従った）。
+
+### 次
+- Task B（dogfooding検証）へ進む

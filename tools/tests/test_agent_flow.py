@@ -3582,5 +3582,114 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class LocalPreprocessorQaIntegrationTests(unittest.TestCase):
+    """v0.8.5 Task A: the opt-in bridge from the real QA/test-failure path
+    (cli._maybe_preprocess_failed_test_log, called from the same 4 sites
+    _record_test_attempt already is) into the Local Preprocessor. Default
+    behavior (flag off) must be provably unchanged; a preprocessing
+    failure must never affect the calling phase's own result."""
+
+    def setUp(self):
+        self.repo = make_fixture_repo()
+        self.run_id = runstore.create_run(self.repo, "preprocess-log qa統合確認")
+        runstore.write_run_file(
+            self.repo, self.run_id, "tests.log",
+            "test_a ... ok\ntest_b ... FAIL\nAssertionError: 1 != 2\n",
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _artifact_path(self):
+        return runstore.run_path(self.repo, self.run_id, "preprocessed_log.json")
+
+    def test_default_off_never_writes_an_artifact_even_on_failure(self):
+        counts = {"failed_bool": True, "failed": 1}
+        cli._maybe_preprocess_failed_test_log(self.repo, self.run_id, config_mod.DEFAULT_CONFIG, counts)
+        self.assertFalse(os.path.exists(self._artifact_path()))
+        meta = runstore.load_metadata(self.repo, self.run_id)
+        self.assertNotIn("preprocess_log_auto_run_error", meta)
+
+    def test_enabled_but_test_passed_does_not_write_an_artifact(self):
+        config = {"local_preprocessor": {"auto_run_on_qa_failure": True}}
+        counts = {"failed_bool": False, "failed": 0}
+        cli._maybe_preprocess_failed_test_log(self.repo, self.run_id, config, counts)
+        self.assertFalse(os.path.exists(self._artifact_path()))
+
+    def test_enabled_and_failed_writes_a_structured_artifact_with_evidence(self):
+        config = {"local_preprocessor": {"auto_run_on_qa_failure": True}}
+        counts = {"failed_bool": True, "failed": 1}
+        cli._maybe_preprocess_failed_test_log(self.repo, self.run_id, config, counts)
+        self.assertTrue(os.path.exists(self._artifact_path()))
+        with open(self._artifact_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertGreater(len(data["findings"]), 0)
+        # Evidence must reference the original log, not just a bare claim.
+        self.assertEqual(data["findings"][0]["evidence"][0]["file"], "tests.log")
+        self.assertEqual(data["source"], "deterministic")  # no enhancement configured
+
+    def test_no_counts_is_a_safe_no_op(self):
+        config = {"local_preprocessor": {"auto_run_on_qa_failure": True}}
+        cli._maybe_preprocess_failed_test_log(self.repo, self.run_id, config, None)
+        self.assertFalse(os.path.exists(self._artifact_path()))
+
+    def test_preprocessing_failure_is_swallowed_and_recorded_not_raised(self):
+        config = {"local_preprocessor": {"auto_run_on_qa_failure": True, "limits": "not-a-dict-on-purpose"}}
+        counts = {"failed_bool": True, "failed": 1}
+        # Must not raise despite the malformed config -- this is exactly
+        # the "a bug in preprocessing must never fail the calling phase"
+        # requirement.
+        cli._maybe_preprocess_failed_test_log(self.repo, self.run_id, config, counts)
+        meta = runstore.load_metadata(self.repo, self.run_id)
+        self.assertIn("preprocess_log_auto_run_error", meta)
+
+    def test_missing_log_file_is_a_safe_no_op(self):
+        run_id2 = runstore.create_run(self.repo, "ログ無し")
+        config = {"local_preprocessor": {"auto_run_on_qa_failure": True}}
+        counts = {"failed_bool": True, "failed": 1}
+        cli._maybe_preprocess_failed_test_log(self.repo, run_id2, config, counts)
+        self.assertFalse(os.path.exists(runstore.run_path(self.repo, run_id2, "preprocessed_log.json")))
+
+    def test_real_cmd_reconcile_call_site_invokes_the_bridge_on_failure(self):
+        # End-to-end through an actual call site (not just the isolated
+        # function above): reuses ReconcileTests' own fixture (a run
+        # stuck exactly like the real 2026-09-12 case), then breaks the
+        # fix the same way test_reconcile_rejects_when_tests_currently_fail
+        # does, so reconcile's fresh test re-run genuinely fails. With
+        # auto_run_on_qa_failure enabled, preprocessed_log.json must
+        # appear alongside reconcile's normal (rejected) result -- proving
+        # the wiring at cli.py's real call site, not just the isolated
+        # function tested above.
+        rt = ReconcileTests()
+        rt.setUp()
+        try:
+            repo, run_id = rt._stuck_repo()
+            with open(os.path.join(repo, "calc.py"), "w", encoding="utf-8") as f:
+                f.write("def apply_discount(price, pct):\n    return price - pct\n")
+            with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "r", encoding="utf-8") as f:
+                raw_config = json.load(f)
+            raw_config["local_preprocessor"] = {"auto_run_on_qa_failure": True}
+            with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+                json.dump(raw_config, f)
+            # Rebuild halt_snapshot.json AFTER both edits above, matching
+            # test_reconcile_rejects_when_tests_currently_fail's rationale:
+            # keep the "anything changed since halt" check clean so the
+            # actual test re-run is what rejects, not stale drift.
+            halt_snapshot = fingerprint.build_snapshot(repo, run_dir_rel=cli._run_dir_rel(run_id))
+            runstore.write_run_file(
+                repo, run_id, "halt_snapshot.json",
+                json.dumps(halt_snapshot, ensure_ascii=False, indent=2, sort_keys=True),
+            )
+
+            rc = rt._reconcile(repo, run_id)
+
+            self.assertNotEqual(rc, 0)  # reconcile still correctly rejects on test failure
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(meta["metrics"].get("reconcile_result"), "REJECTED_TESTS_FAILED")
+            self.assertTrue(os.path.exists(runstore.run_path(repo, run_id, "preprocessed_log.json")))
+        finally:
+            rt.tearDown()
+
+
 if __name__ == "__main__":
     unittest.main()
