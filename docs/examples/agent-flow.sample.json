@@ -1,0 +1,28 @@
+{
+  "project": { "name": "hex-front" },
+  "commands": { "test": "npm test", "start": "npm start", "build": null, "lint": null },
+  "context": {
+    "rules": ["GAME_RULES.md", "DESIGN.md"],
+    "handoff": ["docs/AI_HANDOFF.md"]
+  },
+  "agents": { "default": "claude" },
+  "models": { "default": "sonnet", "escalation": "opus" },
+  "budget": { "max_cost_usd_per_run": null, "max_opus_calls_per_run": 1 },
+
+  "local_preprocessor": {
+    "auto_run_on_qa_failure": false,
+    "enhancement_chain": [],
+    "local_llm": {
+      "command": null,
+      "hardware": { "kind": "unknown", "vram_gb": "unknown", "location": "local", "label": "" },
+      "timeout_seconds": 60.0,
+      "max_output_chars": 100000
+    },
+    "remote": {
+      "host": null,
+      "port": null,
+      "hardware": { "kind": "unknown", "vram_gb": "unknown", "location": "remote", "label": "" }
+    },
+    "limits": { "max_findings": 50, "max_input_bytes": 5000000, "max_line_chars": 300 }
+  }
+}

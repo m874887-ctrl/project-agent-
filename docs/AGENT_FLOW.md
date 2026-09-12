@@ -4,6 +4,12 @@
 「人間+ChatGPT → Claude Code調査 → Codex実装 → Claude Code QA → 報告」
 というやり取りにおける、人手のコピー＆ペーストを減らすためのローカルCLIです。
 
+**別PC・初めての環境で使い始める場合は、まず
+[docs/AGENT_FLOW_QUICKSTART.md](AGENT_FLOW_QUICKSTART.md)を参照して
+ください。** 最初に実行すべきコマンド（`./tools/agent-flow doctor`）
+とfresh installation手順をまとめています。本ドキュメントは全機能の
+詳細リファレンスです。
+
 ## 目的
 
 - Claude/Codex間の引き継ぎ（依頼文・調査結果・実装内容・QA結果）をファイルとして
@@ -1737,6 +1743,37 @@ preprocessed_log.json をrunディレクトリへ保存（成果物のみ）
 AIプロンプト（Sonnet/Opusへの指示文）へ自動注入することはしていない。
 これは既存のプロンプト構築ロジックに触れる変更になり、今回のスコープ
 （成果物生成までで安全に止める）を超えるため、意図的に見送った。
+
+## Environment Doctor（v0.9、read-only診断）
+
+フレッシュな環境（別ユーザー・別PC）で最初に実行すべきコマンド。
+詳しい手順は[docs/AGENT_FLOW_QUICKSTART.md](AGENT_FLOW_QUICKSTART.md)
+を参照してください。
+
+```bash
+./tools/agent-flow doctor          # 人間可読
+./tools/agent-flow doctor --json   # JSON出力
+```
+
+確認する内容（すべてread-only、`tools/agent_flow/doctor.py`）:
+
+- git / python / node / npm / ripgrep / claude CLI / codex CLI の有無
+  とバージョン（`--version`相当のプロセス起動のみ。インストール・
+  PATH変更は一切しない）
+- 設定済みの`local_preprocessor.local_llm`/`.remote`
+  （`runtime_adapter.py`の`is_available()`をそのまま再利用 —
+  local_llmはPATH確認のみ、remoteは短いread-only TCP接続確認のみ。
+  どちらも実際にコマンドを実行したりデータを送ったりしない）
+- `commands.test`/`start`/`build`/`lint`が解決可能か
+  （**コマンド自体は実行しない**。実行可能ファイルの存在確認のみ）
+- GPU情報（`nvidia-smi`があれば参考metadataとして表示。**この値で
+  agent-flowの挙動が分岐することはない** — 非NVIDIA環境・CPUのみの
+  環境でも`unknown`と表示されるだけで、診断結果にも動作にも一切
+  影響しない）
+
+どの項目が見つからなくても`doctor`自体は必ずexit 0で終わる
+（診断であって実行ゲートではない）。git・pythonの両方が見つからない
+場合のみ末尾に警告行が付く。
 
 ## 既知の制限事項（release前に把握しておくべきこと）
 
