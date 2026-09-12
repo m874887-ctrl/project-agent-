@@ -1,50 +1,56 @@
-> agent-flow run: `docs/agent_runs/2026-09-13_065759_移動直後の対象は命中しにくくなる仕様に回帰テストを追加する/`（詳細は同ディレクトリのclaude_qa.mdを参照）
+> agent-flow run: `docs/agent_runs/2026-09-13_070406_突撃兵の行軍射撃命中ボーナスに回帰テストを追加する/`（詳細は同ディレクトリのclaude_qa.mdを参照）
 
 # Claude QA Report
 
 ## 対象
 - Date: 2026-09-13
 - Branch: experiment/managed-escalation-v0.6
-- HEAD: d71c13425a4e7f4580fde361ced590ed48a7a296
-- 開始時 git status: `M tests/qa.test.mjs`（今回の実装差分のみ。他は`docs/agent_runs/**`配下の未追跡run記録で、本タスクとは無関係）
+- HEAD: b8101f9ae89947dc4a448c2bc7de069528648ff6
+- 開始時 git status: `M tests/qa.test.mjs`（他はすべて過去runの未追跡ディレクトリで本タスクと無関係）
 
 ## Codex報告確認
-- 読んだCodex report: `docs/agent_reports/codex/latest.md`
-- 今回検証対象とした変更: 上記latest.mdは2026-09-11のUI実装ラウンドの報告であり、今回のテスト追加（2026-09-13）は含まれていない（今回はCODEX不使用、CLAUDE単独実行）。今回の変更内容は`claude_plan.md`・`post_codex.md`に記録された内容のみを検証対象とした。
+- 読んだCodex report: 本タスクに `codex_prompt.md` は存在せず（実行者はCLAUDE単独）。`post_codex.md`（実施内容サマリ）、`claude_plan.md`（実装計画）、`tests.log`（実装直後のnpm test結果）を確認した。
+- 今回検証対象とした変更: `tests/qa.test.mjs` への回帰テスト1件の追加（差分 +17行、既存部分の変更なし）。
 
 ## 実行したテスト
-- npm test（`node --test tests/*.test.mjs`）
-- E2E: 対象外（テストコード追加のみでUI/挙動変更なし）
-- 手動/ブラウザ確認: 対象外（ゲームロジック・UIの変更なし）
-- その他: `git diff`によるコード差分の目視確認、`dist/engine.mjs`のshoot()実装と計算式の手計算検証
+- npm test（自分で再実行し、tests.log記載の結果と一致することを確認）
+- E2E: 対象外（テスト追加のみのタスクのため）
+- 手動/ブラウザ確認: 対象外（UI変更なし）
+- その他: `dist/engine.mjs` の `shoot()` 内 `acc` 計算式、`dist/data.mjs` の `W.rifle`/`W.smg`/`P.march`/`U.assault` 定数、`Game.add()` のシグネチャ、`dist()` のhex距離計算を直接読み、テストコード内のコメントに書かれた数式（歩兵 acc=.54、突撃兵 acc=.64、rand=0.6での反転）を手計算で再検証した。
 
 ## 結果
-- 総テスト数: 98
-- 成功: 98
+- 総テスト数: 99
+- 成功: 99
 - 失敗: 0
 
 ## 発見した不具合
 なし。
 
-## 検証内容の詳細
-1. **要求との一致**: `tests/qa.test.mjs`に`qa-F a target that just moved is harder to hit`が1件追加されているのみで、既存33件（qa-F含む）は変更なし。`git diff`は`tests/qa.test.mjs`の14行追加のみで、`dist/engine.mjs`・`dist/data.mjs`など他ファイルへの変更は皆無（`do_not_change`要件を満たす）。
-2. **命中率計算式との整合**: `dist/engine.mjs`のshoot()内、acc計算式は
-   `w.accuracy - dist*.04 + (歩兵ならP[posture].accuracy) + (assault+march補正) - (moved引数補正) - cover - (target.movedUntil>this.time?.1:0) + (sniper+制圧中target?.2)`。
-   追加テストの条件（sniper狙撃兵=infantry扱い、posture既定'combat'→補正0、距離3、地形plain→cover0、`act('fire',...)`経由でmoved引数はfalse既定、suppressedUntil未設定）で手計算すると、
-   `movedUntil`なし: acc = .9 - .12 = .78、`movedUntil`あり: acc = .78 - .1 = .68。
-   固定乱数`g.rand=()=>0.7`により `0.7<0.78`(true=命中) と `0.7<0.68`(false=外れ) に反転し、テストのassertと完全に一致。実装レポート記載の数値・テストコードとも合致することを確認した。
-3. **既存テストへの影響**: 追加テストはqa-Fセクション内で独立した`arena()`インスタンスを生成しており、既存の`qa-F sniper fire is more likely to hit a suppressed target`や後続の`qa-F suppression can target hexes...`と状態を共有しない。既存テストの意図・並び・アサーションに変更なし。
-4. **表示と内部判定の一致**: 本タスクはテストのみの追加でUI表示に関わる変更を含まないため、表示・内部判定間の不一致は生じ得ない。
-5. **回帰確認**: `npm test`を再実行し、98/98成功（実装直後のtests.logと同じ結果）を確認済み。
-
 ## 修正したファイル
-なし（QA側での修正は不要と判断）。
+なし（修正不要と判断）。
+
+## 検証の詳細
+- 要求どおりの実装か: 満たしている。`tests/qa.test.mjs` に `qa-F` グループとして1件のみ追加されており、既存の33件（`qa-B`〜`qa-Q`系列）の内容・順序はdiff上変更なしと確認した。
+- 命中率計算の再検証（`dist/engine.mjs:45` の `acc` 式、`dist/data.mjs` の定数値と突き合わせ）:
+  - 歩兵（`rifle` accuracy .76、`d.infantry===true`、`posture='march'`→`P.march.accuracy=-.18`、`assault`条件不成立）: `.76 - 1×.04 - .18 = .54` → `rand()=0.6` で `0.6<.54` は偽 → `lastHit=false`。
+  - 突撃兵（`smg` accuracy .72、`d.infantry===true`（`U.assault`も歩兵ベース定義のため）、`posture='march'`→`-.18`、`u.type==='assault'&&posture==='march'`→`+.14`）: `.72 - 1×.04 - .18 + .14 = .64` → `rand()=0.6` で `0.6<.64` は真 → `lastHit=true`。
+  - `dist=1`（`g.add('assault',0,0,0)` と `g.add('infantry',1,1,0)` のhex距離）、地形は`arena()`によりplain（`cover=0`）、`moved`は既定`false`、`target.movedUntil`は初期値0で`this.time`超過なし、`sniper`補正も不成立と確認し、テストコメントの前提条件はすべて実コードと一致している。
+- `g.act(shooter.id,'fire',target)` の呼び出し経路（`act`→`perform`の`case 'fire'`→`shoot(u,p,'fire')`）を追跡し、`kind='fire'`・`moved=false`でテストの想定どおりに評価されることを確認した。
+- `validateShot`が要求する`intel[target.id].level>=2`かつ`current:true`を`intel()`ヘルパーが満たしていること、`pp.fire`初期値6が消費に足りることも確認した。
+- 表示と内部判定の一致: 本タスクはUI非関与のロジックテスト追加のみであり、該当なし。
+- 既存機能・既存テストの意図: diffは追記のみで、既存33件のtest本文・アサーションは一切変更されていない。既存`qa-F`2件と同一のパターン（`trial(...)`関数＋固定`g.rand`＋`lastHit`の反転確認）を踏襲しており、既存のテスト方針からの逸脱もない。
+- `engine.mjs`の命中率計算式・`data.mjs`の数値定義: 一切変更されていないことをdiffで確認済み（`do_not_change`要件を満たす）。
+- DESIGN.mdとの整合性: DESIGN.mdは突撃兵の行軍命中ボーナスという個別定数レベルの仕様には言及していないが、矛盾する記述も存在しない。テスト追加はゲームロジックを変更しないため、DESIGN.mdとの不整合は生じない。
+- 回帰バグ: なし。npm testを自分で再実行し、tests.log記載（総数99/成功99/失敗0）と一致する結果を得た。
+
+## テストの十分性についての所見
+- 要求（境界となる乱数値でlastHitが反転することの確認）は満たされている。追加で必要な補完テストは見当たらない（例えば「combat姿勢の突撃兵にはボーナスが付かないこと」の確認は要求に含まれておらず、スコープ外の追加テストであるため今回は追加しなかった）。
 
 ## 仕様確認が必要
-なし。今回のタスクは既存仕様（`dist/engine.mjs`実装済みの`movedUntil`命中率補正）に対する回帰テスト追加のみであり、DESIGN.mdとの矛盾や仕様上の曖昧点は見当たらない。
+なし。今回のタスクはテスト追加のみで、仕様判断を要する論点は見つからなかった。
 
 ## 未解決
-- `docs/agent_reports/codex/latest.md`は2026-09-11のUI実装ラウンドの内容のままで、本タスク（2026-09-13のテスト追加）を反映していない。ただし本タスクはCLAUDE単独実行でCodexを使用しておらず、`claude_plan.md`が推奨executorをCLAUDEのみと明示しているため、latest.mdの更新漏れではなく想定どおりの運用と判断する。
+なし。
 
 ## 次回QA推奨
-- 特になし。次にengine.mjsの命中率計算式へ変更が入る際は、本テストが境界値のまま追従できるか（acc値のズレでフレークにならないか）を合わせて確認する。
+- 特になし。低優先度のテスト整備タスクであり、追加のフォローアップは不要と判断する。

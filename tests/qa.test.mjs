@@ -88,6 +88,23 @@ test('qa-F a target that just moved is harder to hit', () => {
   assert.equal(trial(true), false);
 });
 
+test('qa-F an assault trooper firing while still marching is more accurate than an equivalent infantry unit', () => {
+  const trial = (type) => {
+    const g = arena(); g.rand = () => 0.6;
+    const shooter = g.add(type, 0, 0, 0);
+    shooter.posture = 'march';
+    const target = g.add('infantry', 1, 1, 0);
+    intel(g, shooter, target);
+    g.act(shooter.id, 'fire', target);
+    return shooter.lastHit;
+  };
+  // dist 1, plain terrain (cover 0), neither side moved:
+  // infantry (rifle .76): .76 - 1*.04 - .18(march) = .54 -> rand .6 misses
+  // assault (smg .72, +.14 march bonus): .72 - 1*.04 - .18 + .14 = .64 -> rand .6 hits
+  assert.equal(trial('infantry'), false);
+  assert.equal(trial('assault'), true);
+});
+
 test('qa-F suppression can target hexes with no confirmed contact, unlike normal fire', () => {
   const g = arena();
   const shooterId = g.add('infantry', 0, 0, 0).id;
