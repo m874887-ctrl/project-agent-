@@ -471,3 +471,38 @@ test('qa-N a successful snipe strips the target\'s radio equipment for 45 TU', (
   assert.equal(e.equipment, 'none');
   assert.equal(e.radioRestore, g.time + 45);
 });
+
+// --- O. hide / posture / dig / mine ---
+test('qa-O hide zeroes out exposure', () => {
+  const g = arena();
+  const inf = g.add('infantry', 0, 1, 1);
+  inf.exposure = 20; // keeps stealth above 0 so the hide precondition passes
+  g.act(inf.id, 'hide');
+  assert.equal(inf.exposure, 0);
+});
+
+test('qa-O posture changes an infantry unit\'s posture to the requested value', () => {
+  const g = arena();
+  const inf = g.add('infantry', 0, 1, 1);
+  g.act(inf.id, 'posture', {posture: 'prone'});
+  assert.equal(inf.posture, 'prone');
+});
+
+test('qa-O dig turns the digging infantry\'s plain hex into a trench owned by their side', () => {
+  const g = arena();
+  const inf = g.add('infantry', 1, 1, 1);
+  g.act(inf.id, 'dig');
+  assert.equal(g.map['1,1'].terrain, 'trench');
+  assert.equal(g.map['1,1'].side, 1);
+});
+
+test('qa-O mine lays a minefield and rejects a second one on the same hex', () => {
+  const g = arena();
+  const eng = g.add('engineer', 0, 1, 1);
+  g.act(eng.id, 'mine', {type: 'ap'});
+  assert.equal(g.mines.length, 1);
+  assert.equal(g.mines[0].q, 1); assert.equal(g.mines[0].r, 1);
+  assert.equal(g.mines[0].type, 'ap');
+  assert.equal(g.mines[0].side, 0);
+  assert.throws(() => g.act(eng.id, 'mine', {type: 'ap'}));
+});
