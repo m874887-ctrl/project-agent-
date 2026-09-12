@@ -507,6 +507,26 @@ test('qa-O mine lays a minefield and rejects a second one on the same hex', () =
   assert.throws(() => g.act(eng.id, 'mine', {type: 'ap'}));
 });
 
+// --- Q. reaction delay ---
+test('qa-Q a hit from the side/rear on prone or firing infantry adds 8 extra TU to their next action, but a front hit does not', () => {
+  const trial = (posture, offset) => {
+    const g = arena(); g.rand = () => 0;
+    const shooter = g.add('infantry', 0, 0, 0);
+    const target = g.add('infantry', 1, 2, 0);
+    target.posture = posture;
+    const dirToShooter = direction(target, shooter);
+    target.facing = (dirToShooter + offset + 6) % 6;
+    intel(g, shooter, target);
+    const before = target.next;
+    g.act(shooter.id, 'fire', target);
+    return target.next - before;
+  };
+  assert.equal(trial('prone', 3), 8);   // rear hit: +8 reaction delay
+  assert.equal(trial('prone', 0), 0);   // front hit, same posture: no extra delay
+  assert.equal(trial('firing', 2), 8);  // side hit: +8 reaction delay
+  assert.equal(trial('firing', 0), 0);  // front hit, same posture: no extra delay
+});
+
 // --- P. bridge / equipment / recruit / refit / smoke ---
 test('qa-P bridge converts an adjacent river into a road, and toggles back on a second use', () => {
   const g = arena();
