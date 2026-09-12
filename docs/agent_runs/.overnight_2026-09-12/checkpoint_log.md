@@ -108,3 +108,53 @@ Preprocessorの設計・安全実装へ進む。実AI追加呼び出しは行わ
 
 ### 次
 - Task B（dogfooding検証）へ進む
+
+## checkpoint 3: Task B dogfooding検証 — 完了、実バグ1件発見・修正済み
+
+実AI呼び出しなし。`tools/agent_flow/local_preprocessor.preprocess_log`を
+下記ケースへ直接適用して検証（一部は実際に`node --test`を空のscratch
+テストファイルで走らせて得た**本物の**失敗ログを使用、他は決定論的
+抽出器の境界を狙った合成ログ）。
+
+### 検証したケースと結果
+| ケース | 結果 |
+|---|---|
+| 空ログ | findings=0、`source="deterministic"`。例外なし |
+| warnings-onlyログ（WARNING/warn/[WARN]、"0 failed"等の要約行含む） | findings=0（誤検知なし。FAILURE_MARKERSが大文字小文字/単語境界を区別する設計により、"errors found"等の地の文には反応しない） |
+| 同一エラー×200行 | findings=50でcap、`findings_truncated=True`（設定上限通り） |
+| 実`node --test`失敗ログ（本物、assert失敗+throw Error 2件） | findings=2（assertion_error, error_marker）を正しく検出 |
+| 複数種の失敗混在ログ（FAIL/Traceback/Exception/ERRORを1ログに混在） | findings=5、種別ごとに正しく分離 |
+| 存在しないファイルを指すTraceback | file:line evidenceは**生成されない**（fabricationなしを確認） |
+| 巨大ログ（約5.1MB、上限5MB超）、失敗が末尾 | truncated=True、末尾側が保持されるため検出成功 |
+| 巨大ログ、失敗が先頭 | truncated=True、**検出されず**（想定通りの既知のfalse negative。tail-preserving truncationの仕様上の trade-off として記録） |
+
+### 発見した実バグ（このチェックポイントで修正・コミット済み: `dc2e47c`）
+複数の異なる失敗が近接している実ログ（例: 無関係な`FAIL`行のすぐ後に
+別のtracebackが続く）で、file:line evidence解決の窓（当時: 該当行の
+前後数行）が**無関係な行のtraceback参照を誤って引き継いでしまう**
+misattributionを発見。「evidenceは常に検証可能・決して捏造しない」
+という本モジュールの設計原則に反するため、機能追加ではなく
+correctness fixとして即修正。窓の起点を「該当findingの行番号」から
+「実際に検出したtracebackヘッダーの行番号」へ変更し、無関係な
+flatマーカーは自分の行しか見ないよう修正。回帰テスト1件追加
+（`test_an_unrelated_flat_marker_never_inherits_a_nearby_tracebacks_file_reference`）。
+selftest 365/365、npm 81/81、`git diff --check` clean。
+
+### サイズ計測（実測、measured）
+| ログ種別 | raw bytes | structured JSON bytes | 比率 |
+|---|---|---|---|
+| 実node失敗ログ | 1,929 | 1,084 | 0.56x（圧縮） |
+| 同一エラー×200（50件でcap） | 7,892 | 12,312 | **1.56x（膨張）** |
+| 巨大ログ（5.1MB、1件のみヒット） | 5,130,034 | 843 | 0.00016x（大幅圧縮） |
+
+**記録しておくべき非自明な結果**: findings数が多い/各findingのevidence
+情報量が元の1行より大きい場合、構造化出力は生ログより**大きくなる**
+（上表の「同一エラー×200」ケース）。「preprocessingは常にサイズを
+削減する」という前提は誤りであり、商品化時の説明でこれを圧縮率として
+一律に謳ってはならない（v0.8のContextAccounting修正時と同じ「過大表示
+しない」原則をここでも維持）。一方で「大半のログ行がノイズで実際の
+失敗が少数」という典型的なテスト失敗ログの形では大幅な削減が実測できた。
+
+### 次
+- Task E（release-readiness、余力があれば）へ進む。安全に進められる
+  作業が尽きた場合はここで停止し最終報告を作成する。
