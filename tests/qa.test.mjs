@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Game} from '../dist/engine.mjs';
 import {direction} from '../dist/data.mjs';
+import {projectMove} from '../dist/preview.mjs';
 
 function arena(seed = 1) {
   const g = new Game(seed);
@@ -386,4 +387,33 @@ test('qa-L more supporting infantry increases surrender success probability', ()
   };
   assert.equal(solo(), true); // .70 success chance, .75 roll -> rejected
   assert.equal(supported(), false); // .70+(3-1)*.045=.79 -> succeeds
+});
+
+// --- M. movement preview vs. execution ---
+test('qa-M move preview shows full arrival while an ambush reaction actually halts the unit mid-route', () => {
+  const g = arena();
+  const a = g.add('infantry', 0, 0, 0); // watcher; default facing 0 (east)
+  const m = g.add('sniper', 1, 5, 0); // HP24, so a single rifle hit disables it
+  intel(g, a, m, 3);
+  g.act(a.id, 'ambush'); // a.ambushUntil = 60; m.next stays 0, still ready to move
+
+  // Preview: projectMove never simulates ambush reactions, mines or collisions,
+  // so it always reports arrival at the requested destination.
+  const preview = projectMove(g, m.id, {q: 2, r: 0}, 3);
+  assert.equal(preview.path.length, 3);
+  const last = preview.path[preview.path.length - 1];
+  assert.equal(last.q, 2); assert.equal(last.r, 0);
+  const previewUnit = preview.copy.units.find(u => u.id === m.id);
+  assert.equal(previewUnit.alive, true);
+  assert.equal(previewUnit.q, 2); assert.equal(previewUnit.r, 0);
+  assert.equal(previewUnit.hp, 24);
+
+  // Execution: at (3,0) the mover enters a's rifle range (3) and front arc,
+  // so the ambush fires mid-route and the actual outcome diverges from the preview.
+  g.rand = () => 0;
+  g.act(m.id, 'move', {q: 2, r: 0, facing: 3});
+  assert.equal(m.alive, false);
+  assert.equal(m.q, 3); assert.equal(m.r, 0);
+  assert.equal(a.pp.fire, 5);
+  assert.equal(a.ambushUntil, 0);
 });

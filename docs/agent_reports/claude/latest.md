@@ -1,57 +1,61 @@
-> agent-flow run: `docs/agent_runs/2026-09-13_032628_移動予定パネルの中断警告を視覚的に強調する/`（詳細は同ディレクトリのclaude_qa.mdを参照）
+> agent-flow run: `docs/agent_runs/2026-09-13_040025_待ち伏せと移動プレビューの乖離を検証する回帰テストを追加/`（詳細は同ディレクトリのclaude_qa.mdを参照）
 
 # Claude QA Report
 
 ## 対象
 - Date: 2026-09-13
 - Branch: experiment/managed-escalation-v0.6
-- HEAD: c600106257ae4216796b8f9c1540d07f5508d06d
+- HEAD: 1f32030d7297602fde4044a3906259ec854929b8
 - 開始時 git status:
 ```
- M dist/style.css
- M dist/ui.mjs
- M tools/agents/codex_adapter.py
+ M tests/qa.test.mjs
 ?? docs/agent_runs/.current_run
-?? "docs/agent_runs/2026-09-13_032628_移動予定パネルの中断警告を視覚的に強調する/"
-?? tools/tests/test_codex_adapter.py
+?? docs/agent_runs/2026-09-13_032628_.../
+?? docs/agent_runs/2026-09-13_035918_.../
+?? docs/agent_runs/2026-09-13_035945_.../
+?? docs/agent_runs/2026-09-13_040025_待ち伏せと移動プレビューの乖離を検証する回帰テストを追加/
 ```
-（`tools/agents/codex_adapter.py`と`tools/tests/test_codex_adapter.py`は今回のrequest開始前から存在した無関係な変更・未追跡ファイルであり、本タスクの実装対象ではない。`metadata.json`の`baseline_status_short`/`baseline_diff_stat`に同じ内容が記録されており、実装者もこれらに触れていないことを確認した。）
+（`tests/qa.test.mjs`以外はすべて`docs/agent_runs`配下の過去ラウンドの記録・メタデータで、今回のコード変更対象ではない）
 
 ## Codex報告確認
-- 読んだCodex report: `docs/agent_reports/codex/latest.md`（2026-09-11のUI実装ラウンド報告。今回のタスクに対する新規Codexレビューはなし＝Claude単独実装案件）
-- 今回検証対象とした変更: `dist/ui.mjs`の`renderPanel()`内、`<small>`要素へのクラス追加、および`dist/style.css`への`.plan-warning`ルール追加（`git diff`で確認、`post_codex.md`の報告内容と完全一致）
+- 読んだCodex report: `docs/agent_reports/codex/latest.md`（2026-09-11のUI実装ラウンド報告。今回のタスクでは更新されていない＝今回はCodex実装ラウンドではなくCLAUDE単独実装）。
+- 今回検証対象とした変更: `request_normalized.md` / `claude_plan.md` / `post_codex.md`（実行者CLAUDE）に基づき、`tests/qa.test.mjs`へ追加された回帰テスト1件
+  （`qa-M move preview shows full arrival while an ambush reaction actually halts the unit mid-route`）。
 
 ## 実行したテスト
-- npm test（`node --test tests/*.test.mjs`）を独立に再実行
-- 手動/ブラウザ確認: 未実施（後述「未解決」参照）
-- 静的コードレビュー: `git diff`全文、`dist/style.css`のセレクタ優先度・既存グローバルルールとの相互作用、色トークンの既存流用状況を確認
+- `npm test`（独立に再実行し、実装直後の`tests.log`と同じ結果になることを確認）
+- コードリーディングによる数値の裏取り：`dist/engine.mjs`の`move`/`movefire`ケース内の待ち伏せ判定ループ（`watcher.ambushUntil>this.time && arc(...)<=1 && ... && dist(...)<=range && watcher.pp.fire>0`）、`shoot()`/`validateShot()`のヒット率・ダメージ式、`dist/preview.mjs`の`projectMove()`（待ち伏せ・地雷・衝突を一切シミュレートせず経路全体をそのまま`Object.assign`するのみ）を実際に読み、テスト中の座標・HP・射程・ダメージの数値がすべて実装と整合することを手計算で確認した。
+  - 待ち伏せ側`a`（infantry, facing 0）と移動側`m`（sniper, (5,0)→(2,0)）で、`(3,0)`地点（dist=3=rifle射程、arc=0）でのみ待ち伏せ条件が満たされ、`(4,0)`（dist=4、射程外）では発火しないことを確認。
+  - `rifle.damage=24`、`sniper.hp=24`、装甲なし（factor=1）、`men/30=1`より命中時ダメージ=24でちょうどHP0＝戦闘不能になることを確認。
+  - `pp.fire`初期値6→射撃1回で5、`ambushUntil`は発射直後に0クリアされることを確認。
+- E2E/ブラウザ確認: 未実施。今回の変更はテストファイルのみの追加でUI・エンジンの挙動変更を伴わないため不要と判断。
 
 ## 結果
-- 総テスト数: 81
-- 成功: 81
+- 総テスト数: 82
+- 成功: 82
 - 失敗: 0
-
-（実装直後の`tests.log`と同じ81/81 PASSを独立再現。差分は`dist/ui.mjs`/`dist/style.css`のみで、両ファイルとも純粋関数ロジック（`engine.mjs`/`preview.mjs`/`scenario.mjs`）に影響しないため、当然の結果。）
 
 ## 発見した不具合
 なし。
 
-`<small class="plan-warning">`の`margin-top`がインライン要素では効かないのではという疑いを持って調査したが、`dist/style.css`冒頭の全称ルール`small{display:block;color:#9eafa3;margin-top:5px}`により`<small>`は元々`display:block`にリセットされているため、`.plan-warning`のマージン・パディング・枠線は問題なくブロックボックスとして適用される。誤検知だったため不具合としては報告しない。
+- `git diff`は`tests/qa.test.mjs`への30行追加のみで、`dist/engine.mjs`・`dist/preview.mjs`・`dist/ui.mjs`は`do_not_change`どおり無変更であることを確認した。
+- 追加テストの意図（要求の3項目：①待ち伏せ射程内を通過する移動の計画、②プレビューが経路全体の到達を示すこと、③固定乱数で実行すると経路上で待ち伏せ射撃を受けプレビューと状態が食い違うこと）はすべてテスト内のアサーションでカバーされている。
+- `DESIGN.md`の「反応遅延｜待ち伏せトリガーと反応射撃」「射撃体勢と待ち伏せ｜...60TUの予約式待ち伏せ」の記述、および`docs/agent_reports/codex/latest.md`「仕様と異なる暫定実装」節（プレビューは到達を仮定し、実行時の妨害を予測しない旨を既知の仕様として明記）と矛盾しない。
+- 既存テスト（`tests/core.test.mjs`の待ち伏せテスト、`tests/preview.test.mjs`、`tests/qa.test.mjs`の既存A〜Lテスト）は変更されておらず、新規テストは末尾に追記されているのみで既存アサーションの意図は変わっていない。
+- 表示（プレビュー）と内部判定（実行結果）の不一致は、まさに本テストが固定化しようとしている既知仕様であり、バグではない。
 
 ## 修正したファイル
-なし（バグが見つからなかったため修正不要）。
+なし（明白なバグが見つからなかったため、追加の修正は行っていない）。
 
 ## 仕様確認が必要
-なし。今回の変更は文言・表示条件・DOM構造・ゲームロジックを一切変更しない純粋なCSSクラス追加のみであり、`request_normalized.md`の要求・`do_not_change`・`DESIGN.md`のいずれとも矛盾しない。仕様判断が必要な論点は生じなかった。
+なし。本タスクは`design_status: confirmed`の既知仕様（プレビューが待ち伏せ反応射撃を予測しない）を固定する回帰テストの追加のみであり、今回のQAで新たな仕様判断を要する論点は見つからなかった。
+
+参考（本タスクとは無関係の既存の申し送り事項。今回は調査・修正していない）:
+- `docs/agent_reports/codex/latest.md`「既知の問題」に記載の衛生兵`emergency`フラグの永久ロック疑義は、前回QAから仕様確認待ちのまま継続している別件であり、今回のスコープ外。
 
 ## 未解決
-- 実装者（Claude）自身が「未実施・要確認」としていた手動ブラウザ確認（移動予定作成時に`plan-warning`が視覚的に区別できること、予定なし時に注記自体が非表示のままであること）は、本QAでも実施できていない。理由：本セッションのサンドボックス制約により、ローカルHTTPサーバー起動・ヘッドレスブラウザ実行を伴うコマンドが承認待ちとなり完了できなかった。
-  - ただし静的検証で以下は確認済み：
-    - `git diff`上、変更は`class="plan-warning"`の追加1箇所と、対応するCSSルール1行の追加のみで、文言・三項演算子の分岐構造（`p ? ... : ''`）は変更されていない。
-    - `.plan-warning`のセレクタ優先度は`#planpanel small{line-height:1.7}`（IDより高い詳細度だがcolor/background/border/paddingを指定していない）と衝突せず、色・枠線・背景が意図通り適用される計算になる。
-    - 配色（文字色`#f1ac70`＝地雷マーカー色、枠線`#ec8d77`＝接触マーク枠線）は既存の警告・注意喚起トーンの流用であり、新規の派手な色は導入されていない。
-  - 実際のレンダリング結果の目視確認は次回QAで実施することを推奨する。
+なし（本タスクの範囲内では）。
 
 ## 次回QA推奨
-- ブラウザで移動予定パネルを開き、`.plan-warning`が意図通り警告色・枠線付きで表示されること、移動予定がない状態では注記自体が表示されないことを目視確認する。
-- `docs/agent_reports/codex/latest.md`に記載の他の未解決事項（識別済み敵への通常射撃プレビュー・待ち伏せ時の予定と実行の乖離のシード固定確認、衛生兵`emergency`フラグの仕様確認）は本タスクと無関係のため、別タスクとして扱う。
+- 衛生兵`emergency`フラグの仕様確認（別件、継続の申し送り事項）。
+- 今回追加した`qa-M`テストが依拠する数値（`W.rifle.range/damage`、`U.sniper.hp`など）は`dist/data.mjs`のバランス調整時に変更され得るため、将来そのファイルを変更する際はこのテストの座標・期待値も合わせて見直すこと。
