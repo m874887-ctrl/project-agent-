@@ -107,52 +107,108 @@ class RuntimeAdapter(Protocol):
     def run(self, text: str, *, timeout: Optional[float] = None) -> RuntimeResult: ...
 
 
+DEFAULT_MAX_OUTPUT_CHARS = 100_000  # release hardening: never store/propagate an unbounded response
+
+
 class LocalLlmRuntimeAdapter:
     """A local LLM reached via a user-configured shell command (e.g. a
     thin wrapper around ollama/llama.cpp/whatever the user has installed
     -- this module downloads nothing and assumes no specific binary).
     is_available() is False whenever no command is configured or the
     command's executable isn't on PATH; that is the normal, expected
-    state until a human separately sets one up."""
+    state until a human separately sets one up.
+
+    Security notes (v0.8.5 release hardening pass):
+    - No shell injection surface: the configured command is parsed once
+      via shlex.split into an argv list and executed directly (no
+      shell=True, ever); the input `text` is passed only via stdin, never
+      interpolated into a command string. A malicious-looking `text`
+      (e.g. containing "; rm -rf /" or backticks) is inert here --
+      see test_runtime_adapter.py's shell-metacharacter test.
+    - Output is capped at max_output_chars (default 100,000) before ever
+      being stored in a RuntimeResult or written to a run's JSON output;
+      a truncated response is noted, never silently presented as
+      complete. This bounds the JSON artifact produced downstream, not
+      the transient memory `communicate()` itself buffers before
+      returning -- fully bounding that would need a streaming (chunked)
+      read loop, deferred until a real local LLM exists to test it
+      against (there is no meaningful risk today: nothing produces such
+      output yet).
+    - This module does not parse the command's stdout as JSON or execute
+      any part of it -- it is stored as an opaque string. "Malformed
+      output" and "invalid JSON" therefore have no code path to corrupt;
+      a caller that later chooses to parse this output is responsible
+      for its own validation. Non-UTF-8 bytes on stdout/stderr (a real
+      malformed-output case) are decoded with errors="replace" rather
+      than raising UnicodeDecodeError -- run() must degrade to
+      RuntimeResult(ok=False, ...), never raise, and a naive text=True
+      subprocess call would otherwise crash on this input.
+    - Secret leakage: this adapter has no way to know whether a user's
+      configured command's stdout/stderr contains a secret (e.g. an
+      accidentally-echoed environment variable). It does not scan for or
+      redact secrets (out of scope -- see docs/AGENT_FLOW.md); the output
+      is written verbatim (up to the cap) into a project-local JSON file.
+      Do not configure a local_llm command whose output may contain
+      secrets you don't want committed to the repo.
+    """
 
     TIER = TIER_LOCAL_LLM
 
-    def __init__(self, *, command: Optional[str], hardware: Optional[HardwareProfile] = None, timeout_default: float = 60.0):
+    def __init__(
+        self, *, command: Optional[str], hardware: Optional[HardwareProfile] = None,
+        timeout_default: float = 60.0, max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    ):
         self._command = command
         self._hardware = hardware or HardwareProfile(kind="gpu", location="local")
         self._timeout_default = timeout_default
+        self._max_output_chars = max_output_chars
+
+    def _argv(self) -> Optional[list]:
+        if not self._command:
+            return None
+        try:
+            return shlex.split(self._command)
+        except ValueError:
+            return None
 
     def is_available(self) -> bool:
-        if not self._command:
+        argv = self._argv()
+        if not argv:
             return False
-        try:
-            exe = shlex.split(self._command)[0]
-        except ValueError:
-            return False
-        return bool(shutil.which(exe))
+        return bool(shutil.which(argv[0]))
 
     def describe(self) -> HardwareProfile:
         return self._hardware
 
+    @staticmethod
+    def _cap(text: str, max_chars: int) -> tuple:
+        if len(text) <= max_chars:
+            return text, False
+        return text[:max_chars], True
+
     def run(self, text: str, *, timeout: Optional[float] = None) -> RuntimeResult:
-        if not self.is_available():
+        argv = self._argv()
+        if not argv or not self.is_available():
             return RuntimeResult(tier=self.TIER, ok=False, notes=["local_llm command not configured or not found on PATH"])
+        effective_timeout = timeout or self._timeout_default
         start = time.time()
         try:
             proc = subprocess.run(
-                shlex.split(self._command), input=text, capture_output=True, text=True,
-                timeout=timeout or self._timeout_default,
+                argv, input=text, capture_output=True, text=True, errors="replace", timeout=effective_timeout,
             )
         except subprocess.TimeoutExpired:
-            return RuntimeResult(tier=self.TIER, ok=False, elapsed_seconds=timeout or self._timeout_default,
-                                  notes=["local_llm command timed out"])
+            return RuntimeResult(tier=self.TIER, ok=False, elapsed_seconds=effective_timeout,
+                                  notes=[f"local_llm command timed out after {effective_timeout}s"])
         except OSError as exc:
             return RuntimeResult(tier=self.TIER, ok=False, notes=[f"local_llm command failed to start: {exc}"])
         elapsed = round(time.time() - start, 3)
         if proc.returncode != 0:
+            stderr_capped, _ = self._cap(proc.stderr.strip(), 300)
             return RuntimeResult(tier=self.TIER, ok=False, elapsed_seconds=elapsed,
-                                  notes=[f"exit_code={proc.returncode}: {proc.stderr.strip()[:300]}"])
-        return RuntimeResult(tier=self.TIER, ok=True, output=proc.stdout, elapsed_seconds=elapsed)
+                                  notes=[f"exit_code={proc.returncode}: {stderr_capped}"])
+        output_capped, was_truncated = self._cap(proc.stdout, self._max_output_chars)
+        notes = [f"output truncated at {self._max_output_chars} chars"] if was_truncated else []
+        return RuntimeResult(tier=self.TIER, ok=True, output=output_capped, elapsed_seconds=elapsed, notes=notes)
 
 
 class RemoteRuntimeAdapter:
@@ -198,16 +254,20 @@ class RemoteRuntimeAdapter:
 
 def load_runtime_config(config: dict) -> dict:
     raw = (config.get("local_preprocessor", {}) or {})
+    local_llm_raw = raw.get("local_llm", {}) or {}
+    remote_raw = raw.get("remote", {}) or {}
     return {
         "enhancement_chain": list(raw.get("enhancement_chain", [])),  # e.g. ["local_llm", "remote"]
         "local_llm": {
-            "command": (raw.get("local_llm", {}) or {}).get("command"),
-            "hardware": HardwareProfile.from_dict((raw.get("local_llm", {}) or {}).get("hardware", {}) or {}),
+            "command": local_llm_raw.get("command"),
+            "hardware": HardwareProfile.from_dict(local_llm_raw.get("hardware", {}) or {}),
+            "timeout_seconds": float(local_llm_raw.get("timeout_seconds", 60.0)),
+            "max_output_chars": int(local_llm_raw.get("max_output_chars", DEFAULT_MAX_OUTPUT_CHARS)),
         },
         "remote": {
-            "host": (raw.get("remote", {}) or {}).get("host"),
-            "port": (raw.get("remote", {}) or {}).get("port"),
-            "hardware": HardwareProfile.from_dict((raw.get("remote", {}) or {}).get("hardware", {}) or {}),
+            "host": remote_raw.get("host"),
+            "port": remote_raw.get("port"),
+            "hardware": HardwareProfile.from_dict(remote_raw.get("hardware", {}) or {}),
         },
     }
 
@@ -222,6 +282,8 @@ def build_enhancement_chain(config: dict) -> list:
     available_ctors = {
         TIER_LOCAL_LLM: lambda: LocalLlmRuntimeAdapter(
             command=runtime_config["local_llm"]["command"], hardware=runtime_config["local_llm"]["hardware"],
+            timeout_default=runtime_config["local_llm"]["timeout_seconds"],
+            max_output_chars=runtime_config["local_llm"]["max_output_chars"],
         ),
         TIER_REMOTE: lambda: RemoteRuntimeAdapter(
             host=runtime_config["remote"]["host"], port=runtime_config["remote"]["port"],

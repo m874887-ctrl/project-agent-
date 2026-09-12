@@ -104,7 +104,14 @@ DEFAULT_CONFIG = {
     # reference/test hardware example only.
     "local_preprocessor": {
         "enhancement_chain": [],  # e.g. ["local_llm", "remote"], order = try-first
-        "local_llm": {"command": None, "hardware": {"kind": "unknown", "vram_gb": "unknown", "location": "local", "label": ""}},
+        "local_llm": {
+            "command": None, "hardware": {"kind": "unknown", "vram_gb": "unknown", "location": "local", "label": ""},
+            # Release-hardening caps (see runtime_adapter.LocalLlmRuntimeAdapter):
+            # a hung/runaway local process is killed after timeout_seconds;
+            # its response is capped at max_output_chars before ever being
+            # stored in a run's JSON output.
+            "timeout_seconds": 60.0, "max_output_chars": 100000,
+        },
         "remote": {"host": None, "port": None, "hardware": {"kind": "unknown", "vram_gb": "unknown", "location": "remote", "label": ""}},
         "limits": {"max_findings": 50, "max_input_bytes": 5000000, "max_line_chars": 300},
     },

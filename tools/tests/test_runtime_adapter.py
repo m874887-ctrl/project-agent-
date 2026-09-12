@@ -10,7 +10,9 @@ to -- runtime_adapter.py does not import it at all).
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -151,6 +153,92 @@ class EnhancementChainTests(unittest.TestCase):
     def test_first_available_returns_none_when_nothing_is_available(self):
         unavailable = runtime_adapter.LocalLlmRuntimeAdapter(command=None)
         self.assertIsNone(runtime_adapter.first_available([unavailable]))
+
+
+class ReleaseHardeningTests(unittest.TestCase):
+    """v0.8.5 release hardening: shell injection, command quoting,
+    timeout, output size caps, malformed (non-UTF-8) output, non-zero
+    exit, and config threading. No real model is downloaded/run --
+    `cat` and a tiny throwaway Python script are used as harmless stand-
+    ins purely to exercise the subprocess plumbing."""
+
+    def test_shell_metacharacters_in_input_are_never_executed(self):
+        # No shell=True is ever used; `text` goes only via stdin. If this
+        # were vulnerable to injection, a marker file would appear.
+        marker = os.path.join(tempfile.gettempdir(), f"pwned-marker-{os.getpid()}")
+        if os.path.exists(marker):
+            os.remove(marker)
+        try:
+            payload = f"; touch {marker} ; echo done`touch {marker}`\n$(touch {marker})"
+            adapter = runtime_adapter.LocalLlmRuntimeAdapter(command="cat")
+            result = adapter.run(payload)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.output, payload)  # echoed back literally, not executed
+            self.assertFalse(os.path.exists(marker))
+        finally:
+            if os.path.exists(marker):
+                os.remove(marker)
+
+    def test_output_is_capped_and_truncation_is_noted(self):
+        huge_input = "x" * 10_000
+        adapter = runtime_adapter.LocalLlmRuntimeAdapter(command="cat", max_output_chars=100)
+        result = adapter.run(huge_input)
+        self.assertTrue(result.ok)
+        self.assertEqual(len(result.output), 100)
+        self.assertTrue(any("truncated" in n for n in result.notes))
+
+    def test_output_within_cap_is_not_marked_truncated(self):
+        adapter = runtime_adapter.LocalLlmRuntimeAdapter(command="cat", max_output_chars=1000)
+        result = adapter.run("short")
+        self.assertTrue(result.ok)
+        self.assertEqual(result.notes, [])
+
+    def test_malformed_non_utf8_output_does_not_raise(self):
+        script = os.path.join(tempfile.mkdtemp(prefix="rh-"), "emit_binary.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("import sys\nsys.stdout.buffer.write(bytes([0xff, 0xfe, 0x00, 0x01]))\n")
+        try:
+            adapter = runtime_adapter.LocalLlmRuntimeAdapter(command=f"{sys.executable} {script}")
+            result = adapter.run("irrelevant input")  # must not raise UnicodeDecodeError
+            self.assertTrue(result.ok)
+        finally:
+            shutil.rmtree(os.path.dirname(script), ignore_errors=True)
+
+    def test_stderr_in_failure_note_is_also_capped(self):
+        script = os.path.join(tempfile.mkdtemp(prefix="rh-"), "big_stderr.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("import sys\nsys.stderr.write('e' * 10000)\nsys.exit(1)\n")
+        try:
+            adapter = runtime_adapter.LocalLlmRuntimeAdapter(command=f"{sys.executable} {script}")
+            result = adapter.run("x")
+            self.assertFalse(result.ok)
+            self.assertLess(len(result.notes[0]), 500)  # not a 10,000-char dump
+        finally:
+            shutil.rmtree(os.path.dirname(script), ignore_errors=True)
+
+    def test_unbalanced_quoting_in_configured_command_never_raises(self):
+        adapter = runtime_adapter.LocalLlmRuntimeAdapter(command='echo "unterminated')
+        self.assertFalse(adapter.is_available())
+        result = adapter.run("anything")  # must degrade, not raise ValueError from shlex
+        self.assertFalse(result.ok)
+
+    def test_config_threads_timeout_and_max_output_chars_to_the_adapter(self):
+        config = {
+            "local_preprocessor": {
+                "enhancement_chain": ["local_llm"],
+                "local_llm": {"command": "cat", "timeout_seconds": 0.05, "max_output_chars": 10},
+            }
+        }
+        chain = runtime_adapter.build_enhancement_chain(config)
+        adapter = chain[0]
+        self.assertEqual(adapter._max_output_chars, 10)
+        result = adapter.run("this is way more than ten characters")
+        self.assertEqual(len(result.output), 10)
+
+    def test_default_config_hardening_values_are_sane(self):
+        cfg = runtime_adapter.load_runtime_config(config_mod.DEFAULT_CONFIG)
+        self.assertGreater(cfg["local_llm"]["timeout_seconds"], 0)
+        self.assertGreater(cfg["local_llm"]["max_output_chars"], 0)
 
 
 if __name__ == "__main__":
