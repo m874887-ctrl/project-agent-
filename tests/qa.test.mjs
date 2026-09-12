@@ -506,3 +506,51 @@ test('qa-O mine lays a minefield and rejects a second one on the same hex', () =
   assert.equal(g.mines[0].side, 0);
   assert.throws(() => g.act(eng.id, 'mine', {type: 'ap'}));
 });
+
+// --- P. bridge / equipment / recruit / refit / smoke ---
+test('qa-P bridge converts an adjacent river into a road, and toggles back on a second use', () => {
+  const g = arena();
+  const eng = g.add('engineer', 0, 1, 1);
+  g.map['2,1'].terrain = 'river';
+  g.act(eng.id, 'bridge', {q: 2, r: 1});
+  assert.equal(g.map['2,1'].terrain, 'road');
+  assert.equal(g.map['2,1'].bridge, true);
+  g.act(eng.id, 'bridge', {q: 2, r: 1});
+  assert.equal(g.map['2,1'].terrain, 'river');
+  assert.equal(g.map['2,1'].bridge, false);
+});
+
+test('qa-P equipment lets a unit adjacent to a base change its equipment', () => {
+  const g = arena();
+  g.bases = [{q: 1, r: 1, side: 0, hp: 150, maxHp: 150, recruits: 0}];
+  const inf = g.add('infantry', 0, 2, 1); inf.equipment = 'lightAT';
+  g.act(inf.id, 'equipment', {equipment: 'radio'});
+  assert.equal(inf.equipment, 'radio');
+});
+
+test('qa-P recruit spends 2 command points and adds 6 recruits to the adjacent base', () => {
+  const g = arena();
+  g.bases = [{q: 1, r: 1, side: 0, hp: 150, maxHp: 150, recruits: 0}];
+  const inf = g.add('infantry', 0, 2, 1);
+  const cpBefore = g.cp[0];
+  g.act(inf.id, 'recruit');
+  assert.equal(g.cp[0], cpBefore - 2);
+  assert.equal(g.bases[0].recruits, 6);
+});
+
+test('qa-P refit lets a truck adjacent to a base change its vehicle type', () => {
+  const g = arena();
+  g.bases = [{q: 1, r: 1, side: 0, hp: 150, maxHp: 150, recruits: 0}];
+  const truck = g.add('truck', 0, 2, 1);
+  g.act(truck.id, 'refit', {type: 'truckArmed'});
+  assert.equal(truck.type, 'truckArmed');
+});
+
+test('qa-P smoke reduces exposure by 30 and consumes one smoke pp', () => {
+  const g = arena();
+  const inf = g.add('infantry', 0, 1, 1);
+  inf.exposure = 50;
+  g.act(inf.id, 'smoke');
+  assert.equal(inf.exposure, 20);
+  assert.equal(inf.pp.smoke, 0);
+});

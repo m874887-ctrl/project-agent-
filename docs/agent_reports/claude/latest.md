@@ -1,51 +1,51 @@
-> agent-flow run: `docs/agent_runs/2026-09-13_060313_disarmとsnipeコマンドの実行経路に回帰テストを追加する/`（詳細は同ディレクトリのclaude_qa.mdを参照）
+> agent-flow run: `docs/agent_runs/2026-09-13_061355_bridge・equipment・recruit・refit・smokeコマンド/`（詳細は同ディレクトリのclaude_qa.mdを参照）
 
 # Claude QA Report
 
 ## 対象
-- Date: 2026-09-13
+- Date: 2026-09-13 06:18 JST
 - Branch: experiment/managed-escalation-v0.6
-- HEAD: 41dfa8f7696c1a7291b14e7adf7e55853901e74b
-- 開始時 git status: `M tests/qa.test.mjs`（他は`docs/agent_runs/`配下の過去実行分の未追跡ディレクトリのみ。今回の実装対象と無関係）
+- HEAD: 3efb84a6d8521af14ecd5838d281016afddeebde
+- 開始時 git status: `tests/qa.test.mjs` のみ変更（+48行）。他はdocs/agent_runsの新規未追跡ディレクトリのみで、本タスクの対象外。
 
 ## Codex報告確認
-- 読んだCodex report: 本タスクではCodexは介在していない（`claude_plan.md`推奨executorが`CLAUDE`のため、実装もClaude担当。`docs/agent_reports/codex/latest.md`は前回UIラウンドの報告であり、本タスクとは無関係なので参考程度に確認のみ）。
-- 今回検証対象とした変更: `tests/qa.test.mjs`への`qa-N`セクション5件のテスト追加（`post_codex.md`相当として実装レポート`claude_implement_invoke.log`/`post_codex.md`を確認）。
+- 読んだCodex report: 該当なし（`codex_prompt.md`は本runディレクトリに存在せず、`post_codex.md`が実装報告を兼ねている）
+- 読んだ実装報告: `post_codex.md`（実行者: CLAUDE。plannerの`claude_plan.md`通りに`tests/qa.test.mjs`末尾へqa-P5件を追記したとの記録）
+- 今回検証対象とした変更: `tests/qa.test.mjs` に追加された `qa-P bridge / equipment / recruit / refit / smoke` の5テストと、対応する `dist/engine.mjs` の `perform()` 内 `bridge`・`equipment`・`recruit`・`refit`・`smoke` ケース（実装自体は変更されていないことを確認するため差分照合）
 
 ## 実行したテスト
-- npm test（`node --test tests/*.test.mjs`）
-- E2E: 対象外（テスト追加のみのタスクのため未実施）
-- 手動/ブラウザ確認: 対象外（UI変更なし）
-- その他: `dist/engine.mjs`の`disarm`/`snipe`ケース、`validateShot`/`shoot`、`data.mjs`のユニット定数（`inf.hp=120`, `men=30`, `sniper`の`hp=24,men=6,weapon:'sniper'`, `W.sniper={range:6,accuracy:.9,damage:32,penetration:0}`）を読み合わせ、テストの前提値（`maxHP`、`pp`初期値6/2/4、乱数消費回数、`radioRestore`計算）が実装と整合するかを手計算で検証。
+- npm test（自分で再実行して確認。実装直後の`tests.log`とは独立に再検証）
+- E2E: 対象外（バックエンドロジックのみ、UI変更なし）
+- 手動/ブラウザ確認: 対象外（テスト追加のみのタスクのため不要と判断）
+- その他: `dist/engine.mjs`・`dist/data.mjs` を読み、各コマンドの前提条件（`need`）とテストのセットアップ（hex距離・base隣接・equipment定義・truck容量・pp.smoke初期値）が一致するかを手動でトレース
 
 ## 結果
-- 総テスト数: 87
-- 成功: 87
+- 総テスト数: 96
+- 成功: 96
 - 失敗: 0
-（既存82件 + 今回追加の`qa-N`5件。`docs/.../tests.log`の実装直後ログと一致）
+
+（`docs/agent_runs/.../tests.log` に記載の実装直後の結果（96/96成功）と、QA時点で自分が再実行した結果が一致することを確認した。）
 
 ## 発見した不具合
 なし。
 
-## 修正したファイル
-なし（コード修正不要と判断）。
+追加された5テストはいずれも `dist/engine.mjs` の実装（`perform()` 内の各 `case`）と1対1で対応しており、期待値もコード上の定数と完全に一致することを確認した。
+- `bridge`: `dist(u,p)<=1` の隣接判定（hex距離関数 `dist=(a,b)=>(|dq|+|dr|+|dq+dr|)/2`）で `(1,1)`↔`(2,1)` が距離1になることを検算済み。`terrain==='river'||c.bridge` → トグルで `bridge`/`terrain` が要求通り往復することを確認。
+- `equipment`: `base=this.bases.find(b=>dist(u,b)<=1&&b.side===u.side)` の条件を満たすテスト配置になっており、`E.radio`・`E.lightAT` は実在する装備定義。
+- `recruit`: `cp[0]` の初期値10からの相対差分（`cpBefore - 2`）で検証しており、コンストラクタ定数（`this.cp=[10,10]`）に依存しない書き方になっている点は良い設計。
+- `refit`: `truckArmed.capacity=24 >= cargo(0)` を満たす。`U.truckArmed`・`U.truckArmored` の定義を確認済み。
+- `smoke`: `g.add()` 時点の `pp.smoke` 初期値が1であることを確認済み（`add()`内 `pp:{fire:6,suppress:4,at:2,smoke:1}`）。
 
-## 検証の詳細
-- **要求との対応**: `request_normalized.md`が求める5観点（disarm前提条件エラー／disarm成功時の`disarmed`と`pp.fire/at/suppress`ゼロ化／disarm失敗時の状態不変／snipe前提条件エラー／snipe成功時の`equipment='none'`と`radioRestore`設定）を、追加された5テストがそれぞれ過不足なくカバーしている。
-- **do_not_changeの遵守**: `git diff`は`tests/qa.test.mjs`への54行追加のみで、`dist/engine.mjs`の`disarm`/`snipe`ケース、および既存テストケース（B〜M）は変更されていないことを確認した。
-- **前提条件のトレース**:
-  - disarm不成立テストは、敵を配置したまま`hp`を変更しないため`e.hp=120`・`maxHP(e)=120`となり、`enemy.hp<maxHP*.3`（120<36）が偽になり`need()`で例外が出ることを実装コードから確認。意図通り「瀕死条件の不成立」を検証できている。
-  - disarm成立系2件は`e.hp = maxHP(e)*0.25 = 30`とし、`intel()`ヘルパーで`level:3, current:true`を付与、`dist(u,e)=1`（隣接）で全条件を満たす。`g.rand=()=>0`/`()=>0.99`で成功・失敗を分岐させ、`pp`初期値`{fire:6,suppress:4,at:2,smoke:1}`との比較も実装のadd()定義と一致。
-  - snipe不成立テストは`intel(g,a,e,2)`でレベル2に留め、`case 'snipe'`の`level===3`という厳密一致条件（`>=`ではない）を正しく突く設計になっている。
-  - snipe成功テストは`sniper`の射程6・命中率.9に対し`dist=1`で射程内、`g.rand=()=>0`により`shoot()`内の命中判定と`snipe`内の無力化判定（乱数を再度消費）の両方を成功させている。`g.time===0`のため`radioRestore===45`となる点も計算どおり。
-- **既存機能への影響**: 追加テストは新規`describe`ブロックなしのフラットな`test()`追加であり、既存の`arena()`/`intel()`ヘルパーの呼び出し方法・返り値を変更していない。既存`qa-L surrender`テスト内で`e.disarmed=true`を直接代入している箇所があるが、これは`disarm`コマンドの実行経路とは独立した状態設定であり、今回のテストと干渉しない。
-- **表示と内部判定の一致**: 本タスクはUIを含まないためこの観点は非該当。
+## 修正したファイル
+なし（修正不要と判断）。
 
 ## 仕様確認が必要
-- なし。本タスクは仕様追加を伴わない回帰テストの追加であり、`DESIGN.md`・既存実装との矛盾も確認されなかった。
+Claudeの判断で仕様変更せず、ChatGPT/ユーザーへ確認すべき項目を書く。
+
+- なし。今回の要求は「未検証の実行経路にテストを追加する」ことのみで、ゲームロジックの仕様に曖昧な点や要求と実装の乖離は見つからなかった。`claude_plan.md`が指摘する通り、5コマンドの期待値（トグル・cp消費量・recruits増加量・exposure減少量・pp消費量）はすべてコード上の定数と一致しており、判断の余地がない。
 
 ## 未解決
-- なし（本タスクのスコープ内で未解決の問題は見つからなかった）。
+- 正常系（要求で明示された経路）のみがカバーされており、各コマンドの失敗系（例: 工兵以外がbridgeを実行、陣地から離れた部隊がequipment/recruit/refitを実行、指揮ポイント不足でrecruit、容量超過でrefit、pp.smoke=0でsmoke）は未検証のまま。ただし今回のrequirementsはいずれも正常系のみを明示しており、do_not_changeで「既存のテストケース」以外への言及はないため、スコープ外の追加と判断し実装しなかった。将来的にカバレッジを厚くする場合の候補として記録する。
 
 ## 次回QA推奨
-- 本タスクとは別件だが、`docs/agent_reports/codex/latest.md`に記載のある衛生兵`emergency`フラグの仕様確認（前回QAから持ち越し）は引き続き人間/ChatGPTの判断待ちであり、今回のQAでも対応・調査していない。
+- 上記「未解決」に挙げた5コマンドの失敗系（`need()`による前提条件チェック）の回帰テストを、別タスクとして追加することを推奨する（優先度low、今回と同様のパターンで実装可能）。
