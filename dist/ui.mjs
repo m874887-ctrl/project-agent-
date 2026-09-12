@@ -28,7 +28,7 @@ function render(){
   $('time').textContent=`${g.time} TU`;
   $('resources').textContent=`補給 ${g.resources[0]} / 指揮 ${g.cp[0]}`;
   $('queue').innerHTML=g.live(0).sort((a,b)=>a.next-b.next).slice(0,8).map(v=>`<button data-unit="${v.id}">${v.id} ${U[v.type].name} · ${v.next}</button>`).join('');
-  $('roster').innerHTML=g.live(0).map(v=>`<button class="unit ${v.id===selected?'selected':''} ${ready.includes(v)?'ready':''}" data-unit="${v.id}">${U[v.type].symbol}　${U[v.type].name}<small><span>${v.id} · ${v.men}人</span><span>${v.next} TU</span></small><progress value="${v.hp}" max="${g.maxHP(v)}"></progress></button>`).join('');
+  $('roster').innerHTML=g.live(0).map(v=>`<button class="unit ${v.id===selected?'selected':''} ${ready.includes(v)?'ready':''} ${v.severe?'severe':''}" data-unit="${v.id}">${U[v.type].symbol}　${U[v.type].name}<small><span>${v.id} · ${v.men}人</span><span>${v.next} TU</span></small><progress value="${v.hp}" max="${g.maxHP(v)}"></progress></button>`).join('');
   document.querySelectorAll('[data-unit]').forEach(el=>el.onclick=()=>choose(el.dataset.unit));
   renderMap(u);renderPanel(u,ready.includes(u));
   $('log').innerHTML=g.log.map(s=>`<div>${s}</div>`).join('');
