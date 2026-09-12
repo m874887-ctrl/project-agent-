@@ -114,6 +114,7 @@ $('save').onclick=()=>{try{localStorage.setItem('hex-front-v1',g.serialize());me
 $('load').onclick=()=>{try{const s=localStorage.getItem('hex-front-v1');if(!s)throw Error('保存がありません');g=new Game().restore(s);choose(g.live(0)[0].id);message('戦況を読み込みました。')}catch(e){message(e.message)}};
 $('reset').onclick=()=>{if(confirm('現在の戦況を破棄して再開始しますか？')){g=new Game();choose(g.ready()[0].id);message('作戦を再開始しました。')}};
 render();
+if(!localStorage.getItem('hex-front-guide-shown')){$('guide').showModal();localStorage.setItem('hex-front-guide-shown','1')}
 // Existing optional agent interface: stage movement first; commit is explicit.
 if(document.modelContext?.registerTool){const lifecycle=new AbortController(),reg=t=>Promise.resolve(document.modelContext.registerTool(t,{signal:lifecycle.signal})).catch(()=>{});
 reg({name:'read_tactical_view',description:'選択部隊の取得情報と移動予定を取得',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true},execute(){const u=g.live(0).find(v=>v.id===selected);return {time:g.time,selected,ready:g.ready().filter(v=>v.side===0).map(v=>v.id),contacts:u?.intel,position:u?{q:u.q,r:u.r}:null,planned:projection?{from:projection.from,to:projection.to,cost:projection.cost,next:projection.next}:null}}});
