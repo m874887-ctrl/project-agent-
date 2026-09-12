@@ -74,6 +74,20 @@ test('qa-F sniper fire is more likely to hit a suppressed target', () => {
   assert.equal(trial(true), true);
 });
 
+test('qa-F a target that just moved is harder to hit', () => {
+  const trial = (moved) => {
+    const g = arena(); g.rand = () => 0.7;
+    const shooter = g.add('sniper', 0, 0, 0);
+    const target = g.add('infantry', 1, 3, 0);
+    if (moved) target.movedUntil = g.time + 1;
+    intel(g, shooter, target);
+    g.act(shooter.id, 'fire', target);
+    return shooter.lastHit;
+  };
+  assert.equal(trial(false), true);
+  assert.equal(trial(true), false);
+});
+
 test('qa-F suppression can target hexes with no confirmed contact, unlike normal fire', () => {
   const g = arena();
   const shooterId = g.add('infantry', 0, 0, 0).id;
