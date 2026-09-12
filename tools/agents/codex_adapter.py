@@ -1,22 +1,34 @@
 """Adapter around the real `codex` CLI, verified against `codex exec --help`.
 
-Non-interactive execution uses `codex exec`. Verified flags:
+Non-interactive execution uses `codex exec`. Verified flags (re-checked
+against codex-cli 0.147.0 -- see the `approval` note below for a flag that
+was verified in an earlier codex-cli version and has since been removed):
 
 - `-C, --cd <DIR>`         explicit working root (we always pass repo_root)
 - `-s, --sandbox <MODE>`   read-only | workspace-write | danger-full-access
-- `-a, --ask-for-approval` untrusted | on-request | never
 - `-o, --output-last-message <FILE>` writes the agent's final message
 
-We default to `-s workspace-write -a never`: Codex may edit files inside the
-repo (needed to implement anything) but cannot escalate to full-disk access,
-and since this call is headless there is nobody to answer an approval
-prompt anyway. This is a sandbox-level restriction, not a git-subcommand
-allowlist -- `codex exec` has no per-tool allow/deny flag like the Claude
-CLI does, so destructive git commands are only blocked by the explicit
-instructions inside the prompt plus the before/after `git status`
-comparison the orchestrator performs around this call (see
+We default to `-s workspace-write`: Codex may edit files inside the repo
+(needed to implement anything) but cannot escalate to full-disk access.
+This is a sandbox-level restriction, not a git-subcommand allowlist --
+`codex exec` has no per-tool allow/deny flag like the Claude CLI does, so
+destructive git commands are only blocked by the explicit instructions
+inside the prompt plus the before/after `git status` comparison the
+orchestrator performs around this call (see
 agent_flow.gitutil.detect_reverted_paths). This limitation is documented
 in docs/AGENT_FLOW.md rather than silently assumed away.
+
+`-a, --ask-for-approval` no longer exists on `codex exec` in codex-cli
+0.147.0 (confirmed via `codex exec --help`; passing it fails immediately
+with "error: unexpected argument '-a' found", exit code 2, before any
+model call is made -- every CODEX-executor `agent-flow implement` call was
+silently broken until this was found and fixed). `codex exec` never
+prompts for approval headlessly regardless (confirmed empirically: a real
+call with no `-a`/`--approve-for-me`/`--dangerously-bypass-approvals-and-
+sandbox` flag at all completes cleanly under `-s read-only`), so the
+`approval` parameter below is kept for call-site/API compatibility but is
+no longer translated into a CLI flag -- there is nothing left to pass it
+to.
 
 The prompt is always sent via stdin, matching the documented behavior
 ("If not provided as an argument ... instructions are read from stdin").
@@ -68,7 +80,6 @@ def invoke(
         "codex", "exec",
         "-C", repo_root,
         "-s", sandbox,
-        "-a", approval,
         "-o", last_message_path,
     ]
     if model:
