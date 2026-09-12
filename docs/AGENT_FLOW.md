@@ -272,6 +272,35 @@ hex-frontの現状に一致するデフォルト値を使用）。
 して報告します）。YAMLライブラリ等の新規依存は追加していません（標準の
 `json`のみ）。
 
+`.agent-flow.json`を配置しない、または一部のキーだけを書く場合は、
+書かなかったキーがすべて`config.DEFAULT_CONFIG`の値で補われます
+（`_deep_merge`によるマージ、後述のv0.7/v0.8/v0.8.5の各セクションも
+同様）。JSONの形式が壊れている場合はエラーメッセージに
+「`.agent-flow.json` の形式が不正です: 〜」と具体的な構文エラー内容が
+表示され、既定値へのフォールバックはしません（設定ミスを静かに
+無視しないため）。
+
+v0.7以降で追加された機能（Sustained Throughput Benchmark、Minimal
+Deterministic Context Reducer、Optional Local Preprocessor）は
+**すべて既定オフ・既定generic値**であり、`.agent-flow.json`に何も
+書かなければ一切動作に影響しない。たとえばLocal LLM/remote workerを
+一切使わない（最も一般的な状態）場合、`.agent-flow.json`自体を配置
+しなくてよい。以下は、それらを明示的に一部opt-inする場合の例
+（GPUや特定ハードウェアの用意は一切不要 — `local_llm`/`remote`の
+どちらも未設定のままで`preprocess-log`は決定論的抽出のみで正常動作する）:
+
+```json
+{
+  "local_preprocessor": {
+    "auto_run_on_qa_failure": true,
+    "enhancement_chain": []
+  },
+  "context_reducer": {
+    "max_candidate_files": 20
+  }
+}
+```
+
 ## AgentAdapterの拡張方法
 
 `tools/agents/base.py`に、将来Codex以外（Gemini CLI、ローカルLLM等）を
