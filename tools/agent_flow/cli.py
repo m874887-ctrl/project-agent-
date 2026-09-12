@@ -11,9 +11,9 @@ from datetime import datetime
 from typing import Optional
 
 from . import (
-    benchmark, classify, clipboard, config as config_mod, context_reducer, doctor, escalation, fingerprint,
-    gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet, preflight, runstore,
-    status_sync, templates,
+    benchmark, classify, clipboard, config as config_mod, context_reducer, dashboard, doctor, escalation,
+    fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet, preflight,
+    runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -2473,6 +2473,37 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    """v0.9: read-only Local Dashboard. Starts a stdlib-only HTTP server
+    (no new dependency) bound to 127.0.0.1 by default -- see
+    dashboard.py's module docstring for the full security model. Never
+    starts a run, never calls an AI adapter, never touches git, never
+    writes anything; blocks until Ctrl+C.
+
+    v0.8.7 release hardening: a non-loopback --host is refused unless
+    --allow-remote is also passed -- the dashboard has no
+    authentication and displays run artifacts unredacted, so exposing
+    it beyond localhost must be an explicit, self-responsibility choice
+    (see dashboard.RemoteBindRefused / dashboard.refusal_message)."""
+    repo_root = find_repo_root()
+    host = args.host or dashboard.HOST_DEFAULT
+    port = args.port if args.port is not None else dashboard.PORT_DEFAULT
+    try:
+        httpd = dashboard.create_server(repo_root, host=host, port=port, allow_remote=args.allow_remote)
+    except dashboard.RemoteBindRefused as exc:
+        raise SystemExit(dashboard.refusal_message(exc.host))
+    bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
+    _print(f"agent-flow dashboard: http://{bound_host}:{bound_port}/")
+    _print("read-only（run開始・AI呼び出し・git操作は一切行いません）。Ctrl+Cで終了。")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        _print("\n停止しました。")
+    finally:
+        httpd.server_close()
+    return 0
+
+
 def _write_escalation_ready(
     repo_root: str, run_id: str, config: dict, meta: dict,
     decision: "escalation.EscalationDecision", round_num: int, counts: dict,
@@ -2706,6 +2737,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_doctor.add_argument("--json", action="store_true", help="人間可読の代わりにJSONで出力する")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_dashboard = sub.add_parser(
+        "dashboard",
+        help="read-onlyのLocal Dashboardを起動する（v0.9、既定でlocalhostのみbind。run開始・AI呼び出し・git操作は一切しない）",
+    )
+    p_dashboard.add_argument("--host", default=None, help=f"既定: {dashboard.HOST_DEFAULT}（loopback以外は--allow-remote必須）")
+    p_dashboard.add_argument("--port", type=int, default=None, help=f"既定: {dashboard.PORT_DEFAULT}")
+    p_dashboard.add_argument(
+        "--allow-remote", action="store_true",
+        help="non-loopback hostへのbindを明示的に許可する（Dashboardは認証を持たずartifactを無redactionで表示するため自己責任機能）",
+    )
+    p_dashboard.set_defaults(func=cmd_dashboard)
 
     p_metrics = sub.add_parser("metrics", help="run単位のmetricsを比較可能な表にする")
     p_metrics.add_argument("--run", action="append", default=None, help="対象run ID（複数指定可）")

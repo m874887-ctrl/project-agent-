@@ -1775,6 +1775,67 @@ AIプロンプト（Sonnet/Opusへの指示文）へ自動注入することは�
 （診断であって実行ゲートではない）。git・pythonの両方が見つからない
 場合のみ末尾に警告行が付く。
 
+## Local Dashboard（v0.9、read-only）
+
+`docs/agent_runs/<RUN_ID>/`の既存成果物（metadata/metrics/Request
+Packet/Context Packet/preprocess結果/test結果/Review Packet等）を
+人間が視覚的に確認するためのread-only Webビューア。**GUIからagent-flow
+を操作することは目的ではない**（run開始・AI呼び出し・git操作・
+config変更・shell実行・file削除は一切できない — `do_GET`しか実装して
+おらず、POST/PUT/DELETE等はhttp.server標準動作により自動的に
+`501 Unsupported method`になる）。
+
+```bash
+./tools/agent-flow dashboard                # http://127.0.0.1:8765/
+./tools/agent-flow dashboard --port 9000    # port変更
+```
+
+新しい状態DBは作らない。表示内容はすべて既存のrunディレクトリを
+その場で読むだけ（`runstore.py`/`metrics.py`経由）。
+
+表示内容: Run一覧（新しい順）/ 選択Run概要（status・risk・executor・
+requested/actual model・invocation数・cost・elapsed・human
+interventions）/ Pipeline（Request〜Reportの各段階、**記録が無い段は
+「not recorded」と表示し、推測でcompleted扱いしない**）/ Context
+（repository total・raw candidate・deterministic filtered・local
+processing input/output・cloud input・avoided、それぞれ
+measured/estimated/derived/unknownタグ付き。未記録は0ではなく
+「not recorded」）/ Tests / Model・Cost / Local Preprocessor（source・
+raw/structured bytes・圧縮率——structured側が大きい場合もそのまま
+正直に表示）/ Artifact viewer（そのrunディレクトリに実在するファイルを
+`html.escape()`済み`<pre>`で表示、HTML/JSとして解釈されない）。
+
+### セキュリティ、v0.8.7 release hardening: non-loopback bindの明示化
+
+Dashboardは認証を持たず、artifactもredactionせずそのまま表示する。
+そのため既定では**loopback（127.0.0.1 / ::1 / "localhost"）以外への
+bindを拒否**する。
+
+```bash
+./tools/agent-flow dashboard --host 0.0.0.0
+# => 拒否される:
+#   Dashboard has no authentication
+#   run artifacts may contain sensitive information
+#   remote exposure requires --allow-remote
+
+./tools/agent-flow dashboard --host 0.0.0.0 --allow-remote
+# => 明示指定した場合のみ起動する（完全に自己責任）
+```
+
+`is_loopback_host()`はDNS解決を一切行わない（`127.0.0.0/8`・`::1`・
+文字列`"localhost"`の直接判定のみ）。**通常はlocalhost（既定の
+127.0.0.1）での利用を推奨する。** LANや他ホストへ公開する意図が
+本当にある場合のみ、内容にsensitiveな情報が含まれうることを理解した
+上で`--allow-remote`を使うこと。
+
+その他の変更しないセキュリティ特性（v0.9から継続）:
+- run_idはリクエスト時に`runstore.list_runs()`の実在するrunと完全一致
+  する場合のみ受理（traversal不可）
+- artifactのfilenameはセパレータ・`..`を拒否した上で、`os.listdir()`が
+  返す実在ファイルとの完全一致のみ受理し、`os.path.realpath`による
+  containment検証も行う（symlinkによる脱出も遮断）
+- `claude_adapter`/`codex_adapter`/`gitutil`のいずれもimportしない
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび
@@ -1812,6 +1873,11 @@ AIプロンプト（Sonnet/Opusへの指示文）へ自動注入することは�
   意図的にリファクタしていない（大規模refactorは今回のスコープ外との
   明示指示のため）。新規サブコマンドを追加する際の可読性コストとして
   認識しておくこと。
+- **Local Dashboard（v0.9）は認証もartifact redactionも持たない**。
+  既定のloopback bindのまま使うことを強く推奨する。`--allow-remote`
+  はLAN公開が本当に必要な場合のみの自己責任機能であり、有効にすると
+  run artifact（Requestの内容やテスト出力等）がネットワーク上の誰から
+  でも無認証で閲覧可能になる。
 
 ## オーケストレーター自身のテスト
 
