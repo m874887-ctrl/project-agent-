@@ -141,6 +141,50 @@ class FileLineEvidenceResolutionTests(unittest.TestCase):
         fail_finding = next(f for f in result.findings if f.kind == "traceback")
         self.assertEqual(len(fail_finding.evidence), 1)  # only the source-log evidence, no fabricated file ref
 
+    def test_an_unrelated_flat_marker_never_inherits_a_nearby_tracebacks_file_reference(self):
+        # Found via dogfooding (v0.8.5 Task B): a naive per-finding
+        # +-N-line window let a flat, unrelated marker ("test 2: FAIL")
+        # sitting a couple of lines away from a DIFFERENT failure's
+        # traceback inherit that traceback's file:line evidence -- a
+        # real misattribution, not just a missing reference. The
+        # traceback's own header/message-line findings must still
+        # resolve correctly; only the unrelated flat marker must not.
+        os.makedirs(os.path.join(self.repo, "pkg"), exist_ok=True)
+        with open(os.path.join(self.repo, "pkg", "mod.py"), "w", encoding="utf-8") as f:
+            f.write("def f():\n    raise ValueError('bad state')\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add"], cwd=self.repo, check=True, capture_output=True)
+
+        mixed_log = (
+            "running suite...\n"
+            "test 1: ok\n"
+            "test 2: FAIL\n"
+            "Traceback (most recent call last):\n"
+            "  File \"pkg/mod.py\", line 2, in f\n"
+            "    raise ValueError('bad state')\n"
+            "ValueError: bad state\n"
+            "test 3: ok\n"
+            "test 4: ERROR: timeout waiting for response\n"
+        )
+        result = local_preprocessor.preprocess_log(
+            mixed_log, source_label="tests.log", config=config_mod.DEFAULT_CONFIG, repo_root=self.repo,
+        )
+        by_kind_and_line = {(f.kind, f.line_no): f for f in result.findings}
+
+        unrelated_fail = by_kind_and_line[("fail_marker", 3)]
+        self.assertEqual(len(unrelated_fail.evidence), 1)  # no fabricated/misattributed file ref
+
+        unrelated_error = by_kind_and_line[("error_marker", 9)]
+        self.assertEqual(len(unrelated_error.evidence), 1)  # different failure entirely, must not inherit it either
+
+        traceback_finding = by_kind_and_line[("traceback", 4)]
+        resolved = [e for e in traceback_finding.evidence if e.file == "pkg/mod.py"]
+        self.assertEqual([e.line_range for e in resolved], ["2"])
+
+        message_finding = by_kind_and_line[("error_marker", 7)]
+        resolved2 = [e for e in message_finding.evidence if e.file == "pkg/mod.py"]
+        self.assertEqual([e.line_range for e in resolved2], ["2"])  # its OWN traceback's file ref, correctly kept
+
 
 class LimitsTests(unittest.TestCase):
     def test_max_findings_caps_output_and_sets_truncated_flag(self):

@@ -59,6 +59,14 @@ FAILURE_MARKERS = (
 _FILE_LINE_RE = re.compile(r"([\w./\\-]+\.[A-Za-z]{1,5}):(\d+)")
 _PYTHON_TRACEBACK_RE = re.compile(r'File "([^"]+)", line (\d+)')
 
+# How many lines after a "Traceback (most recent call last):" header a
+# later finding (its exception-message line) is still considered part
+# of that same traceback for file:line resolution purposes. 3 covers
+# the standard single-frame shape (header, File line, code line,
+# message line); deeper multi-frame tracebacks are a known, accepted
+# best-effort limitation (see deterministic_extract's docstring).
+TRACEBACK_ASSOCIATION_LINES = 3
+
 DEFAULT_LIMITS = {"max_findings": 50, "max_input_bytes": 5_000_000, "max_line_chars": 300}
 
 
@@ -146,19 +154,41 @@ def deterministic_extract(
     line) so a human/AI can verify it against the original log; if the
     line also contains a file:line reference that resolves to a real
     tracked file (when repo_root is given), a second Evidence entry
-    points at that file too -- never fabricated if it doesn't resolve."""
+    points at that file too -- never fabricated if it doesn't resolve.
+
+    File:line resolution is anchored to an actual "Traceback (most
+    recent call last):" header, not to each finding's own line number.
+    A Python traceback's 'File "x", line N' always appears shortly
+    AFTER its header, so the header's own finding searches forward for
+    it; a same-traceback exception-message line (e.g. the
+    AssertionError/Error: line) that follows within
+    TRACEBACK_ASSOCIATION_LINES searches that same header-anchored
+    window too. Every other finding (a flat one-line marker with no
+    traceback header nearby, e.g. "test 2: FAIL" or a one-line
+    lint/tool error) only checks its own line -- dogfooding on a real
+    mixed log found that a naive per-finding +-N-line window let an
+    unrelated flat marker sitting a couple of lines away from a
+    different traceback inherit *that* traceback's file reference,
+    which is exactly the "never fabricate/misattribute evidence" rule
+    this module is built around."""
     limits = limits or DEFAULT_LIMITS
     max_line_chars = limits["max_line_chars"]
     tracked = set(context_reducer.gitutil.tracked_files(repo_root)) if repo_root else None
 
     findings = []
     lines = text.splitlines()
+    active_traceback_line = None  # 1-indexed line of the nearest still-relevant traceback header
     for i, line in enumerate(lines, start=1):
+        if active_traceback_line is not None and i - active_traceback_line > TRACEBACK_ASSOCIATION_LINES:
+            active_traceback_line = None
+
         matched_kind = None
         for kind, pattern in FAILURE_MARKERS:
             if pattern.search(line):
                 matched_kind = kind
                 break
+        if matched_kind == "traceback":
+            active_traceback_line = i
         if matched_kind is None:
             continue
         truncated_line = line.strip()[:max_line_chars]
@@ -166,14 +196,17 @@ def deterministic_extract(
             file=source_label, line_range=str(i), content_hash=_hash_line(line), match=truncated_line,
         )]
         if tracked is not None:
-            # A traceback's file:line reference is often on a neighboring
-            # line (e.g. "Traceback ..." on one line, 'File "x", line 42'
-            # on the next), not necessarily the flagged line itself -- so
-            # a small window around it is searched, not just that one line.
-            window_start = max(0, i - 4)
-            window_end = min(len(lines), i + 2)
+            if matched_kind == "traceback":
+                anchor = i
+            elif active_traceback_line is not None:
+                anchor = active_traceback_line
+            else:
+                anchor = None
+            search_lines = (
+                lines[anchor - 1: min(len(lines), anchor + 3)] if anchor is not None else [line]
+            )
             seen_refs = set()
-            for wline in lines[window_start:window_end]:
+            for wline in search_lines:
                 m = _PYTHON_TRACEBACK_RE.search(wline) or _FILE_LINE_RE.search(wline)
                 if not m:
                     continue
