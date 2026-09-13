@@ -35,7 +35,7 @@ from datetime import datetime
 from typing import Optional
 
 from . import config as config_mod
-from . import preflight, routing
+from . import preflight, reset_schedule, routing
 
 PRESSURE_NORMAL = "NORMAL"
 PRESSURE_ELEVATED = "ELEVATED"
@@ -52,11 +52,19 @@ class ResetPressure:
     reset_at: Optional[str]
     hours_until_reset: Optional[float]  # None if reset_at unset/unparseable/already past
     reason: str
+    # v1.2 (reset_schedule.py): populated only when a reset_schedule is
+    # configured for this provider -- None/None/None otherwise, matching
+    # pre-v1.2 behavior exactly. source is "manual" | "scheduled_reset" |
+    # None (no schedule, or schedule present but no capacity signal yet).
+    source: Optional[str] = None
+    updated_at: Optional[str] = None
+    latest_reset: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
             "provider": self.provider, "pressure": self.pressure, "capacity_hint": self.capacity_hint,
             "reset_at": self.reset_at, "hours_until_reset": self.hours_until_reset, "reason": self.reason,
+            "source": self.source, "updated_at": self.updated_at, "latest_reset": self.latest_reset,
         }
 
 
@@ -78,20 +86,31 @@ def reset_pressure(config: dict, provider: str, *, now: Optional[str] = None) ->
         usable reset-timing signal (a stale/invalid reset_at must not
         be treated as "reset is imminent" -- that would be inventing
         urgency from bad data).
+
+    capacity/reset_at are resolved via reset_schedule.effective_resource_state()
+    (v1.2), which is a pure passthrough of the manual config fields when no
+    reset_schedule is registered for `provider` -- so every v1/v1.1 caller
+    that never touched reset_schedule sees byte-identical behavior here.
     """
-    capacity = config_mod.remaining_capacity_hint(config, provider)
-    raw_reset_at = config_mod.provider_reset_at(config, provider)
+    state = reset_schedule.effective_resource_state(config, provider, now=now)
+    capacity = state["capacity"]
+    raw_reset_at = state["reset_at"]
+    source = state["source"]
+    updated_at = state["updated_at"]
+    latest_reset = state["latest_reset"]
 
     if capacity in ("unknown", "low"):
         return ResetPressure(
             provider=provider, pressure=PRESSURE_NORMAL, capacity_hint=capacity,
             reset_at=raw_reset_at, hours_until_reset=None,
             reason=f"capacity_hint={capacity} -- no spare capacity to reallocate",
+            source=source, updated_at=updated_at, latest_reset=latest_reset,
         )
     if raw_reset_at is None:
         return ResetPressure(
             provider=provider, pressure=PRESSURE_NORMAL, capacity_hint=capacity,
             reset_at=None, hours_until_reset=None, reason="reset_at not configured",
+            source=source, updated_at=updated_at, latest_reset=latest_reset,
         )
     reset_dt = _parse_reset_at(raw_reset_at)
     if reset_dt is None:
@@ -99,6 +118,7 @@ def reset_pressure(config: dict, provider: str, *, now: Optional[str] = None) ->
             provider=provider, pressure=PRESSURE_NORMAL, capacity_hint=capacity,
             reset_at=raw_reset_at, hours_until_reset=None,
             reason=f"reset_at ({raw_reset_at!r}) is not a valid ISO-8601 timestamp -- safe fallback",
+            source=source, updated_at=updated_at, latest_reset=latest_reset,
         )
     now_dt = _parse_reset_at(now) if now else datetime.now().astimezone()
     hours = (reset_dt - now_dt).total_seconds() / 3600.0
@@ -107,6 +127,7 @@ def reset_pressure(config: dict, provider: str, *, now: Optional[str] = None) ->
             provider=provider, pressure=PRESSURE_NORMAL, capacity_hint=capacity,
             reset_at=raw_reset_at, hours_until_reset=hours,
             reason="reset_at is already in the past -- safe fallback (treat as no pressure, not as maximal urgency)",
+            source=source, updated_at=updated_at, latest_reset=latest_reset,
         )
 
     rr_config = config.get("resource_rebalance", {}) or {}
@@ -118,17 +139,20 @@ def reset_pressure(config: dict, provider: str, *, now: Optional[str] = None) ->
             provider=provider, pressure=PRESSURE_HIGH, capacity_hint=capacity,
             reset_at=raw_reset_at, hours_until_reset=hours,
             reason=f"capacity_hint=high and reset in {hours:.1f}h (<= {soon_hours}h)",
+            source=source, updated_at=updated_at, latest_reset=latest_reset,
         )
     if hours <= elevated_hours and capacity in ("high", "medium"):
         return ResetPressure(
             provider=provider, pressure=PRESSURE_ELEVATED, capacity_hint=capacity,
             reset_at=raw_reset_at, hours_until_reset=hours,
             reason=f"capacity_hint={capacity} and reset in {hours:.1f}h (<= {elevated_hours}h)",
+            source=source, updated_at=updated_at, latest_reset=latest_reset,
         )
     return ResetPressure(
         provider=provider, pressure=PRESSURE_NORMAL, capacity_hint=capacity,
         reset_at=raw_reset_at, hours_until_reset=hours,
         reason=f"reset in {hours:.1f}h -- beyond both thresholds",
+        source=source, updated_at=updated_at, latest_reset=latest_reset,
     )
 
 

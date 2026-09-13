@@ -2579,6 +2579,183 @@ reset_atを過ぎた後にcapacityを推測することは一切行わない（�
 - rebalance即時反映 / LOW不変 / HIGH不変 / far reset→通常routing
 - parse_reset_time absolute/relative/garbage
 
+## v1.2 Reset Schedule Automation（2026-09-14）
+
+v1.1で解決した「毎回`.agent-flow.json`を手編集しなくてよい」を一歩進め、
+「毎週`reset_at`を再入力しなくてよい」状態にする。providerごとの
+recurring reset scheduleを一度登録すれば、以後agent-flow自身が
+現在時刻から次回resetを計算する。
+
+### 設計方針（禁止事項の確認）
+
+- **daemon/scheduler化しない**: background process、cron、systemd
+  timer、launchd、Windows Task Schedulerのいずれにも依存しない。
+  すべての計算は「そのagent-flowコマンド実行時点のnow」から
+  都度・決定論的に導出する（`reset_schedule.compute_reset_times()`）。
+  fake-clockで完全にテスト可能（`now`引数はISO-8601文字列）。
+- **capacityとscheduleは別問題**: reset時刻が分かることと、現在の
+  残量が分かることは独立。scheduleから残量%を推測することは一切
+  行わない。
+- **別state machineを増やさない**: `reset_schedule.py`はpure functionの
+  集まりで、永続stateは`.agent-flow.json`の`providers.<name>.reset_schedule`
+  のみ。既存のresource_rebalance/session gateとは別のstate machineでは
+  ない。
+
+### Schedule data model
+
+```json
+"providers": {
+  "claude": {
+    "reset_schedule": {
+      "type": "weekly",
+      "weekday": "sunday",
+      "time": "18:00",
+      "timezone": "Asia/Tokyo",
+      "after_reset_capacity_hint": "high"
+    }
+  },
+  "codex": {
+    "reset_schedule": {
+      "type": "weekly",
+      "weekday": "tuesday",
+      "time": "04:00",
+      "timezone": "Asia/Tokyo"
+    }
+  }
+}
+```
+
+`type`フィールドを先頭に置くことで、将来`daily`/`monthly`/custom
+intervalを追加してもこのモジュールの公開関数のシグネチャを
+変えずに拡張できる構造にしている（v1.2では`weekly`のみ実装）。
+
+実際のprovider reset時刻はコードへハードコードしない。すべて
+ユーザー設定。
+
+### CLI
+
+```bash
+# providerごとに独立してscheduleを登録
+agent-flow resource schedule set claude --weekday sunday --time 18:00 --timezone Asia/Tokyo --after-reset-capacity high
+agent-flow resource schedule set codex --weekday tuesday --time 04:00 --timezone Asia/Tokyo --after-reset-capacity medium
+
+# 登録済みscheduleと次回resetを確認
+agent-flow resource schedule status
+
+# scheduleを削除（手動管理へ戻る）
+agent-flow resource schedule clear claude
+```
+
+`--weekday`はargparse choicesでmonday〜sundayのみ許可。`--time`は
+`HH:MM`（24時間表記）。`--timezone`はIANA tz database名
+（`zoneinfo.ZoneInfo`で検証、不正な名前は即座に拒否）。
+`--after-reset-capacity`は既存のlow/medium/high/unknownをそのまま
+利用（別の数値capacity systemは作らない）。
+
+### next reset計算
+
+`reset_schedule.compute_reset_times(schedule, now=...)`が
+`(latest_reset, next_reset)`を返す。アルゴリズムは「今週の対象曜日・
+対象時刻の候補時刻」を1つ計算し、それが`now`より未来ならnext_reset
+（latest_resetはその7日前）、過去または現在ならlatest_reset
+（next_resetはその7日後）とするだけの単純な式で、対象曜日が今週
+まだ来ていない/今週すでに過ぎた/今日ちょうどその曜日、のすべての
+場合を同じ式で処理する。
+
+timezoneは標準ライブラリの`zoneinfo`（PEP 615、Python 3.9+、新規
+依存なし）を使用。DSTを持つtimezoneでも、`zoneinfo`は日時から
+offsetを都度再計算するため、`+ timedelta(days=7)`のような週次演算が
+DST境界をまたいでも壊れない（実測で確認済み: America/New_Yorkの
+DST切替週をまたいでoffsetが自動的に-05:00→-04:00へ切り替わることを
+確認）。
+
+### reset後capacity policy（after_reset_capacity_hint）
+
+resetが実際に起きた後のcapacityを推測することは一切しない。
+ユーザーが明示的に`after_reset_capacity_hint`を設定した場合のみ、
+resetを跨いだ後そのhintを採用する。未設定なら常にUNKNOWNへ
+安全側fallbackする。
+
+### Manual state優先順位（`reset_schedule.effective_resource_state()`）
+
+Reset-Aware Resource Rebalanceが実際に使うcapacity/reset_atは、
+以下のルールで解決される：
+
+1. scheduleが未設定 -- v1.1までと完全に同じ（手動`remaining_capacity_hint`
+   /`reset_at`をそのまま使用）。
+2. scheduleが設定済み -- `reset_at`は常にscheduleが計算した
+   next_resetを使う（毎週手入力が不要になる本質部分）。capacityは：
+   - 手動`resource_updated_at` >= schedule上のlatest_reset:
+     直近resetの**後**に人間が更新した値なので、まだ有効。
+     manual優先、`source: manual`。
+   - 手動`resource_updated_at` < latest_reset、または未設定:
+     直近resetより**前**の情報で、resetを跨いで古くなっている。
+     `after_reset_capacity_hint`があればそれを採用
+     （`source: scheduled_reset`）、なければUNKNOWNへfallback
+     （`source: None`）。
+
+次のresetを跨いだ古いmanual stateをそのまま信用しない、という
+ユーザー要求どおりの設計。
+
+### Source tracking
+
+既存`resource_source`を拡張し、`manual` / `scheduled_reset` /
+`None`（unknown）を区別する。`agent-flow resource status`・
+`agent-flow status`・`doctor`のいずれでも確認可能。
+
+### 既存staleness機構との関係
+
+v1.1の12時間staleness警告（`is_resource_state_stale`）は、
+schedule未設定のproviderに対してのみ引き続き適用される
+（後方互換、挙動変更なし）。schedule設定済みのproviderには
+この12時間警告は表示しない -- schedule自身がreset境界に対する
+鮮度判定を担うため、「毎週忘れずに更新してください」という
+nagは不要になる（これが今回の成功条件そのもの）。
+
+### Reset-Awareとの統合
+
+`resource_rebalance.reset_pressure()`は内部で
+`reset_schedule.effective_resource_state()`を呼ぶよう変更したが、
+scheduleが未設定の場合は既存のmanual読み取りとbyte-for-byte同じ
+動作をする（v1/v1.1の全32テストは無変更のままPASS）。LOW→Codex固定、
+HIGH→safety優先、MEDIUMのみrebalance、というpolicyの構造自体は
+一切変更していない。
+
+### Session gateとの優先順位
+
+active-time budget、hard deadline、FINALIZING、HUMAN_REQUIRED、
+external changeはすべて今回もreset-awareより優先される。schedule
+由来の有利な signal（resetが近くcapacity高、など）があっても、
+FINALIZING状態から新規taskを開始させることはない（test_16で確認）。
+
+### Visibility
+
+`agent-flow resource status`・`agent-flow status`・`doctor`に
+schedule / latest reset / next reset / reset in / capacity / source
+を追加表示。Dashboard改修は行っていない。
+
+### テスト
+
+23テスト追加（計611、全PASS）：
+- Claude/Codex独立weekly schedule（別曜日・別timezone）
+- next reset計算（一般ケース、reset直前、reset直後）
+- manual優先/superseded（新しい/古いmanual state）
+- after_reset_capacity_hintあり/なし
+- schedule clear（v1.1相当の挙動へ復帰）
+- 不正timezone/time/weekday/type/after_reset_capacity_hint拒否
+- provider間の完全独立性
+- resource_rebalanceがschedule由来next resetのみで動作
+- LOW/HIGH routing不変
+- FINALIZING優先順位不変（schedule由来signalでも）
+
+### Automatic Discovery調査結果（今回も対象外）
+
+v1.1と同様、Claude Code CLI / Codex CLIのいずれにも、実際のquota
+残量や正確なreset時刻を返す公式かつ安定したmachine-readableな
+取得経路はコードベース上に見当たらない。v1.2はユーザーが登録した
+schedule *時刻* から次回resetを計算するのみで、実際のquota消費量
+そのものの自動取得は引き続き範囲外。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

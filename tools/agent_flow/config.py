@@ -82,9 +82,16 @@ DEFAULT_CONFIG = {
     # "budget_hint" is a human-set signal only (LOW/MEDIUM/HIGH/UNKNOWN),
     # meant to feed a routing policy (see docs/AGENT_FLOW.md's Provider
     # Routing design note) without ever being treated as a measurement.
+    # reset_schedule (v1.2, see reset_schedule.py) is None by default --
+    # "no recurring schedule registered, manage reset_at/capacity by hand"
+    # is the normal, fully-supported starting state. When set, it is a
+    # dict like {"type": "weekly", "weekday": "sunday", "time": "18:00",
+    # "timezone": "Asia/Tokyo", "after_reset_capacity_hint": "high"} --
+    # see reset_schedule.validate_schedule() for the accepted shape. No
+    # real provider's actual reset time/day is ever hardcoded here.
     "providers": {
-        "claude": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None, "resource_updated_at": None, "resource_source": None},
-        "codex": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None, "resource_updated_at": None, "resource_source": None},
+        "claude": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None, "resource_updated_at": None, "resource_source": None, "reset_schedule": None},
+        "codex": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None, "resource_updated_at": None, "resource_source": None, "reset_schedule": None},
         "local": {"availability": "unavailable", "budget_hint": "unknown"},
     },
     # Reset-Aware Resource Rebalance v1 (see resource_rebalance.py /
@@ -478,6 +485,55 @@ def is_resource_state_stale(config: dict, provider: str, *, now: str | None = No
         now_dt = datetime.now().astimezone()
     hours = (now_dt - updated_dt).total_seconds() / 3600.0
     return hours > stale_hours
+
+
+def reset_schedule_config(config: dict, provider: str) -> dict | None:
+    """A provider's registered recurring reset schedule (v1.2, see
+    reset_schedule.py), or None if not configured -- the normal default
+    state. Never validated here (reset_schedule.validate_schedule() is
+    the single validation point, called by cli.py before this is ever
+    persisted); this accessor just returns whatever dict is present, or
+    None for anything that isn't actually a dict (defensive against a
+    hand-edited .agent-flow.json)."""
+    value = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("reset_schedule")
+    return value if isinstance(value, dict) else None
+
+
+def update_reset_schedule(repo_root: str, provider: str, schedule: dict) -> dict:
+    """Persist a provider's reset schedule into .agent-flow.json. Callers
+    (cli.py) are expected to have already validated `schedule` via
+    reset_schedule.validate_schedule() -- this function only writes."""
+    if provider not in VALID_PROVIDERS:
+        raise ValueError(f"不正なprovider: {provider!r}（{', '.join(VALID_PROVIDERS)}のいずれか）")
+
+    raw = _load_raw_config(repo_root)
+    if "providers" not in raw:
+        raw["providers"] = {}
+    if provider not in raw["providers"]:
+        raw["providers"][provider] = {}
+    raw["providers"][provider]["reset_schedule"] = schedule
+    _save_raw_config(repo_root, raw)
+    return schedule
+
+
+def clear_reset_schedule(repo_root: str, provider: str) -> None:
+    """Remove a provider's reset schedule from .agent-flow.json, reverting
+    to manual-only reset_at/capacity management. Does not touch the
+    provider's manual remaining_capacity_hint/reset_at/resource_updated_at
+    -- those are a separate lifecycle (see clear_resource_state)."""
+    if provider not in VALID_PROVIDERS:
+        raise ValueError(f"不正なprovider: {provider!r}（{', '.join(VALID_PROVIDERS)}のいずれか）")
+
+    raw = _load_raw_config(repo_root)
+    if "providers" not in raw or provider not in raw.get("providers", {}):
+        return
+    prov = raw["providers"][provider]
+    prov.pop("reset_schedule", None)
+    if not prov:
+        del raw["providers"][provider]
+    if not raw.get("providers"):
+        raw.pop("providers", None)
+    _save_raw_config(repo_root, raw)
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:

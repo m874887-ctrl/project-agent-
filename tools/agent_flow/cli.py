@@ -13,8 +13,8 @@ from typing import Optional
 from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
-    model_audit, packet, preflight, provider_fallback, resource_rebalance, routing, run_time, runstore,
-    status_sync, templates,
+    model_audit, packet, preflight, provider_fallback, reset_schedule, resource_rebalance, routing, run_time,
+    runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -909,9 +909,16 @@ def _print_resource_state(repo_root: str, config: dict) -> None:
     for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
         pressure = resource_rebalance.reset_pressure(config, provider)
         reset_note = pressure.reset_at or "(未設定)"
-        stale = config_mod.is_resource_state_stale(config, provider)
-        stale_mark = " [STALE]" if stale is True else ""
-        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} reset_pressure={pressure.pressure}{stale_mark}")
+        schedule = config_mod.reset_schedule_config(config, provider)
+        if schedule:
+            # Schedule-managed: no 12h staleness nag (see
+            # reset_schedule.effective_resource_state) -- the schedule
+            # itself accounts for freshness relative to the last reset.
+            extra = f" source={pressure.source or 'unknown'} [schedule]"
+        else:
+            stale = config_mod.is_resource_state_stale(config, provider)
+            extra = " [STALE]" if stale is True else ""
+        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} reset_pressure={pressure.pressure}{extra}")
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -3280,8 +3287,19 @@ def cmd_resource(args: argparse.Namespace) -> int:
         return _cmd_resource_set(args)
     elif subcmd == "clear":
         return _cmd_resource_clear(args)
+    elif subcmd == "schedule":
+        schedule_cmd = getattr(args, "schedule_cmd", None)
+        if schedule_cmd == "set":
+            return _cmd_resource_schedule_set(args)
+        elif schedule_cmd == "status":
+            return _cmd_resource_schedule_status(args)
+        elif schedule_cmd == "clear":
+            return _cmd_resource_schedule_clear(args)
+        else:
+            _print("サブコマンドを指定してください: schedule set, schedule status, schedule clear")
+            return 1
     else:
-        _print("サブコマンドを指定してください: status, set, clear")
+        _print("サブコマンドを指定してください: status, set, clear, schedule")
         return 1
 
 
@@ -3291,14 +3309,7 @@ def _cmd_resource_status(args: argparse.Namespace) -> int:
     _print("RESOURCE STATE")
     for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
         pressure = resource_rebalance.reset_pressure(config, provider)
-        updated_at = config_mod.provider_resource_updated_at(config, provider)
-        source = config_mod.provider_resource_source(config, provider)
-        stale = config_mod.is_resource_state_stale(config, provider)
-        stale_mark = ""
-        if stale is True:
-            stale_mark = " [STALE]"
-        elif stale is None and pressure.capacity_hint != "unknown":
-            stale_mark = " [updated_at未記録]"
+        schedule = config_mod.reset_schedule_config(config, provider)
         reset_display = pressure.reset_at or "未設定"
         if pressure.hours_until_reset is not None and pressure.hours_until_reset > 0:
             h = int(pressure.hours_until_reset)
@@ -3307,11 +3318,24 @@ def _cmd_resource_status(args: argparse.Namespace) -> int:
         elif pressure.hours_until_reset is not None and pressure.hours_until_reset <= 0:
             reset_display += " (期限切れ)"
         _print(f"\n  {provider.upper()}")
+        if schedule:
+            _print(f"    schedule     : weekly {schedule.get('weekday')} {schedule.get('time')} {schedule.get('timezone')}")
+            _print(f"    latest reset : {pressure.latest_reset or '未計算'}")
         _print(f"    capacity     : {pressure.capacity_hint}")
-        _print(f"    reset        : {reset_display}")
+        _print(f"    reset (next) : {reset_display}")
         _print(f"    pressure     : {pressure.pressure}")
-        _print(f"    source       : {source or '未設定'}")
-        _print(f"    updated      : {updated_at or '未設定'}{stale_mark}")
+        _print(f"    source       : {pressure.source or '未設定'}")
+        if schedule:
+            _print(f"    updated      : {pressure.updated_at or '未設定'}")
+        else:
+            updated_at = config_mod.provider_resource_updated_at(config, provider)
+            stale = config_mod.is_resource_state_stale(config, provider)
+            stale_mark = ""
+            if stale is True:
+                stale_mark = " [STALE]"
+            elif stale is None and pressure.capacity_hint != "unknown":
+                stale_mark = " [updated_at未記録]"
+            _print(f"    updated      : {updated_at or '未設定'}{stale_mark}")
     _print("")
     return 0
 
@@ -3377,6 +3401,93 @@ def _cmd_resource_clear(args: argparse.Namespace) -> int:
         return 1
 
     _print(f"{provider} resource state をクリアしました。")
+    return 0
+
+
+def _cmd_resource_schedule_set(args: argparse.Namespace) -> int:
+    """v1.2: register a provider's recurring weekly reset schedule once,
+    so `agent-flow resource set --reset-in ...` no longer needs to be
+    re-run every week (see reset_schedule.py's module docstring). This
+    only ever writes a schedule -- the provider's manual
+    remaining_capacity_hint is untouched and still overrides it until
+    the next scheduled reset actually passes (see
+    reset_schedule.effective_resource_state)."""
+    repo_root = find_repo_root()
+    provider = args.provider
+    schedule = {
+        "type": "weekly",
+        "weekday": args.weekday.lower(),
+        "time": args.time,
+        "timezone": args.timezone,
+    }
+    if getattr(args, "after_reset_capacity", None):
+        schedule["after_reset_capacity_hint"] = args.after_reset_capacity
+
+    try:
+        reset_schedule.validate_schedule(schedule)
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+
+    config_mod.update_reset_schedule(repo_root, provider, schedule)
+
+    _print(f"{provider} reset scheduleを登録しました:")
+    _print(f"  type    : weekly")
+    _print(f"  weekday : {schedule['weekday']}")
+    _print(f"  time    : {schedule['time']}")
+    _print(f"  timezone: {schedule['timezone']}")
+    _print(f"  after_reset_capacity_hint: {schedule.get('after_reset_capacity_hint') or '(未設定 -- reset後はUNKNOWNとして扱う)'}")
+
+    latest, next_ = reset_schedule.compute_reset_times(schedule)
+    _print(f"  latest reset: {latest.strftime(reset_schedule.ISO_FMT)}")
+    _print(f"  next reset  : {next_.strftime(reset_schedule.ISO_FMT)}")
+    _print("以後、毎週このscheduleから自動的にnext resetが計算されます（手動でreset_atを再入力する必要はありません）。")
+    return 0
+
+
+def _cmd_resource_schedule_status(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    _print("RESET SCHEDULE")
+    for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
+        schedule = config_mod.reset_schedule_config(config, provider)
+        _print(f"\n  {provider.upper()}")
+        if not schedule:
+            _print("    (未設定 -- agent-flow resource set --reset-at/--reset-in で手動管理中)")
+            continue
+        _print(f"    type        : {schedule.get('type')}")
+        _print(f"    weekday     : {schedule.get('weekday')}")
+        _print(f"    time        : {schedule.get('time')}")
+        _print(f"    timezone    : {schedule.get('timezone')}")
+        _print(f"    after_reset_capacity_hint: {schedule.get('after_reset_capacity_hint') or '(未設定 -- reset後はUNKNOWN)'}")
+        try:
+            latest, next_ = reset_schedule.compute_reset_times(schedule)
+        except ValueError as exc:
+            _print(f"    ⚠ schedule計算エラー: {exc}")
+            continue
+        now_dt = reset_schedule.parse_now(None)
+        reset_in_h = (next_ - now_dt).total_seconds() / 3600.0
+        h = int(reset_in_h)
+        m = int((reset_in_h - h) * 60)
+        _print(f"    latest reset: {latest.strftime(reset_schedule.ISO_FMT)}")
+        _print(f"    next reset  : {next_.strftime(reset_schedule.ISO_FMT)} (残り{h}h{m:02d}m)")
+        state = reset_schedule.effective_resource_state(config, provider)
+        _print(f"    現在のcapacity: {state['capacity']} (source: {state['source'] or '未設定'})")
+    _print("")
+    return 0
+
+
+def _cmd_resource_schedule_clear(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    provider = args.provider
+
+    try:
+        config_mod.clear_reset_schedule(repo_root, provider)
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+
+    _print(f"{provider} reset scheduleをクリアしました（手動管理に戻ります）。")
     return 0
 
 
@@ -3756,6 +3867,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_res_clear = resource_sub.add_parser("clear", help="providerのresource stateをクリアする")
     p_res_clear.add_argument("provider", choices=list(config_mod.VALID_PROVIDERS), help="対象provider")
     p_res_clear.set_defaults(func=cmd_resource)
+
+    p_res_schedule = resource_sub.add_parser(
+        "schedule",
+        help="providerの週次reset scheduleを登録する（v1.2。一度登録すればreset_atの毎週手入力が不要になる）",
+    )
+    schedule_sub = p_res_schedule.add_subparsers(dest="schedule_cmd", required=True)
+    p_sched_set = schedule_sub.add_parser("set", help="providerの週次reset scheduleを登録・更新する")
+    p_sched_set.add_argument("provider", choices=list(config_mod.VALID_PROVIDERS), help="対象provider")
+    p_sched_set.add_argument(
+        "--weekday", required=True, choices=list(reset_schedule.WEEKDAY_NAMES),
+        help="reset曜日（例: sunday）",
+    )
+    p_sched_set.add_argument("--time", required=True, help="reset時刻（HH:MM、24時間表記、例: 18:00）")
+    p_sched_set.add_argument("--timezone", required=True, help="IANA tz database名（例: Asia/Tokyo）")
+    p_sched_set.add_argument(
+        "--after-reset-capacity", choices=list(config_mod.VALID_CAPACITY_HINTS), default=None,
+        help="reset直後のcapacityとして扱う値（未指定ならreset後はUNKNOWNのまま、推測しない）",
+    )
+    p_sched_set.set_defaults(func=cmd_resource)
+    schedule_sub.add_parser("status", help="登録済みのreset scheduleと次回resetを表示する").set_defaults(func=cmd_resource)
+    p_sched_clear = schedule_sub.add_parser("clear", help="providerのreset scheduleを削除する（手動管理に戻る）")
+    p_sched_clear.add_argument("provider", choices=list(config_mod.VALID_PROVIDERS), help="対象provider")
+    p_sched_clear.set_defaults(func=cmd_resource)
 
     sub.add_parser("lock-status", help="ロック状態を表示").set_defaults(func=cmd_lock_status)
     p_unlock = sub.add_parser("unlock", help="ロックを解除")
