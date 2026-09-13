@@ -2319,6 +2319,211 @@ LOW risk task（`divide()`を1関数追加、ゼロ除算のValueError処理含�
   run作成なしに単独実行するケースはgate対象外のまま
   （設計上、意図的——進行中のrunを妨げないため）。
 
+## v1 Reset-Aware Resource Rebalance（2026-09-14）
+
+### 目的
+
+Claude/Codexどちらかのquota windowがまもなくresetし、そこに未使用の
+余力（capacity）が残っている一方、もう片方のproviderが相対的に
+逼迫している場合、その失効間近のcapacityをMEDIUM risk taskへ
+再配分し、単に無駄に失効させない。**token消費量の最大化が目的ではない**
+——「余っているから使う」ではなく「resetで失効する前に、既存の
+安全なroutingが選ばなかった方のproviderへ寄せる」ことだけを行う。
+
+新しいjob queue／backlog scheduler／自律的planning loopは作っていない。
+既存の`cmd_new()`起点のsession-gate構造（v0.13）と、`routing.py`の
+`select_executor()`が呼ばれる2箇所（`_resolve_run_mode`と
+`_run_fast_path`）にそのまま接続しただけ。
+
+### 資源状態モデル（`config.py`）
+
+`providers.<claude|codex>`に既存の`quota`/`budget_hint`と並べて
+2つのフィールドを追加：
+
+- `remaining_capacity_hint`: `"low"|"medium"|"high"|"unknown"`
+  （既定`"unknown"`）。**人間が設定する値のみ**——推測や自動計測は
+  一切行わない。`budget_hint`とは別契約の値であり、意図的に混在させて
+  いない（`budget_hint`は既存routing判断用、これは今回のreset判定専用）。
+- `reset_at`: ISO-8601文字列またはNone（既定None）。ここではparse/
+  validationを一切行わない——それは`resource_rebalance.reset_pressure()`
+  の責務（不正値は常に安全側=NORMALへfallback）。
+
+新設`resource_rebalance`セクションに2つの閾値（時間, 既定値）：
+`reset_soon_hours=6.0`、`reset_elevated_hours=24.0`。
+
+### Reset pressure判定（`resource_rebalance.reset_pressure()`）
+
+決定論的にNORMAL/ELEVATED/HIGHの3段階を返す。安全側fallbackの原則：
+
+- `remaining_capacity_hint`が`"unknown"`または`"low"`
+  → 常にNORMAL（再配分すべき余力なしと判断、絶対に「余っている」とは
+  みなさない）。
+- `reset_at`が未設定・parse不能・すでに過去
+  → 常にNORMAL（不正/古いreset_atを「resetが差し迫っている」という
+  緊急性の根拠には絶対にしない）。
+- `capacity_hint="high"` かつ reset まで `reset_soon_hours`以内
+  → HIGH。
+- `capacity_hint`が`"high"`または`"medium"` かつ reset まで
+  `reset_elevated_hours`以内 → ELEVATED。
+- それ以外 → NORMAL。
+
+ELEVATEDは**v1では記録のみ**（`status`/`doctor`で可視化）で、
+routingには一切影響しない。実際にrerouteを起こすのはHIGHのみ
+——閾値を1段だけにすることで、決定論的かつ説明可能な単純な policy
+のまま維持する（brief指定の「巨大なoptimization engineにしない」を
+優先）。
+
+### Rebalance適用範囲（`resource_rebalance.rebalance()`）
+
+- **LOW riskには一切適用しない**。LOW risk taskは`routing.py`
+  v0.11の「Claude calls = 0」acceptance criterionにより既に常時
+  Codexへ確定しているため、そもそも再配分すべき対象ではない
+  ——ここへreset pressureを絡めると、既存の重要な不変条件を再び
+  開けてしまうことになるため、意図的にスコープ外とした（発案時の
+  設計判断であり、brief内の3つの実例が全てLOW以外だったことからも
+  一致する）。
+- **HIGH riskには一切適用しない**。安全性最優先のため、両providerが
+  どれだけ余っていても、HIGH riskは常にClaude固定のまま
+  （`routing.py`のHIGH判定自体を変更していない）。
+- **MEDIUM riskのみ**が対象。`routing.select_executor()`が通常
+  選んだprovider（`normal_provider`）とは**別の**providerの
+  reset pressureがHIGHのときだけ、そちらへreroute
+  （`selected_provider`）する。両方が同時にHIGHでも、判定は常に
+  「normal以外の方を見る」という1本のルールなので非対称にならず
+  決定論的。
+
+### 呼び出し経路
+
+`cli._resolve_provider_with_rebalance(risk, config)`という1つの
+共有helperを新設し、`_resolve_run_mode()`（fast/baseline判定）と
+`_run_fast_path()`（実際のprovider選択）の両方がこれを経由する
+——2箇所が別々に判断してmode選択と実際の実行providerが
+食い違う、という事態を防ぐ。`routing.select_executor()`自体は
+一切変更していない（rebalanceはその結果を包む層として追加）。
+
+### 決定metadata
+
+`runstore.update_metadata()`に以下を追加記録（fast pathの
+provider選択時のみ、既存の`selected_provider`/`risk_level`/
+`budget_hint_claude`/`budget_hint_codex`と並べて）：
+
+`normal_provider`（rebalance前の通常routing結果）、
+`rebalance_applied`（bool）、`rebalance_reason`、
+`reset_pressure`（claude/codexそれぞれのpressure/capacity_hint/
+reset_at/reasonを含む辞書）、`provider_capacity_hint`
+（実際に選ばれたproviderのcapacity_hint）。
+
+### Safety override（変更していないもの）
+
+以下は今回一切変更していない・rebalanceが一切介入できない：
+
+- HIGH risk判定そのもの（常にClaude）。
+- `HUMAN_REQUIRED`判定（`meta["executor"]`/`halted_human_required`
+  が唯一の権威、v0.7以来不変）。
+- 外部変更検出（`EXTERNAL_CHANGE_DETECTED`）。
+- active-time budget / finalization / hard-deadline gate
+  （`cli._check_session_gate()`、v0.13）——rebalanceは
+  `_resolve_run_mode`/`_run_fast_path`という、session gateを
+  通過した**後**の地点でのみ呼ばれるため、構造上gateをbypassしようが
+  ない（テストで確認済み、後述）。
+
+### `status`/`doctor`への最小限の可視化
+
+Dashboard改修は行っていない。`agent-flow status`と`agent-flow doctor`
+の両方に、共有関数（`cli._print_resource_state()` /
+`doctor.check_resource_state()`）で以下を追加表示：
+
+- session state（RUNNING/PAUSED/FINALIZING等）、残りactive budget、
+  hard_deadline_at（v0.13から存在、統合表示）。
+- 各providerの`capacity_hint`/`reset_at`/`reset_pressure`。
+- （`status`のみ）直近runのrebalance決定
+  （適用有無、`normal_provider → selected_provider`、reason）。
+
+### テスト（`tools/tests/test_resource_rebalance.py`、fake-clock only）
+
+1. reset far away → NORMAL pressure、routing不変。
+2. Codex余力+reset間近 → MEDIUM taskがCodexへreroute。
+3. Claude余力+reset間近 → MEDIUM taskがClaudeへreroute。
+4. HIGH risk → 両provider余っていても再配分されない。
+5. `capacity_hint=unknown` → reset_atがどれだけ近くてもNORMALのまま
+   （余力ありとは絶対にみなさない）。
+6. FINALIZING中は、reset的には有利な条件が揃っていても新task開始を
+   拒否したまま（session gateの優先順位確認）。
+7. hard deadline到達も同様に優先される。
+8. 両provider同時に余力+reset間近 → 常に「normal以外」を見るルールで
+   決定論的に解決される（同一入力で再実行しても同じ結果）。
+9. `reset_at`が過去／parse不能 → 安全側NORMALへfallback。
+
+（LOW riskが一切rebalanceされないことの確認、ELEVATEDだけでは
+rerouteされないことの確認を含め、計13 test。）
+
+### 実開発計測（disposable dummy repoでdogfood）
+
+前回・前々回と同じ方式：編集中の`tools/`を直接実行せず、
+disposableなdummy repoへコピーして実行。
+
+2パターンを実測。いずれも`subtract()`関数1個+unittest1個という
+同一のMEDIUM risk taskで、config内のbudget_hint/remaining_capacity_hint
+だけを変えて実行した。
+
+**パターン1: rebalance不適用（normal routingと一致するケース）**
+
+`budget_hint`は両方unknown（既定MEDIUM policyは常にcodex）、
+Codexの`remaining_capacity_hint=high`+`reset_at`を約2時間後に設定。
+normalの選択が既にcodexのため、rebalanceが見る「normal以外」=claude
+はcapacity_hint=unknownでNORMAL pressureのまま、再配分は発生しない
+（設計どおり）。
+
+| | 値 |
+|---|---|
+| `normal_provider` | codex |
+| `rebalance_applied` | false |
+| 実行executor | CODEX |
+| tests | PASS（2/2） |
+
+**パターン2: rebalance適用（実際に再配分が発生するケース）**
+
+`budget_hint`をclaude=medium/codex=lowに設定——既存policy
+（`routing.py`）だけならMEDIUM taskはClaudeへ通常routingされる状況を
+意図的に作った上で、Codexの`remaining_capacity_hint=high`+
+`reset_at`を約1.9時間後に設定。実際にCodexへreroute**された**：
+
+| | 値 |
+|---|---|
+| `budget_hint_claude` / `budget_hint_codex` | medium / low |
+| `normal_provider`（rebalance前） | claude |
+| `selected_provider`（rebalance後、実行executor） | **codex** |
+| `rebalance_applied` | **true** |
+| `rebalance_reason` | `CODEX_CAPACITY_HIGH_RESET_SOON (capacity_hint=high and reset in 1.9h (<= 6.0h))` |
+| `reset_pressure.codex` | HIGH |
+| `reset_pressure.claude` | NORMAL（capacity_hint=unknown） |
+| Claude calls | 0 |
+| Codex calls | 1 |
+| Codex input_tokens | 125,256 |
+| Codex cached_input_tokens | 101,632 |
+| Codex output_tokens(+reasoning) | 1,378+156 |
+| elapsed（codex exec） | 35.3秒 |
+| tests | PASS（2/2、実際に`python3 test_app.py`を実行して確認） |
+
+（付記：この計測を行ったホスト環境では、codex-cliのglobal既定
+model（`gpt-6-astra`）がインストール済みCLIバージョン0.147.0では
+サポートされておらず単体で400エラーになる、という
+agent-flowとは無関係のホスト側の環境不整合を発見した。これは
+`cli.py`のCODEX実行が`model=None`（codex-cli自身の既定を使う、
+v0.11の既存の意図的な設計）である限り再現するため、計測用の
+disposable copyでのみ一時的に動作確認済みの`gpt-5.5`を明示指定
+して回避した。実リポジトリの`tools/`・.codex/config.tomlは
+一切変更していない。次のbottleneckの1つとしても後述する。）
+
+`outer_claude_session_usage: UNKNOWN`（本開発session自身のtoken/
+cost取得手段は引き続き存在しない）。
+
+### 今回やらなかったこと
+
+自律的backlog scheduler、Conversational Task Intake、Local LLM
+接続、Dashboard改修、speed mode、学習型adaptive routing、
+Vector DB/embeddings、HEX FRONT本体——指示どおり一切着手していない。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

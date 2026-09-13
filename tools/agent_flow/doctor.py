@@ -33,7 +33,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import config as config_mod, runtime_adapter
+from . import config as config_mod, resource_rebalance, run_time, runstore, runtime_adapter
 
 UNKNOWN = "unknown"
 CHECK_TIMEOUT_SECONDS = 3.0
@@ -186,6 +186,36 @@ def check_configured_commands(config: dict) -> list:
     return results
 
 
+def check_resource_state(repo_root: str, config: dict) -> list:
+    """v1 Reset-Aware Resource Rebalance: minimal read-only visibility,
+    shared with `status` (see cli._print_resource_state) -- reports
+    configured capacity_hint/reset_at and the derived reset pressure per
+    provider, plus session-level active-time state if a long-run session
+    is in progress. `found=True` here means "informational, nothing
+    missing" -- these checks never fail doctor, they only report state."""
+    results = []
+    for provider in ("claude", "codex"):
+        pressure = resource_rebalance.reset_pressure(config, provider)
+        results.append(CheckResult(
+            category="resource", name=f"provider.{provider}", found=True,
+            detail=f"capacity_hint={pressure.capacity_hint} reset_pressure={pressure.pressure}",
+            notes=[f"reset_at: {pressure.reset_at or '未設定'}", pressure.reason],
+        ))
+    session_raw = runstore.load_session_time_control(repo_root)
+    if session_raw:
+        rt = run_time.RunTimeState.from_dict(session_raw)
+        remaining = rt.remaining_active_budget_seconds_after_reserve()
+        detail = rt.state
+        if remaining is not None:
+            detail += f" (残りactive budget 約{round(remaining / 60)}分)"
+        if rt.hard_deadline_at:
+            detail += f" hard_deadline_at={rt.hard_deadline_at}"
+        results.append(CheckResult(category="resource", name="session state", found=True, detail=detail))
+    else:
+        results.append(CheckResult(category="resource", name="session state", found=True, detail="未開始（unbounded）"))
+    return results
+
+
 def run_doctor(repo_root: str, *, git_error: Optional[str] = None) -> DoctorReport:
     """`repo_root` is the directory doctor should treat as the project
     root for config/commands checks. `git_error` (from the caller's own
@@ -238,6 +268,7 @@ def run_doctor(repo_root: str, *, git_error: Optional[str] = None) -> DoctorRepo
     checks.extend(check_local_runtime(config))
     checks.append(probe_gpu_reference_info())
     checks.extend(check_configured_commands(config))
+    checks.extend(check_resource_state(repo_root, config))
     return DoctorReport(checks=checks)
 
 

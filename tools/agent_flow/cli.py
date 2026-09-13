@@ -13,7 +13,8 @@ from typing import Optional
 from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
-    model_audit, packet, preflight, provider_fallback, routing, run_time, runstore, status_sync, templates,
+    model_audit, packet, preflight, provider_fallback, resource_rebalance, routing, run_time, runstore,
+    status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -890,8 +891,30 @@ def _run_tests_with_drift_guard(
 # status
 # ---------------------------------------------------------------------------
 
+def _print_resource_state(repo_root: str, config: dict) -> None:
+    """v1 Reset-Aware Resource Rebalance: minimal shared visibility block
+    for `status`/`doctor` (see resource_rebalance.py) -- no Dashboard
+    changes. Session-level time control plus each provider's configured
+    capacity_hint/reset_at and the reset pressure derived from them."""
+    session_raw = runstore.load_session_time_control(repo_root)
+    if session_raw:
+        session_rt = run_time.RunTimeState.from_dict(session_raw)
+        remaining = session_rt.remaining_active_budget_seconds_after_reserve()
+        remaining_note = f" / 残りactive budget: 約{round(remaining / 60)}分" if remaining is not None else ""
+        deadline_note = f" / hard_deadline_at: {session_rt.hard_deadline_at}" if session_rt.hard_deadline_at else ""
+        _print(f"session state : {session_rt.state}{remaining_note}{deadline_note}")
+    else:
+        _print("session state : (未開始、unbounded)")
+
+    for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
+        pressure = resource_rebalance.reset_pressure(config, provider)
+        reset_note = pressure.reset_at or "(未設定)"
+        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} reset_pressure={pressure.pressure}")
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     repo_root = find_repo_root()
+    config = _load_config(repo_root)
     branch = gitutil.branch(repo_root)
     head = gitutil.head(repo_root)
     status_short = gitutil.status_short(repo_root)
@@ -906,6 +929,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     _print(f"claude CLI: {'あり' if claude_adapter.is_available() else 'なし'}")
     _print(f"codex CLI : {'あり' if codex_adapter.is_available() else 'なし'}")
     _print(f"clipboard : read={clipboard.available_read_backend() or 'なし'} write={clipboard.available_write_backend() or 'なし'}")
+    _print_resource_state(repo_root, config)
     if current:
         try:
             meta = runstore.load_metadata(repo_root, current)
@@ -933,6 +957,13 @@ def cmd_status(args: argparse.Namespace) -> int:
                     _print(f"    pause理由   : {rt.pause_reason}")
                     _print(f"    paused_at   : {rt.paused_at}")
                     _print(f"    provider状態: {rt.pause_provider_state}")
+            if "rebalance_applied" in meta:
+                normal_provider = meta.get("normal_provider")
+                selected_provider = meta.get("selected_provider")
+                if meta.get("rebalance_applied"):
+                    _print(f"  resource rebalance: 適用 ({normal_provider} → {selected_provider}) -- {meta.get('rebalance_reason')}")
+                else:
+                    _print(f"  resource rebalance: 未適用 (通常routing通り: {normal_provider}) -- {meta.get('rebalance_reason')}")
             _print(f"  baseline履歴    : {meta.get('current_baseline_index', 0)}件 ({', '.join(runstore.list_baseline_snapshots(repo_root, current)) or 'なし'})")
             review = runstore.read_run_file(repo_root, current, "chatgpt_review_packet.md")
             _print(f"  review packet : {'あり (' + _run_dir_rel(current) + '/chatgpt_review_packet.md)' if review else 'なし'}")
@@ -2453,6 +2484,23 @@ SESSION_DEADLINE_EXIT_CODE = 11
 SESSION_FINALIZING_EXIT_CODE = 12
 
 
+def _resolve_provider_with_rebalance(risk: str, config: dict):
+    """v1 Reset-Aware Resource Rebalance: the single place both mode
+    selection (_resolve_run_mode) and provider selection (_run_fast_path)
+    go through, so they always agree on the same effective provider.
+
+    Wraps routing.select_executor() -- unchanged, still the "normal"
+    decision -- with resource_rebalance.rebalance(), which only ever
+    overrides it for MEDIUM risk when the normally-chosen provider's
+    alternate has HIGH reset pressure (see resource_rebalance.py for why
+    LOW/HIGH risk are never touched). Returns (decision, rebalance_result);
+    the effective provider to use is rebalance_result.selected_provider.
+    """
+    decision = routing.select_executor(risk, config)
+    rebalance_result = resource_rebalance.rebalance(decision, config)
+    return decision, rebalance_result
+
+
 def _resolve_run_mode(repo_root: str, run_id: str, args: argparse.Namespace, config: dict) -> str:
     """Decide between "fast", "baseline" and "high_gate".
 
@@ -2487,8 +2535,8 @@ def _resolve_run_mode(repo_root: str, run_id: str, args: argparse.Namespace, con
     # says claude for this MEDIUM request, mode stays "baseline" (the
     # existing Claude planner + implement + QA pipeline, unchanged).
     if risk == preflight.RISK_MEDIUM and setting in ("auto", "force"):
-        decision = routing.select_executor(risk, config)
-        if decision.provider == routing.PROVIDER_CODEX:
+        _decision, rebalance_result = _resolve_provider_with_rebalance(risk, config)
+        if rebalance_result.selected_provider == routing.PROVIDER_CODEX:
             return "fast"
     return "baseline"
 
@@ -2522,7 +2570,7 @@ def _run_fast_path(
             reason=f"preflight_reevaluated_{pf.risk}",
         )
 
-    decision = routing.select_executor(pf.risk, config)
+    decision, rebalance_result = _resolve_provider_with_rebalance(pf.risk, config)
     # An explicit --claude-only/--claude/--no-codex always wins over the
     # routing policy -- a human (or an orchestrating agent) asking for
     # Claude by name is a narrowing of automation, which existing flags
@@ -2530,7 +2578,7 @@ def _run_fast_path(
     # docstring: "a flag may narrow what runs automatically; it may never
     # widen it").
     forced_claude = bool(getattr(args, "claude_only", False) or getattr(args, "claude", False) or getattr(args, "no_codex", False))
-    provider = routing.PROVIDER_CLAUDE if forced_claude else decision.provider
+    provider = routing.PROVIDER_CLAUDE if forced_claude else rebalance_result.selected_provider
 
     if pf.risk == preflight.RISK_MEDIUM and provider != routing.PROVIDER_CODEX:
         return _fast_fallback_to_baseline(
@@ -2538,13 +2586,29 @@ def _run_fast_path(
             reason=f"preflight_reevaluated_{pf.risk}_routed_to_{provider}",
         )
 
+    if forced_claude:
+        selection_reason = "CLI override (--claude-only/--claude/--no-codex)"
+    elif rebalance_result.applied:
+        selection_reason = rebalance_result.reason
+    else:
+        selection_reason = decision.reason
+
     runstore.update_metadata(
         repo_root, run_id, mode="fast", executor=provider.upper(),
         executor_matched_via="static_preflight_routing" if not forced_claude else "static_preflight_routing_forced_claude",
         fast_path=True, fast_path_fallback=False,
-        selected_provider=provider, selection_reason=decision.reason if not forced_claude else "CLI override (--claude-only/--claude/--no-codex)",
+        selected_provider=provider, selection_reason=selection_reason,
         risk_level=pf.risk,
         budget_hint_claude=decision.claude_budget_hint, budget_hint_codex=decision.codex_budget_hint,
+        # v1 Reset-Aware Resource Rebalance decision trail (see
+        # resource_rebalance.py). normal_provider is what routing.py alone
+        # would have picked; selected_provider above is what actually ran
+        # (which also reflects a forced-claude override, if any).
+        normal_provider=rebalance_result.normal_provider,
+        rebalance_applied=rebalance_result.applied,
+        rebalance_reason=rebalance_result.reason,
+        reset_pressure={k: v.to_dict() for k, v in rebalance_result.pressures.items()},
+        provider_capacity_hint=rebalance_result.pressures[rebalance_result.selected_provider].capacity_hint,
     )
     runstore.mark_step(repo_root, run_id, "plan", "skipped_fast_path")
     _print(f"preflight: {pf.risk} → routed path（planner/QAを省略、executor={provider.upper()}）。詳細: {run_dir_rel}/preflight.md")

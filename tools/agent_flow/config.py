@@ -83,9 +83,23 @@ DEFAULT_CONFIG = {
     # meant to feed a routing policy (see docs/AGENT_FLOW.md's Provider
     # Routing design note) without ever being treated as a measurement.
     "providers": {
-        "claude": {"quota": "unknown", "budget_hint": "unknown"},
-        "codex": {"quota": "unknown", "budget_hint": "unknown"},
+        "claude": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None},
+        "codex": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None},
         "local": {"availability": "unavailable", "budget_hint": "unknown"},
+    },
+    # Reset-Aware Resource Rebalance v1 (see resource_rebalance.py /
+    # docs/AGENT_FLOW.md's v1 section). remaining_capacity_hint/reset_at
+    # above are, like budget_hint, human-set signals only -- no CLI here
+    # exposes a real remaining-quota API, so these are never computed or
+    # guessed. Thresholds are deliberately simple (two numbers, not a
+    # learned model): reset_soon_hours is the "about to expire, spend it"
+    # boundary (-> HIGH reset pressure when capacity is also "high"),
+    # reset_elevated_hours is the wider "worth watching" boundary (->
+    # ELEVATED, informational only in v1 -- see reset_pressure()'s
+    # docstring for why ELEVATED never changes routing on its own).
+    "resource_rebalance": {
+        "reset_soon_hours": 6.0,
+        "reset_elevated_hours": 24.0,
     },
     # Sustained Throughput Benchmark (v0.7, see docs/AGENT_FLOW.md). Model
     # names here are opaque strings this project never validates or
@@ -289,6 +303,27 @@ def budget_hint(config: dict, provider: str) -> str:
     hint = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("budget_hint", "unknown")
     hint = str(hint).lower() if hint else "unknown"
     return hint if hint in VALID_BUDGET_HINTS else "unknown"
+
+
+def remaining_capacity_hint(config: dict, provider: str) -> str:
+    """Same discipline as budget_hint(), for a separate question: not
+    "how constrained is this provider overall" but "how much of its
+    currently-available window is left, specifically for Reset-Aware
+    Resource Rebalance's use (see resource_rebalance.py)." Human-set
+    only; an invalid/missing value is always "unknown", never guessed."""
+    hint = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("remaining_capacity_hint", "unknown")
+    hint = str(hint).lower() if hint else "unknown"
+    return hint if hint in VALID_BUDGET_HINTS else "unknown"
+
+
+def provider_reset_at(config: dict, provider: str) -> Optional[str]:
+    """ISO-8601 timestamp (with offset) a human recorded as this
+    provider's next quota reset, or None if unset. Never validated or
+    parsed here -- resource_rebalance.reset_pressure() is responsible for
+    treating an unparseable or already-past value as "no pressure" (a
+    safe fallback), not this accessor."""
+    value = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("reset_at")
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:
