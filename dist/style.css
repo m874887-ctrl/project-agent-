@@ -19,3 +19,14 @@ body.spectator-active main{grid-template-columns:1fr}
 body.spectator-active .range-controls,body.spectator-active .overlay-key,body.spectator-active #hoverinfo{display:none}
 [data-current-unit].spectator-actor circle{stroke:#ffd76a;stroke-width:4}
 [data-spectator-highlight]{pointer-events:none}
+
+/* Timeline widget (#queue): current/next-several units with absolute time
+   shown once via #time and each entry's own relative offset. */
+#queue{display:flex;flex-direction:column;gap:3px;overflow:auto;max-height:120px}
+.tl-entry{display:flex;align-items:center;gap:8px;text-align:left;font-size:12px;padding:5px 8px;background:#1e2b23;border-color:#374a3d}
+.tl-entry .tl-mark{width:1em;color:#ffd76a;font-size:11px}
+.tl-entry .tl-label{flex:1}
+.tl-entry .tl-time{color:#9eb09f;font-variant-numeric:tabular-nums}
+.tl-entry.tl-now{background:#3c5140;border-color:#a7d39d}
+.tl-entry.tl-now .tl-time{color:#eef7e6}
+.tl-entry.tl-highlight{outline:2px solid #6fb3ff;outline-offset:-2px}

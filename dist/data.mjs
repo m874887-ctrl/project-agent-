@@ -17,3 +17,7 @@ U.truckArmed={...U.truck,name:'武装補給車',symbol:'LA',weapon:'rifle',move:
 U.truckArmored={...U.truck,name:'装甲補給車',symbol:'LT',armor:[35,20,12],move:3,capacity:18};
 
 W.lightAT={name:'軽対戦車装備',range:2,accuracy:.68,damage:28,penetration:45};
+
+// 観戦・表示専用の兵科略称（内部typeキー・IDとは無関係）。実際にU/コード上に
+// 存在する兵科のみを対象とし、存在しない兵科（迫撃砲など）は追加しない。
+export const SHORT={infantry:'歩',assault:'突',scout:'偵',sniper:'狙',engineer:'工',medic:'衛',radio:'通',hunter:'猟',tank:'戦',artillery:'砲',truck:'補',truckArmed:'武',truckArmored:'装',command:'指',hmg:'重',bike:'単'};

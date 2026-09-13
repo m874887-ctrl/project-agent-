@@ -97,12 +97,27 @@ export class Game{
  // re-deciding or duplicating this logic.
  const contacts=Object.values(u.intel).filter(m=>m.level>=2).sort((a,b)=>dist(u,a)-dist(u,b));const target=contacts[0];
  const run=(cmd,params={})=>({unit:u.id,cmd,params,cost:this.act(u.id,cmd,params)});
+ // Congestion/overcommit shaping: reads only this side's own units (always
+ // public to their own side, like this.bases/path() already assume) and
+ // each ally's own already-shared .intel -- never the enemy's hidden state.
+ // Goal is to spread units out and avoid every unit converging on the same
+ // hex/target, not to add a hard cap on attackers.
+ const allies=this.live(u.side).filter(v=>v.id!==u.id);
+ const attackersOn=m=>allies.filter(v=>{const w=W[U[v.type].weapon];return w&&v.intel[m.id]?.current&&v.intel[m.id].level>=2&&dist(v,v.intel[m.id])<=w.range}).length;
+ const congestion=hex=>allies.filter(v=>dist(v,hex)<=1).length;
  try{
   if(U[u.type].infantry&&this.bases.some(b=>key(b)===key(u)&&b.side!==u.side)&&!contacts.some(v=>v.current&&dist(v,u)<=1))return run('capture');
   if(U[u.type].fixed&&u.state==='transport')return run('deploy');
   if(target&&target.current&&U[u.type].weapon&&dist(u,target)<=W[U[u.type].weapon].range&&u.pp.fire)return run('fire',target);
-  const objective=target||this.bases.find(b=>b.side!==u.side);
-  if(objective&&!U[u.type].fixed){const choices=Object.values(this.path(u).paths).filter(p=>p.length).map(p=>p.at(-1)).sort((a,b)=>dist(a,objective)-dist(b,objective));if(choices.length&&dist(choices[0],objective)<dist(u,objective))return run('move',{...choices[0],facing:direction(u,objective)});}
+  // Minimal relief/rotation: a degraded unit (severe casualties, pinned by
+  // suppression, out of ammunition, or mobility-killed) that isn't forced
+  // to fight right now falls back toward its own base instead of adding to
+  // a front-line jam -- existing move legality only, no new occupancy or
+  // swap rules.
+  const ownBase=this.bases.find(b=>b.side===u.side);
+  const degraded=(u.severe||u.suppressedUntil>this.time||u.mobility===2||(U[u.type].weapon&&u.pp.fire===0&&u.pp.suppress===0&&u.pp.at===0))&&!contacts.some(v=>v.current&&dist(v,u)<=1);
+  const objective=degraded&&ownBase?ownBase:(contacts.length?[...contacts].sort((a,b)=>(dist(u,a)+attackersOn(a)*1.5)-(dist(u,b)+attackersOn(b)*1.5))[0]:this.bases.find(b=>b.side!==u.side));
+  if(objective&&!U[u.type].fixed){const choices=Object.values(this.path(u).paths).filter(p=>p.length).map(p=>p.at(-1)).sort((a,b)=>(dist(a,objective)+congestion(a)*.5)-(dist(b,objective)+congestion(b)*.5));if(choices.length&&dist(choices[0],objective)<dist(u,objective))return run('move',{...choices[0],facing:direction(u,objective)});}
   return run('scan');
  }catch(e){this.act(u.id,'wait');return {unit:u.id,cmd:'wait',params:{},cost:C.wait,error:e.message};}
  }

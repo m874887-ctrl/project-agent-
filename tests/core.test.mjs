@@ -41,3 +41,31 @@ test('spectator spectatorStep() drives side 0 too, unlike advance()',()=>{const 
 test('spectatorStep() advances exactly one unit action per call, honoring tie order',()=>{const g=arena(),a=g.add('infantry',0,1,1),b=g.add('scout',0,2,1),e=g.add('infantry',1,8,1);assert.deepEqual(g.ready().map(u=>u.id),[a.id,b.id]);const r1=g.spectatorStep();assert.equal(r1.unit,a.id);assert.equal(g.ready()[0].id,b.id);const r2=g.spectatorStep();assert.equal(r2.unit,b.id)});
 test('spectatorStep() returns null once the game is won, never calling ai() again',()=>{const g=arena(),a=g.add('infantry',0,1,1);g.winner=0;assert.equal(g.spectatorStep(),null)});
 test('spectatorStep() returns null when nothing is alive to act',()=>{const g=arena();assert.equal(g.spectatorStep(),null)});
+
+// --- AI congestion / overcommit / minimal relief (spectator human-readability pass) ---
+test('ai() prefers an equally-distant contact with fewer friendly attackers already in range over the nearest one',()=>{
+ const g=arena(),u=g.add('infantry',0,10,4);
+ u.intel.a={id:'a',q:15,r:4,level:2,current:true,time:0};
+ u.intel.b={id:'b',q:5,r:4,level:2,current:true,time:0};
+ const ally=g.add('infantry',0,14,4);
+ ally.intel.a={id:'a',q:15,r:4,level:2,current:true,time:0};
+ const result=g.ai(u);
+ assert.equal(result.cmd,'move');
+ assert.ok(result.params.q<10,'should move toward the less-contested contact b (q=5), not the already-engaged contact a (q=15)');
+});
+test('ai() avoids the single most-crowded destination hex when an equally close alternative is free',()=>{
+ const g=arena(),u=g.add('infantry',0,10,4);
+ g.bases=[{q:20,r:4,side:1,hp:150,maxHp:150}];
+ g.add('infantry',0,13,3);g.add('infantry',0,14,4);g.add('infantry',0,13,5);
+ const result=g.ai(u);
+ assert.equal(result.cmd,'move');
+ assert.notDeepEqual([result.params.q,result.params.r],[13,4],'the crowded nearest hex should be de-prioritized in favor of a less-congested one');
+});
+test('ai() sends a degraded (severe) unit with no adjacent threat back toward its own base instead of the enemy',()=>{
+ const g=arena(),u=g.add('infantry',0,10,4);
+ u.severe=true;
+ g.bases=[{q:2,r:4,side:0,hp:150,maxHp:150},{q:20,r:4,side:1,hp:150,maxHp:150}];
+ const result=g.ai(u);
+ assert.equal(result.cmd,'move');
+ assert.ok(result.params.q<10,'a severe casualty with nothing adjacent should fall back toward its own base, not advance');
+});
