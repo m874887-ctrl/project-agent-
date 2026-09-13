@@ -13,7 +13,7 @@ from typing import Optional
 from . import (
     benchmark, classify, clipboard, config as config_mod, context_reducer, dashboard, deadline, doctor, escalation,
     failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet,
-    preflight, runstore, status_sync, templates,
+    preflight, routing, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -944,13 +944,22 @@ def cmd_implement(args: argparse.Namespace) -> int:
             else:
                 log_path = runstore.run_path(repo_root, run_id, "codex_output.log")
                 last_msg_path = runstore.run_path(repo_root, run_id, "codex_last_message.md")
+                # v0.11 fix (found via a real end-to-end Codex-first run):
+                # args.model at this point is the *Claude* model policy's
+                # locked default (e.g. "sonnet"), overwritten a few lines
+                # above regardless of executor -- codex-cli rejects that
+                # alias outright ("The 'sonnet' model is not supported...",
+                # HTTP 400) since it is not a Codex model name. Codex has no
+                # equivalent policy of its own yet, so the correct thing
+                # is to let codex-cli use its own configured/default model
+                # rather than forward a Claude-flavored value it cannot use.
                 invocation = codex_adapter.invoke(
                     prompt=codex_prompt, repo_root=repo_root, log_path=log_path,
-                    last_message_path=last_msg_path, model=args.model,
+                    last_message_path=last_msg_path, model=None,
                 )
                 codex_used = True
                 runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
-                _record_codex_token_usage(repo_root, run_id, invocation, requested_model=args.model)
+                _record_codex_token_usage(repo_root, run_id, invocation, requested_model=None)
                 if not invocation.result.ok:
                     runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
                     _record_invocation_failure(repo_root, run_id, "implement_codex", invocation, provider="codex")
@@ -1902,6 +1911,17 @@ def _resolve_run_mode(repo_root: str, run_id: str, args: argparse.Namespace, con
         return "high_gate"
     if risk == preflight.RISK_LOW and setting in ("auto", "force"):
         return "fast"
+    # v0.11 Codex-first routing: a MEDIUM request also takes the routed
+    # (planner-skipping) path when static risk + budget_hint policy says
+    # codex should handle it -- the Claude planner call that previously
+    # decided "which executor" for every MEDIUM request is exactly what
+    # this reuses "fast" (now "routed path") to avoid. If policy instead
+    # says claude for this MEDIUM request, mode stays "baseline" (the
+    # existing Claude planner + implement + QA pipeline, unchanged).
+    if risk == preflight.RISK_MEDIUM and setting in ("auto", "force"):
+        decision = routing.select_executor(risk, config)
+        if decision.provider == routing.PROVIDER_CODEX:
+            return "fast"
     return "baseline"
 
 
@@ -1914,6 +1934,13 @@ def _run_fast_path(
     it enforces (lock, idle/active drift, reverted changes, test failure)
     applies unchanged. Nothing about the safety envelope is re-implemented
     here -- only the phases around it are skipped.
+
+    v0.11: this is also the routed (Codex-first) path for MEDIUM risk, not
+    only LOW -- see routing.py and _resolve_run_mode(). Which provider does
+    the implement step is decided once here, deterministically, and is
+    never a Claude call itself (that was the whole problem this replaces:
+    a Claude planner call previously decided "CLAUDE or CODEX" for every
+    non-fast-path request).
     """
     run_dir_rel = _run_dir_rel(run_id)
 
@@ -1921,22 +1948,42 @@ def _run_fast_path(
     # have been edited, or the config could have changed since `new`.
     req = packet.parse_request_packet(runstore.read_run_file(repo_root, run_id, "request_original.md") or "")
     pf = preflight.evaluate(req, repo_root=repo_root, config=config)
-    if pf.risk != preflight.RISK_LOW:
+    if pf.risk == preflight.RISK_HIGH:
         return _fast_fallback_to_baseline(
             repo_root, run_id, args, config, profile,
             reason=f"preflight_reevaluated_{pf.risk}",
         )
 
+    decision = routing.select_executor(pf.risk, config)
+    # An explicit --claude-only/--claude/--no-codex always wins over the
+    # routing policy -- a human (or an orchestrating agent) asking for
+    # Claude by name is a narrowing of automation, which existing flags
+    # are already documented to be allowed to do (see _resolve_executor's
+    # docstring: "a flag may narrow what runs automatically; it may never
+    # widen it").
+    forced_claude = bool(getattr(args, "claude_only", False) or getattr(args, "claude", False) or getattr(args, "no_codex", False))
+    provider = routing.PROVIDER_CLAUDE if forced_claude else decision.provider
+
+    if pf.risk == preflight.RISK_MEDIUM and provider != routing.PROVIDER_CODEX:
+        return _fast_fallback_to_baseline(
+            repo_root, run_id, args, config, profile,
+            reason=f"preflight_reevaluated_{pf.risk}_routed_to_{provider}",
+        )
+
     runstore.update_metadata(
-        repo_root, run_id, mode="fast", executor="CLAUDE",
-        executor_matched_via="static_preflight", fast_path=True, fast_path_fallback=False,
+        repo_root, run_id, mode="fast", executor=provider.upper(),
+        executor_matched_via="static_preflight_routing" if not forced_claude else "static_preflight_routing_forced_claude",
+        fast_path=True, fast_path_fallback=False,
+        selected_provider=provider, selection_reason=decision.reason if not forced_claude else "CLI override (--claude-only/--claude/--no-codex)",
+        risk_level=pf.risk,
+        budget_hint_claude=decision.claude_budget_hint, budget_hint_codex=decision.codex_budget_hint,
     )
     runstore.mark_step(repo_root, run_id, "plan", "skipped_fast_path")
-    _print(f"preflight: LOW → fast path（planner/QAを省略）。詳細: {run_dir_rel}/preflight.md")
+    _print(f"preflight: {pf.risk} → routed path（planner/QAを省略、executor={provider.upper()}）。詳細: {run_dir_rel}/preflight.md")
 
     implement_ns = argparse.Namespace(
         run=run_id, dry_run=args.dry_run, model=args.model, profile=profile,
-        no_codex=True, claude_only=True,
+        no_codex=(provider == routing.PROVIDER_CLAUDE), claude_only=(provider == routing.PROVIDER_CLAUDE),
     )
     rc = cmd_implement(implement_ns)
 
@@ -2007,10 +2054,16 @@ def _fast_fallback_to_baseline(
     A run that took this path is neither a clean A nor a clean B result; the
     `fast_path_fallback` flag exists so comparisons can separate it out
     rather than quietly averaging a hybrid into one of the arms.
+
+    `escalation_reason` duplicates `fast_path_fallback_reason` under the
+    name v0.11's routing metadata convention uses (selected_provider/
+    selection_reason/risk_level/budget_hint_*/escalation_reason) -- kept
+    as an intentional alias rather than a rename so nothing that already
+    reads fast_path_fallback_reason needs to change.
     """
     runstore.update_metadata(
         repo_root, run_id, fast_path_fallback=True, fast_path_fallback_reason=reason,
-        mode="fast_fallback",
+        escalation_reason=reason, mode="fast_fallback",
     )
     runstore.bump_metric(repo_root, run_id, "fast_path_fallback_count")
     runstore.mark_step(repo_root, run_id, "fast_path", "fallback", reason=reason)

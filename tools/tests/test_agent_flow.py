@@ -2635,6 +2635,236 @@ class ModelPolicyTests(unittest.TestCase):
 MEDIUM_RISK_PACKET = LOW_RISK_PACKET  # used with make_preflight_repo(with_rules=False) for MEDIUM
 
 
+def _routing_repo(*, fast_path="auto", claude_hint="unknown", codex_hint="unknown", with_rules=True, test_cmd="true") -> str:
+    """Like make_preflight_repo(), plus providers.*.budget_hint -- kept as
+    a separate helper (rather than extending make_preflight_repo) so this
+    v0.11 addition cannot change the config shape any pre-existing test
+    relies on."""
+    path = make_fixture_repo()
+    if with_rules:
+        with open(os.path.join(path, "RULES.md"), "w", encoding="utf-8") as f:
+            f.write("# rules\n")
+    import json as _json
+    with open(os.path.join(path, ".agent-flow.json"), "w", encoding="utf-8") as f:
+        _json.dump({
+            "commands": {"test": test_cmd},
+            "context": {"rules": ["RULES.md"]},
+            "workflow": {"fast_path": fast_path},
+            "providers": {
+                "claude": {"budget_hint": claude_hint},
+                "codex": {"budget_hint": codex_hint},
+            },
+        }, f)
+    return path
+
+
+class CodexFirstRoutingTests(unittest.TestCase):
+    """v0.11 end-to-end: cmd_run must route LOW/MEDIUM to Codex without any
+    Claude call (the acceptance criterion), HIGH stays on Claude
+    regardless of budget_hint, and HUMAN_REQUIRED is never reassigned to
+    either provider by the routing layer."""
+
+    def setUp(self):
+        self.orig_claude_invoke = claude_adapter.invoke
+        self.orig_codex_invoke = codex_adapter.invoke
+        self.orig_codex_available = codex_adapter.is_available
+        self.claude_calls: list = []
+        self.codex_calls: list = []
+
+    def tearDown(self):
+        claude_adapter.invoke = self.orig_claude_invoke
+        codex_adapter.invoke = self.orig_codex_invoke
+        codex_adapter.is_available = self.orig_codex_available
+
+    def _forbid_claude(self):
+        def boom(*args, **kwargs):
+            raise AssertionError("claude_adapter.invoke must not be called for this routing decision")
+        claude_adapter.invoke = boom
+
+    def _install_claude_fake(self, *, executor_text="CLAUDE"):
+        calls = self.claude_calls
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            calls.append(role)
+            run_id = runstore.get_current(repo_root)
+            if role == "planner":
+                runstore.write_run_file(repo_root, run_id, "claude_plan.md",
+                                        f"# plan\n## 要求の解釈\nテスト\n## 推奨executor\n{executor_text}\n")
+            elif role == "implement":
+                with open(os.path.join(repo_root, "app.py"), "a", encoding="utf-8") as f:
+                    f.write("\ndef subtract(a, b):\n    return a - b\n")
+                runstore.write_run_file(repo_root, run_id, "post_codex.md", "実行者: CLAUDE\n実装しました。\n")
+            elif role == "qa":
+                runstore.write_run_file(repo_root, run_id, "claude_qa.md", "# QA\n問題なし\n")
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+
+    def _install_codex_fake(self, *, ok=True):
+        calls = self.codex_calls
+
+        def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write",
+                        approval="never", model=None, timeout=None):
+            calls.append("implement")
+            if ok:
+                with open(os.path.join(repo_root, "app.py"), "a", encoding="utf-8") as f:
+                    f.write("\ndef subtract(a, b):\n    return a - b\n")
+            result = type("R", (), {
+                "ok": ok, "exit_code": 0 if ok else 1, "stdout": "", "stderr": "", "error": None,
+            })()
+            return type("Inv", (), {"result": result, "last_message": "実装しました。", "parsed_usage": None})()
+
+        codex_adapter.invoke = fake_invoke
+        codex_adapter.is_available = lambda: True
+
+    def _run(self, repo, *, forced=None):
+        forced = forced or {}
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write(LOW_RISK_PACKET)
+            return cli.cmd_run(argparse.Namespace(
+                request=None, file="req.md", clipboard=False, auto=True, stop_after_plan=False,
+                no_codex=forced.get("no_codex", False), claude_only=forced.get("claude_only", False),
+                claude=forced.get("claude", False), dry_run=False, model=None, mode=None,
+            ))
+        finally:
+            os.chdir(old_cwd)
+
+    # -- 1: LOW -> Codex selected -> Claude call 0 --------------------------
+
+    def test_1_low_risk_routes_to_codex_with_zero_claude_calls(self):
+        repo = _routing_repo(fast_path="auto")
+        self._forbid_claude()
+        self._install_codex_fake()
+        try:
+            rc = self._run(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.codex_calls, ["implement"])
+            self.assertEqual(meta["executor"], "CODEX")
+            self.assertEqual(meta["selected_provider"], "codex")
+            self.assertEqual(meta["risk_level"], preflight.RISK_LOW)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 2: MEDIUM -> Codex first (default hints) ----------------------------
+
+    def test_2_medium_risk_with_unknown_hints_routes_to_codex_first(self):
+        repo = _routing_repo(fast_path="auto", with_rules=False)  # missing spec -> unknown -> MEDIUM
+        self._forbid_claude()
+        self._install_codex_fake()
+        try:
+            rc = self._run(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.codex_calls, ["implement"])
+            self.assertEqual(meta["preflight_risk"], preflight.RISK_MEDIUM)
+            self.assertEqual(meta["executor"], "CODEX")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 3: HIGH -> Claude ----------------------------------------------------
+
+    def test_3_high_risk_uses_claude_regardless_of_budget_hint(self):
+        repo = _routing_repo(fast_path="auto", claude_hint="low", codex_hint="high")
+        self._install_claude_fake()
+
+        def boom_codex(*args, **kwargs):
+            raise AssertionError("codex_adapter.invoke must not be called for a HIGH-risk request")
+        codex_adapter.invoke = boom_codex
+        try:
+            old_cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                    f.write(HIGH_RISK_PACKET)
+                rc = cli.cmd_run(argparse.Namespace(
+                    request=None, file="req.md", clipboard=False, auto=True, stop_after_plan=False,
+                    no_codex=False, claude_only=False, claude=False, dry_run=False, model=None, mode=None,
+                ))
+            finally:
+                os.chdir(old_cwd)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(meta["preflight_risk"], preflight.RISK_HIGH)
+            self.assertEqual(meta["executor"], "CLAUDE")
+            self.assertIn("planner", self.claude_calls)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 4: Claude budget LOW -> unnecessary Claude avoided (MEDIUM) --------
+
+    def test_4_medium_with_claude_low_and_codex_high_still_prefers_codex(self):
+        repo = _routing_repo(fast_path="auto", with_rules=False, claude_hint="low", codex_hint="high")
+        self._forbid_claude()
+        self._install_codex_fake()
+        try:
+            rc = self._run(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(meta["executor"], "CODEX")
+            self.assertEqual(self.codex_calls, ["implement"])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 5: Codex budget LOW -> policy-compliant fallback (MEDIUM) ----------
+
+    def test_5_medium_with_codex_low_and_claude_high_routes_directly_to_claude_baseline(self):
+        repo = _routing_repo(fast_path="auto", with_rules=False, claude_hint="high", codex_hint="low")
+        self._install_claude_fake()
+
+        def boom_codex(*args, **kwargs):
+            raise AssertionError("codex is budget-constrained; policy says claude directly, not a Codex attempt first")
+        codex_adapter.invoke = boom_codex
+        try:
+            rc = self._run(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(meta["preflight_risk"], preflight.RISK_MEDIUM)
+            self.assertEqual(meta["executor"], "CLAUDE")
+            # This is the *baseline* pipeline (_resolve_run_mode chose
+            # "baseline" directly, from the routing decision), not a
+            # fast-path attempt that failed and fell back -- so the
+            # fast_path/fast_path_fallback bookkeeping was never touched.
+            self.assertNotIn("fast_path", meta)
+            self.assertFalse(meta.get("fast_path_fallback", False))
+            self.assertIn("planner", self.claude_calls)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    # -- 6: HUMAN_REQUIRED -> provider is never guessed ----------------------
+
+    def test_6_human_required_from_planner_is_not_reassigned_by_routing(self):
+        # MEDIUM + codex constrained + claude headroom routes to baseline
+        # (see test 5); here the Claude planner itself produces an
+        # unparseable "推奨executor", which classify.py's existing
+        # fail-safe must turn into HUMAN_REQUIRED -- routing.py must never
+        # see or override that outcome.
+        repo = _routing_repo(fast_path="auto", with_rules=False, claude_hint="high", codex_hint="low")
+        self._install_claude_fake(executor_text="どちらとも言えません")
+
+        def boom_codex(*args, **kwargs):
+            raise AssertionError("codex must not be called once HUMAN_REQUIRED is decided")
+        codex_adapter.invoke = boom_codex
+        try:
+            rc = self._run(repo)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 2)
+            self.assertEqual(meta["executor"], "HUMAN_REQUIRED")
+            self.assertNotIn("implement", self.codex_calls)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+
 class ModelTransitionTests(unittest.TestCase):
     """Context Transition v0.5: newでのpolicy lock、legacy fallback、
     risk非依存のruntime escalation、model_transition_packet.md、
