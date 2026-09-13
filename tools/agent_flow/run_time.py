@@ -45,6 +45,21 @@ HUMAN_REQUIRED = "HUMAN_REQUIRED"
 
 VALID_STATES = (RUNNING, PAUSED, FINALIZING, DONE, FAILED, HUMAN_REQUIRED)
 
+# v0.13: machine-readable *why* a pause happened, distinct from the
+# human-readable `pause_reason` sentence -- resume (see cli.cmd_continue)
+# must treat these differently. A provider-capacity pause is expected to
+# resolve itself with real wall-clock time (a quota window rolling over),
+# so a plain `continue` is safe once the human/orchestrator believes
+# enough time has passed. An active-budget pause is NOT expected to
+# resolve on its own -- the configured budget is simply spent -- so
+# `continue` must refuse unless the budget was actually raised, never
+# silently grant more work on the old budget.
+PAUSE_PROVIDER_QUOTA = "PROVIDER_QUOTA_EXHAUSTED"
+PAUSE_RATE_LIMIT = "RATE_LIMIT"
+PAUSE_ACTIVE_BUDGET_EXHAUSTED = "ACTIVE_BUDGET_EXHAUSTED"
+PAUSE_HARD_DEADLINE = "HARD_DEADLINE_REACHED"
+PAUSE_MANUAL = "MANUAL"
+
 
 def _parse(ts: str) -> datetime:
     return datetime.strptime(ts, ISO_FMT)
@@ -88,8 +103,13 @@ class RunTimeState:
     hard_deadline_at: Optional[str] = None          # None = no hard deadline
     finalization_reserve_minutes: float = 0.0
     pause_reason: Optional[str] = None
+    pause_category: Optional[str] = None  # one of the PAUSE_* constants above
     pause_provider_state: Optional[dict] = None  # e.g. {"claude": "PROVIDER_QUOTA_EXHAUSTED"}
     paused_at: Optional[str] = None
+    # Recorded at the moment of an ACTIVE_BUDGET_EXHAUSTED pause so resume
+    # can detect whether the budget was actually raised since -- compared
+    # against the *current* config value, never silently reset itself.
+    budget_minutes_at_pause: Optional[float] = None
 
     # -- construction ---------------------------------------------------
 
@@ -105,7 +125,10 @@ class RunTimeState:
 
     # -- transitions ------------------------------------------------------
 
-    def pause(self, now: Optional[str] = None, *, reason: str, provider_state: Optional[dict] = None) -> "RunTimeState":
+    def pause(
+        self, now: Optional[str] = None, *, reason: str,
+        category: str = PAUSE_MANUAL, provider_state: Optional[dict] = None,
+    ) -> "RunTimeState":
         if self.state != RUNNING and self.state != FINALIZING:
             raise ValueError(f"cannot pause from state {self.state}")
         now = now or _now_str()
@@ -113,8 +136,10 @@ class RunTimeState:
             self.segments[-1].ended_at = now
         self.state = PAUSED
         self.pause_reason = reason
+        self.pause_category = category
         self.pause_provider_state = provider_state
         self.paused_at = now
+        self.budget_minutes_at_pause = self.active_budget_minutes if category == PAUSE_ACTIVE_BUDGET_EXHAUSTED else None
         return self
 
     def resume(self, now: Optional[str] = None) -> "RunTimeState":
@@ -124,14 +149,36 @@ class RunTimeState:
         self.segments.append(Segment(started_at=now))
         self.state = RUNNING
         self.pause_reason = None
+        self.pause_category = None
         self.pause_provider_state = None
         self.paused_at = None
+        self.budget_minutes_at_pause = None
         return self
 
     def finalize(self, now: Optional[str] = None) -> "RunTimeState":
         if self.state not in (RUNNING, FINALIZING):
             raise ValueError(f"cannot enter FINALIZING from state {self.state}")
         self.state = FINALIZING
+        return self
+
+    def reopen_with_new_budget(self, new_active_budget_minutes: float) -> "RunTimeState":
+        """v0.13: the ONLY way FINALIZING (reached because the active
+        budget, minus reserve, was spent -- see cli._check_session_gate)
+        goes back to RUNNING. Requires the caller to have already
+        verified `new_active_budget_minutes` is strictly larger than the
+        budget currently in effect -- this method itself does not
+        silently grant more time, it only applies a budget the caller
+        already decided was actually raised (see
+        cli.cmd_continue's ACTIVE_BUDGET_EXHAUSTED handling)."""
+        if self.state != FINALIZING:
+            raise ValueError(f"cannot reopen from state {self.state} (must be FINALIZING)")
+        if self.active_budget_minutes is not None and new_active_budget_minutes <= self.active_budget_minutes:
+            raise ValueError(
+                f"new_active_budget_minutes ({new_active_budget_minutes}) must exceed the current budget "
+                f"({self.active_budget_minutes}) -- reopening must never silently keep the same, already-spent budget"
+            )
+        self.active_budget_minutes = new_active_budget_minutes
+        self.state = RUNNING
         return self
 
     def finish(self, now: Optional[str] = None, *, failed: bool = False) -> "RunTimeState":
@@ -200,8 +247,10 @@ class RunTimeState:
             "hard_deadline_at": self.hard_deadline_at,
             "finalization_reserve_minutes": self.finalization_reserve_minutes,
             "pause_reason": self.pause_reason,
+            "pause_category": self.pause_category,
             "pause_provider_state": self.pause_provider_state,
             "paused_at": self.paused_at,
+            "budget_minutes_at_pause": self.budget_minutes_at_pause,
         }
 
     @staticmethod
@@ -213,6 +262,8 @@ class RunTimeState:
             hard_deadline_at=d.get("hard_deadline_at"),
             finalization_reserve_minutes=d.get("finalization_reserve_minutes", 0.0),
             pause_reason=d.get("pause_reason"),
+            pause_category=d.get("pause_category"),
             pause_provider_state=d.get("pause_provider_state"),
             paused_at=d.get("paused_at"),
+            budget_minutes_at_pause=d.get("budget_minutes_at_pause"),
         )

@@ -2206,6 +2206,119 @@ LOW risk task（`multiply()`を1関数追加）:
   形にしてある（新フィールド追加で対応可能、既存フィールドの
   意味変更は不要）。
 
+## v0.13 Long-run time control / Provider failure coverage拡大（2026-09-14）
+
+### 実際に接続したlong-run経路
+
+agent-flowには複数task/runをまたぐ内部scheduler/loopは存在しない
+（長時間の無人運転は、人間または外部のAIエージェントが
+`agent-flow new`/`run`を連続して呼び出すことで成立している）。
+そのため「実際に使われているlong-run経路」は`cmd_new()`そのもの
+——新しいtaskを作る、この関数呼び出しの瞬間——であり、ここに
+`_check_session_gate()`を接続した。新しいschedulerは作っていない。
+
+session状態（`RunTimeState`、v0.12で実装済みの同じクラスを別scopeで
+再利用）は`docs/agent_runs/.session_time_control.json`に永続化
+（`.current_run`ポインタと同じ形のファイル）。各`agent-flow`呼び出しは
+独立プロセスのため、この永続化がないと予算がプロセスをまたいで
+維持できない。
+
+### 新task停止判定
+
+`_check_session_gate()`が`cmd_new()`の先頭で毎回呼ばれる。
+`workflow.active_budget_minutes`/`hard_deadline_at`が両方とも未設定
+（既定値）なら何もチェックせず素通りする——**既存の全runと同じ
+無制限挙動を一切変えていない**。
+
+### FINALIZING遷移
+
+active budget（finalization reserve控除後）に到達すると、
+新task作成を拒否した上でsessionをFINALIZINGへ遷移する。
+**進行中のrunには一切触れない**——`cmd_implement`/`cmd_qa`/
+`cmd_report`はこのgateの対象外なので、budget到達の瞬間に実行中だった
+taskはそのまま既存のtests/report経路で正常終了できる。
+
+### planner / implementation / QA / resume / escalate failure behavior
+
+実コードを調査した結果、**Codexを使うのは`cmd_implement`のCODEX
+分岐のみ**で、planner・QA・resume・escalateはすべて`claude_adapter`
+のみを使用しており、実装済みのCodex代替経路が存在しないことを確認した
+（`grep`でCodex参照ゼロを確認）。そのため：
+
+- **implementation**: 既存どおりfallback可能（v0.12実装済み）。
+- **planner**: `has_fallback_target=False`でPAUSE専用（Codex plannerが
+  存在しないため、fallbackと詐称しない）。
+- **QA**: 同様にPAUSE専用（reviewerロールであり、実装先executorの
+  選択ではないため、そもそもfallbackという概念が成立しない）。
+- **resume**: 同様にPAUSE専用。resume自体が持つdrift検証（既存、
+  無変更）はそのまま維持。
+- **escalate**: 同様にPAUSE専用。Opus自体がClaudeの上位tierであり、
+  「別provider」ではないため、fallbackという概念がそもそも無意味
+  （brief内の懸念どおり）。
+
+共通helper（`_route_provider_failure`の`has_fallback_target`引数）で
+実装したが、各stageの意味（実装/計画/review/resume整合性/
+escalation）そのものは変更していない。
+
+### fallback上限
+
+v0.12から変更なし：同一run内で最大1回、両provider枯渇報告済みなら
+即PAUSE。今回新設したplanner/QA/resume/escalateはfallback先が
+存在しないため、この上限に達するまでもなく常にPAUSE。
+
+### PAUSEDからのcontinue区別
+
+`RunTimeState`に`pause_category`（`PROVIDER_QUOTA_EXHAUSTED`/
+`RATE_LIMIT`/`ACTIVE_BUDGET_EXHAUSTED`/`HARD_DEADLINE_REACHED`/
+`MANUAL`）を追加。`agent-flow continue --session`は：
+
+- provider容量系pauseなら普通に`.resume()`（実時計が経過すれば
+  自然に解消する性質のため）。
+- **budget枯渇によるFINALIZING**は、config の
+  `workflow.active_budget_minutes`が記録時の値より**実際に大きく
+  なっていない限り拒否**する（`RunTimeState.reopen_with_new_budget()`
+  が値の比較を強制、同じ値・小さい値は例外を送出）。continueだけで
+  勝手に予算を増やすことはできない。
+
+### 実開発計測（今回もdisposable dummy repoでdogfood）
+
+編集中のtools/自体をそのまま実行するリスクを避けるため、実装完了後に
+毎回disposableなdummy repoへ`tools/`をコピーして実行した（前回・
+前々回と同じ方式）。
+
+LOW risk task（`divide()`を1関数追加、ゼロ除算のValueError処理含む）:
+
+| | 値 |
+|---|---|
+| Claude calls | 0 |
+| Codex calls | 1 |
+| Codex input_tokens | 108,913 |
+| Codex cached_input_tokens | 88,960 |
+| Codex output_tokens(+reasoning) | 1,071+70 |
+| prompt_bytes | 3,133 |
+| context_packet_bytes | 1,271 |
+| supplied_file_count | 3 |
+| extra_search_count | 1 |
+| extra_read_count | 4（重複0） |
+| elapsed | 33.6秒 |
+| tests | PASS（実際に`python3 test_app.py`を実行して確認） |
+
+`outer_claude_session_usage: UNKNOWN`（本開発session自身のtoken/cost
+取得手段は引き続き存在しない）。
+
+### 今回やらなかったこと
+
+- reset-aware resource rebalance、spend-down mode、speed mode、
+  Conversational Task Intake、Local LLM、Dashboardは指示どおり未着手。
+  ただし`RunTimeState`/`providers.*`の構造は、将来
+  reset time・remaining capacity hint・現在のrun進捗を追加する際に
+  既存フィールドの意味を変えずに拡張できる形を維持している
+  （新フィールド追加のみで対応可能）。
+- session gateは`cmd_new`にのみ接続。`cmd_run`は内部で`cmd_new`を
+  呼ぶため自動的にgateが効くが、`agent-flow implement`等を
+  run作成なしに単独実行するケースはgate対象外のまま
+  （設計上、意図的——進行中のrunを妨げないため）。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

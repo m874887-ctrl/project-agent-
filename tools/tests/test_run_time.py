@@ -139,6 +139,74 @@ class FinalizationReserveTests(unittest.TestCase):
         self.assertAlmostEqual(raw - after_reserve, 30 * 60)
 
 
+class PauseCategoryTests(unittest.TestCase):
+    """v0.13: pause_category distinguishes a provider-capacity pause
+    (expected to resolve with real wall-clock time) from an
+    active-budget-exhaustion pause (must NOT resolve on its own --
+    cli.cmd_continue refuses unless the budget was actually raised)."""
+
+    def test_provider_quota_pause_records_its_category_and_no_budget_snapshot(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.pause("2026-09-14T21:00:00+0900", reason="claude quota exhausted", category=run_time.PAUSE_PROVIDER_QUOTA)
+        self.assertEqual(rt.pause_category, run_time.PAUSE_PROVIDER_QUOTA)
+        self.assertIsNone(rt.budget_minutes_at_pause)
+
+    def test_active_budget_pause_snapshots_the_budget_in_effect_at_pause_time(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.pause("2026-09-15T01:00:00+0900", reason="budget exhausted", category=run_time.PAUSE_ACTIVE_BUDGET_EXHAUSTED)
+        self.assertEqual(rt.pause_category, run_time.PAUSE_ACTIVE_BUDGET_EXHAUSTED)
+        self.assertEqual(rt.budget_minutes_at_pause, 300)
+
+    def test_resume_clears_category_and_budget_snapshot(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.pause("2026-09-15T01:00:00+0900", reason="x", category=run_time.PAUSE_ACTIVE_BUDGET_EXHAUSTED)
+        rt.resume("2026-09-15T02:00:00+0900")
+        self.assertIsNone(rt.pause_category)
+        self.assertIsNone(rt.budget_minutes_at_pause)
+
+    def test_default_category_is_manual_for_backward_compatible_calls(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900")
+        rt.pause("2026-09-14T21:00:00+0900", reason="no category given")
+        self.assertEqual(rt.pause_category, run_time.PAUSE_MANUAL)
+
+    def test_pause_category_and_budget_snapshot_roundtrip(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.pause("2026-09-15T01:00:00+0900", reason="x", category=run_time.PAUSE_ACTIVE_BUDGET_EXHAUSTED)
+        restored = run_time.RunTimeState.from_dict(rt.to_dict())
+        self.assertEqual(restored.pause_category, run_time.PAUSE_ACTIVE_BUDGET_EXHAUSTED)
+        self.assertEqual(restored.budget_minutes_at_pause, 300)
+
+
+class ReopenWithNewBudgetTests(unittest.TestCase):
+    """v0.13: the only path back from FINALIZING (reached because the
+    active budget was spent) to RUNNING -- and it must never silently
+    grant more time on the same, already-exhausted budget."""
+
+    def test_reopen_with_a_larger_budget_returns_to_running(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300, finalization_reserve_minutes=30)
+        rt.finalize("2026-09-15T00:30:00+0900")
+        rt.reopen_with_new_budget(600)
+        self.assertEqual(rt.state, run_time.RUNNING)
+        self.assertEqual(rt.active_budget_minutes, 600)
+
+    def test_reopen_refuses_the_same_budget(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.finalize("2026-09-15T00:30:00+0900")
+        with self.assertRaises(ValueError):
+            rt.reopen_with_new_budget(300)
+
+    def test_reopen_refuses_a_smaller_budget(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.finalize("2026-09-15T00:30:00+0900")
+        with self.assertRaises(ValueError):
+            rt.reopen_with_new_budget(100)
+
+    def test_reopen_only_valid_from_finalizing(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        with self.assertRaises(ValueError):
+            rt.reopen_with_new_budget(600)  # still RUNNING, never finalized
+
+
 class StateTransitionAndSerializationTests(unittest.TestCase):
     def test_finalize_then_finish_reaches_done(self):
         rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900")

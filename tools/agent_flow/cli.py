@@ -324,51 +324,118 @@ def _save_time_control(repo_root: str, run_id: str, rt: "run_time.RunTimeState")
     runstore.update_metadata(repo_root, run_id, time_control=rt.to_dict())
 
 
-def _pause_run(repo_root: str, run_id: str, config: dict, meta: dict, *, reason: str, provider_state: Optional[dict] = None) -> None:
+# v0.13 ---------------------------------------------------------------------
+# A "session" is the sequence of `agent-flow new`/`run` invocations that
+# make up one long unattended stretch (e.g. Night Ops). It needs ONE
+# continuous active-time budget spanning every task in it -- a per-run
+# RunTimeState (above) cannot answer "should a brand new task even start",
+# since a fresh run has never accumulated any elapsed time of its own.
+# This reuses the exact same RunTimeState class, just persisted at the
+# runs root (runstore.session_time_control_path) instead of inside one
+# run's metadata.json -- not a second state machine, the same one at a
+# different scope.
+
+def _get_or_init_session_time_control(repo_root: str, config: dict) -> "run_time.RunTimeState":
+    raw = runstore.load_session_time_control(repo_root)
+    if raw:
+        return run_time.RunTimeState.from_dict(raw)
+    workflow = config.get("workflow", {}) or {}
+    rt = run_time.RunTimeState.start(
+        active_budget_minutes=workflow.get("active_budget_minutes"),
+        hard_deadline_at=workflow.get("hard_deadline_at"),
+        finalization_reserve_minutes=float(workflow.get("finalization_reserve_minutes") or 0.0),
+    )
+    runstore.save_session_time_control(repo_root, rt.to_dict())
+    return rt
+
+
+def _save_session_time_control(repo_root: str, rt: "run_time.RunTimeState") -> None:
+    runstore.save_session_time_control(repo_root, rt.to_dict())
+
+
+def _pause_session(repo_root: str, config: dict, *, reason: str, category: str, provider_state: Optional[dict] = None) -> None:
+    rt = _get_or_init_session_time_control(repo_root, config)
+    if rt.state == run_time.PAUSED:
+        return  # already paused (e.g. a second stage failed before anyone resumed) -- nothing to do
+    rt.pause(reason=reason, category=category, provider_state=provider_state)
+    _save_session_time_control(repo_root, rt)
+
+
+def _pause_run(
+    repo_root: str, run_id: str, config: dict, meta: dict, *, reason: str,
+    phase: str = "unknown", category: str = run_time.PAUSE_MANUAL, provider_state: Optional[dict] = None,
+) -> None:
     """Transition to PAUSED and snapshot the working tree as the new
     baseline -- reuses the exact same fingerprint/baseline machinery
     _idle_drift_check already relies on, so a resume automatically gets
     external-change protection for anything that happened during the
-    pause, with no new drift-detection logic."""
+    pause, with no new drift-detection logic. Also pauses the session
+    (see above) for a provider-capacity reason -- a Claude/Codex quota
+    exhaustion affects the whole session's ability to do more work, not
+    only this one run."""
     rt = _get_or_init_time_control(repo_root, run_id, meta, config)
-    rt.pause(reason=reason, provider_state=provider_state)
+    rt.pause(reason=reason, category=category, provider_state=provider_state)
     _save_time_control(repo_root, run_id, rt)
     runstore.save_baseline_snapshot(repo_root, run_id, _snapshot(repo_root, run_id))
-    runstore.mark_step(repo_root, run_id, "pause", "paused", reason=reason)
+    runstore.mark_step(repo_root, run_id, "pause", "paused", reason=reason, phase=phase)
+    if category in (run_time.PAUSE_PROVIDER_QUOTA, run_time.PAUSE_RATE_LIMIT):
+        _pause_session(repo_root, config, reason=reason, category=category, provider_state=provider_state)
 
 
 def _route_provider_failure(
     repo_root: str, run_id: str, config: dict, meta: dict, classification: dict, *, provider: str, risk: str,
+    has_fallback_target: bool = True,
 ) -> "provider_fallback.FallbackDecision":
     """Wraps provider_fallback.decide() with this run's actual context
     (parsed Request Packet, preflight signals, prior fallback count, and
     whether the *other* provider has itself already been reported
-    exhausted this run)."""
+    exhausted this run).
+
+    `has_fallback_target=False` (planner/QA/resume/escalate -- see their
+    call sites) downgrades what would otherwise be a FALLBACK into a
+    PAUSE: none of those stages has an implemented alternate-provider
+    path today (they are Claude-only; there is no "Codex planner",
+    "Codex QA reviewer", or "Codex escalation target" in this codebase),
+    so switching providers is not an available action for them -- the
+    correct response to a capacity failure there is to preserve the
+    work done so far and wait, not to fail outright (the pre-v0.13
+    behavior) or claim a fallback that cannot actually happen.
+    """
     req = packet.parse_request_packet(runstore.read_run_file(repo_root, run_id, "request_original.md") or "")
     other_provider = "claude" if provider == "codex" else "codex"
     exhausted_providers = set(meta.get("provider_exhausted", []) or [])
-    return provider_fallback.decide(
+    decision = provider_fallback.decide(
         category=classification.get("category", failure_classify.INVOCATION_FAILED),
         failed_provider=provider, risk=risk, meta=meta, req=req,
         preflight_signals=meta.get("preflight_signals"),
         other_provider_known_exhausted=other_provider in exhausted_providers,
         fallback_count_so_far=int(meta.get("provider_fallback_count", 0) or 0),
     )
+    if decision.action == provider_fallback.FALLBACK and not has_fallback_target:
+        return provider_fallback.FallbackDecision(
+            provider_fallback.PAUSE,
+            f"{decision.reason}（ただしこのstageには実装済みの代替providerがないためPAUSEします）",
+        )
+    return decision
 
 
 def _apply_provider_failure_decision(
-    repo_root: str, run_id: str, config: dict, meta: dict, decision: "provider_fallback.FallbackDecision", *, provider: str,
+    repo_root: str, run_id: str, config: dict, meta: dict, decision: "provider_fallback.FallbackDecision", *,
+    provider: str, category: str, phase: str = "unknown",
 ) -> int:
     """Acts on a FallbackDecision that was not STOP (STOP means: do
     nothing here, let the existing pre-v0.12 failure path continue
     exactly as before). Returns the exit code the caller should return
-    immediately."""
+    immediately. `category` (PAUSE_PROVIDER_QUOTA or PAUSE_RATE_LIMIT --
+    the caller already knows which, from the classification) is threaded
+    through to _pause_run/_pause_session for the resume-safety
+    distinction cmd_continue makes (see run_time.PAUSE_* docs)."""
     exhausted = set(meta.get("provider_exhausted", []) or [])
     if decision.action == provider_fallback.PAUSE:
         exhausted.add(provider)
         runstore.update_metadata(repo_root, run_id, provider_exhausted=sorted(exhausted))
         _pause_run(
-            repo_root, run_id, config, meta, reason=f"{decision.reason}",
+            repo_root, run_id, config, meta, reason=f"{decision.reason}", phase=phase, category=category,
             provider_state={p: "PROVIDER_QUOTA_EXHAUSTED" for p in exhausted},
         )
         _print(f"PAUSED: {decision.reason}")
@@ -384,11 +451,60 @@ def _apply_provider_failure_decision(
         provider_fallback_count=int(meta.get("provider_fallback_count", 0) or 0) + 1,
     )
     runstore.append_metric_record(repo_root, run_id, "provider_fallbacks", {
-        "from_provider": provider, "to_provider": decision.target_provider, "reason": decision.reason,
+        "from_provider": provider, "to_provider": decision.target_provider, "reason": decision.reason, "phase": phase,
     })
     _print(f"PROVIDER FALLBACK: {decision.reason}")
     _print(f"executorを{decision.target_provider.upper()}へ切り替えました。再実行するには: agent-flow implement --run {run_id}")
     return PROVIDER_FALLBACK_EXIT_CODE
+
+
+def _check_session_gate(repo_root: str, config: dict, *, now: Optional[str] = None) -> Optional[int]:
+    """v0.13: the actual "long-run" connection point -- checked once, at
+    the top of cmd_new(), which is the real "about to start a new task"
+    moment in agent-flow's existing structure (there is no separate
+    internal scheduler/loop to hook into; a long-run session is just
+    many sequential `agent-flow new`/`run` invocations by a human or an
+    orchestrating AI, so this is where "should a new task start" has to
+    live). Returns None when a new task may proceed (including the
+    entirely-unbounded case: no active_budget_minutes/hard_deadline_at
+    configured at all, identical to every run before v0.13). Returns an
+    exit code otherwise -- the caller must not create a new run.
+
+    `now` is a testability seam only (fake-clock regression tests --
+    real CLI use always leaves it None, meaning "the real current time").
+
+    Does NOT touch any already-in-progress run: cmd_implement/cmd_qa/
+    cmd_report etc. are never gated here, so a task already under way
+    when the budget is exhausted still finishes via its own existing
+    tests/report path, exactly as the brief asked for.
+    """
+    session_rt = _get_or_init_session_time_control(repo_root, config)
+
+    if session_rt.state == run_time.PAUSED:
+        _print(f"session is PAUSED（{session_rt.pause_category}）: {session_rt.pause_reason}")
+        _print(f"再開するには: agent-flow continue --session")
+        return SESSION_PAUSED_EXIT_CODE
+
+    if session_rt.active_budget_minutes is None and session_rt.hard_deadline_at is None:
+        return None  # unbounded session -- pre-v0.13 behavior, unchanged
+
+    if session_rt.should_start_new_task(now):
+        return None
+
+    if session_rt.past_hard_deadline(now):
+        _print("hard_deadline_atに到達したため新規taskを開始しません。")
+        return SESSION_DEADLINE_EXIT_CODE
+
+    # Not paused, not past the hard deadline, but should_start_new_task()
+    # is False: the active-time budget (minus finalization reserve) is
+    # spent. Enter FINALIZING -- new tasks stop, but nothing about an
+    # already-in-progress run is touched.
+    if session_rt.state == run_time.RUNNING:
+        session_rt.finalize()
+        _save_session_time_control(repo_root, session_rt)
+    _print("active budget（finalization reserve控除後）に到達したためFINALIZINGへ移行しました。")
+    _print("新規taskは開始しません。進行中のtaskがあれば、そのまま tests/report で完了させてください。")
+    return SESSION_FINALIZING_EXIT_CODE
 
 
 def _resolve_profile(args: argparse.Namespace, config: dict) -> str:
@@ -834,6 +950,11 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_new(args: argparse.Namespace) -> int:
     repo_root = find_repo_root()
     config = _load_config(repo_root)
+
+    gate = _check_session_gate(repo_root, config)
+    if gate is not None:
+        return gate
+
     raw_text = _read_text_source(
         inline=getattr(args, "request", None), file_path=args.file,
         use_clipboard=args.clipboard, label="Request Packet",
@@ -982,7 +1103,21 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     if not invocation.result.ok:
         runstore.mark_step(repo_root, run_id, "plan", "failed", exit_code=invocation.result.exit_code)
-        _record_invocation_failure(repo_root, run_id, "plan", invocation)
+        classification = _record_invocation_failure(repo_root, run_id, "plan", invocation)
+        # has_fallback_target=False: there is no Codex planner in this
+        # codebase -- a capacity failure here can only PAUSE (preserving
+        # the run so `agent-flow continue` can retry planning later),
+        # never claim a provider switch that does not actually exist.
+        decision = _route_provider_failure(
+            repo_root, run_id, config, meta, classification,
+            provider="claude", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
+            has_fallback_target=False,
+        )
+        if decision.action != provider_fallback.STOP:
+            return _apply_provider_failure_decision(
+                repo_root, run_id, config, meta, decision, provider="claude",
+                category=classification.get("category"), phase="plan",
+            )
         _print(f"planner呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
         return 1
 
@@ -1198,7 +1333,10 @@ def cmd_implement(args: argparse.Namespace) -> int:
                         provider="codex", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
                     )
                     if decision.action != provider_fallback.STOP:
-                        return _apply_provider_failure_decision(repo_root, run_id, config, meta, decision, provider="codex")
+                        return _apply_provider_failure_decision(
+                            repo_root, run_id, config, meta, decision, provider="codex",
+                            category=classification.get("category"), phase="implement",
+                        )
                     _print(f"Codex呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
                     return 1
                 post = (
@@ -1244,7 +1382,10 @@ def cmd_implement(args: argparse.Namespace) -> int:
                             provider="claude", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
                         )
                         if decision.action != provider_fallback.STOP:
-                            return _apply_provider_failure_decision(repo_root, run_id, config, meta, decision, provider="claude")
+                            return _apply_provider_failure_decision(
+                                repo_root, run_id, config, meta, decision, provider="claude",
+                                category=classification.get("category"), phase="implement",
+                            )
                         _print(f"Claude呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
                         return 1
                     exit_note = f"exit_code: {invocation.result.exit_code}"
@@ -1436,7 +1577,22 @@ def cmd_qa(args: argparse.Namespace) -> int:
 
         if not invocation.result.ok:
             runstore.mark_step(repo_root, run_id, "qa", "failed", exit_code=invocation.result.exit_code)
-            _record_invocation_failure(repo_root, run_id, "qa", invocation)
+            classification = _record_invocation_failure(repo_root, run_id, "qa", invocation)
+            # has_fallback_target=False: QA is a reviewer role, not an
+            # executor choice -- there is no Codex QA reviewer path to
+            # fall back to. The implementation this QA pass was checking
+            # is already done and untouched; PAUSE preserves it so QA can
+            # simply be re-run (via `agent-flow qa`) after `continue`.
+            decision = _route_provider_failure(
+                repo_root, run_id, config, meta, classification,
+                provider="claude", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
+                has_fallback_target=False,
+            )
+            if decision.action != provider_fallback.STOP:
+                return _apply_provider_failure_decision(
+                    repo_root, run_id, config, meta, decision, provider="claude",
+                    category=classification.get("category"), phase="qa",
+                )
             _print(f"QA呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
             return 1
 
@@ -1645,7 +1801,23 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     if not invocation.result.ok:
         runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "failed", exit_code=invocation.result.exit_code)
-        _record_invocation_failure(repo_root, run_id, f"resume_{n:03d}", invocation)
+        classification = _record_invocation_failure(repo_root, run_id, f"resume_{n:03d}", invocation)
+        # has_fallback_target=False: resume re-invokes the (Claude-only)
+        # planner after a human answered a HUMAN_REQUIRED question -- the
+        # human's answer and the drift-check already performed above are
+        # the priority to preserve, not a provider choice that does not
+        # exist here either. PAUSE keeps the saved response intact for
+        # a later `agent-flow resume` retry after `continue`.
+        decision = _route_provider_failure(
+            repo_root, run_id, config, meta, classification,
+            provider="claude", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
+            has_fallback_target=False,
+        )
+        if decision.action != provider_fallback.STOP:
+            return _apply_provider_failure_decision(
+                repo_root, run_id, config, meta, decision, provider="claude",
+                category=classification.get("category"), phase=f"resume_{n:03d}",
+            )
         _print(f"resume呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
         return 1
 
@@ -1941,7 +2113,27 @@ def _execute_escalation(
 
     if not invocation.result.ok:
         runstore.mark_step(repo_root, run_id, "escalate", "failed", exit_code=invocation.result.exit_code)
-        _record_invocation_failure(repo_root, run_id, "escalate", invocation)
+        classification = _record_invocation_failure(repo_root, run_id, "escalate", invocation)
+        # has_fallback_target=False: Opus IS Claude (a stronger tier, not
+        # a different provider), so its quota exhaustion means Claude's
+        # own quota is exhausted -- falling back to Codex would not be a
+        # meaningful substitute for the extra reasoning this escalation
+        # was specifically invoked for (as flagged in the brief: "the
+        # escalation target itself failing" is not fixed by returning to
+        # the provider that already exhausted a normal Sonnet attempt
+        # budget). PAUSE preserves the escalation-ready state; STOP
+        # (ESCALATION_FAILED) is reserved for a real Opus failure, not a
+        # capacity issue that can resolve with time.
+        decision = _route_provider_failure(
+            repo_root, run_id, config, meta, classification,
+            provider="claude", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
+            has_fallback_target=False,
+        )
+        if decision.action != provider_fallback.STOP:
+            return _apply_provider_failure_decision(
+                repo_root, run_id, config, meta, decision, provider="claude",
+                category=classification.get("category"), phase="escalate",
+            )
         runstore.update_metadata(repo_root, run_id, final_status="ESCALATION_FAILED")
         _write_escalation_result_report(repo_root, run_id, config, meta, target_model, ok=False, counts=None)
         _print(f"Opus呼び出しが失敗しました（exit={invocation.result.exit_code}）。ESCALATION_FAILEDとして記録しました。")
@@ -2040,21 +2232,86 @@ def cmd_pause(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_continue(args: argparse.Namespace) -> int:
-    """Resume a PAUSED run (v0.12) -- distinct from the pre-existing
-    `resume` subcommand, which re-runs the planner after a human answers
-    a HUMAN_REQUIRED question. This resumes a run that was PAUSED for
-    provider-capacity or operational reasons, with no new work done yet.
+_PAUSE_PHASE_NEXT_COMMAND = {
+    "plan": "plan", "implement": "implement", "implement_codex": "implement", "implement_claude": "implement",
+    "qa": "qa", "escalate": "escalate",
+}
 
-    External-change safety reuses _idle_drift_check exactly as any other
-    phase already does -- the baseline saved at pause time (see
-    _pause_run) is what it diffs against, so a change made to the
+
+def _continue_session(repo_root: str, config: dict, *, quiet_if_not_paused: bool = False) -> Optional[int]:
+    """The session-level half of `agent-flow continue` (see cmd_continue).
+    Returns None on success (or when there was nothing to resume and the
+    caller asked to stay quiet about it), else an exit code.
+
+    The ACTIVE_BUDGET_EXHAUSTED distinction lives here: unlike a
+    provider-capacity pause/finalization (expected to resolve with real
+    wall-clock time -- a quota window rolling over), a budget-exhaustion
+    must never be waved through by `continue` alone. The current config's
+    workflow.active_budget_minutes has to be a strictly larger number
+    than what was in effect when the session stopped, or this refuses --
+    matching the brief's explicit "continueだけで勝手に予算を増やさない"
+    requirement.
+    """
+    session_rt = _get_or_init_session_time_control(repo_root, config)
+    current_budget = (config.get("workflow", {}) or {}).get("active_budget_minutes")
+
+    if session_rt.state == run_time.PAUSED:
+        if session_rt.pause_category == run_time.PAUSE_ACTIVE_BUDGET_EXHAUSTED:
+            if current_budget is None or session_rt.budget_minutes_at_pause is None or current_budget <= session_rt.budget_minutes_at_pause:
+                _print(
+                    f"sessionはactive budget枯渇でPAUSED中です。configのworkflow.active_budget_minutesを"
+                    f"現在値（{session_rt.budget_minutes_at_pause}分）より大きくしてから再度お試しください。"
+                )
+                return SESSION_PAUSED_EXIT_CODE
+            session_rt.active_budget_minutes = current_budget
+        session_rt.resume()
+        _save_session_time_control(repo_root, session_rt)
+        _print("session（provider容量待ち）を再開しました。")
+        return None
+
+    if session_rt.state == run_time.FINALIZING:
+        if current_budget is None or session_rt.active_budget_minutes is None or current_budget <= session_rt.active_budget_minutes:
+            _print(
+                f"sessionはactive budget到達でFINALIZING中です。続けるにはconfigのworkflow.active_budget_minutesを"
+                f"現在値（{session_rt.active_budget_minutes}分）より大きくしてください。"
+            )
+            return SESSION_FINALIZING_EXIT_CODE
+        session_rt.reopen_with_new_budget(current_budget)
+        _save_session_time_control(repo_root, session_rt)
+        _print(f"sessionのactive budgetを{current_budget}分へ更新し、RUNNINGへ戻しました。")
+        return None
+
+    if not quiet_if_not_paused:
+        _print(f"sessionはPAUSED/FINALIZING状態ではありません（現在: {session_rt.state}）。")
+        return 1
+    return None
+
+
+def cmd_continue(args: argparse.Namespace) -> int:
+    """Resume a PAUSED run, or (with --session) the session-level
+    active-time budget gate (v0.13) -- distinct from the pre-existing
+    `resume` subcommand, which re-runs the planner after a human answers
+    a HUMAN_REQUIRED question. This resumes work that was PAUSED for
+    provider-capacity or operational reasons, or a session that reached
+    FINALIZING because its active budget was spent.
+
+    External-change safety (run-level) reuses _idle_drift_check exactly
+    as any other phase already does -- the baseline saved at pause time
+    (see _pause_run) is what it diffs against, so a change made to the
     repository while paused is caught the same way any other
-    between-invocations drift already is, with no new detection logic."""
+    between-invocations drift already is, with no new detection logic.
+    A capacity pause on a run also paused the session (see _pause_run),
+    so resuming the run here also resumes the session in the same call.
+    """
     repo_root = find_repo_root()
+    config = _load_config(repo_root)
+
+    if getattr(args, "session", False):
+        result = _continue_session(repo_root, config)
+        return result if result is not None else 0
+
     run_id = runstore.resolve_run(repo_root, args.run)
     meta = runstore.load_metadata(repo_root, run_id)
-    config = _load_config(repo_root)
     rt = _get_or_init_time_control(repo_root, run_id, meta, config)
     if rt.state != run_time.PAUSED:
         _print(f"このrunはPAUSED状態ではありません（現在: {rt.state}）。")
@@ -2062,13 +2319,18 @@ def cmd_continue(args: argparse.Namespace) -> int:
     halt = _idle_drift_check(repo_root, run_id, config, meta, "continue")
     if halt is not None:
         return halt
+    paused_phase = meta.get("steps", {}).get("pause", {}).get("phase", "implement")
     rt.resume()
     _save_time_control(repo_root, run_id, rt)
     runstore.mark_step(repo_root, run_id, "continue", "resumed")
+
+    session_result = _continue_session(repo_root, config, quiet_if_not_paused=True)
+
     remaining = rt.remaining_active_budget_seconds_after_reserve()
     remaining_note = f"（残り active budget: 約{round(remaining / 60)}分）" if remaining is not None else ""
-    _print(f"再開しました{remaining_note}。続きは: agent-flow implement --run {run_id}")
-    return 0
+    next_cmd = _PAUSE_PHASE_NEXT_COMMAND.get(paused_phase.split("_")[0] if paused_phase.startswith("resume_") else paused_phase, "implement")
+    _print(f"再開しました{remaining_note}。続きは: agent-flow {next_cmd} --run {run_id}")
+    return 0 if session_result is None else session_result
 
 
 def cmd_lock_status(args: argparse.Namespace) -> int:
@@ -2186,6 +2448,9 @@ FAST_PATH_REFUSED_EXIT_CODE = 6
 ESCALATION_EXIT_CODE = 7
 PAUSED_EXIT_CODE = 8
 PROVIDER_FALLBACK_EXIT_CODE = 9
+SESSION_PAUSED_EXIT_CODE = 10
+SESSION_DEADLINE_EXIT_CODE = 11
+SESSION_FINALIZING_EXIT_CODE = 12
 
 
 def _resolve_run_mode(repo_root: str, run_id: str, args: argparse.Namespace, config: dict) -> str:
@@ -3295,8 +3560,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pause.add_argument("--reason", default=None, help="一時停止理由（省略時は'manual pause'）")
     p_pause.set_defaults(func=cmd_pause)
 
-    p_continue = sub.add_parser("continue", help="PAUSED状態のrunを再開する（v0.12。HUMAN_REQUIRED用のresumeとは別）")
+    p_continue = sub.add_parser("continue", help="PAUSED状態のrun/sessionを再開する（v0.12/v0.13。HUMAN_REQUIRED用のresumeとは別）")
     p_continue.add_argument("--run", default=None, help="対象run_id（省略時は現在のrun）")
+    p_continue.add_argument("--session", action="store_true", help="run単位ではなくsession（long-run全体）のactive budget gateを再開する")
     p_continue.set_defaults(func=cmd_continue)
 
     sub.add_parser("lock-status", help="ロック状態を表示").set_defaults(func=cmd_lock_status)

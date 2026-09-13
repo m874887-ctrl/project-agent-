@@ -61,6 +61,38 @@ def get_current(repo_root: str) -> Optional[str]:
     return run_id or None
 
 
+# v0.13: a long-run "session" (many sequential `agent-flow new`/`run`
+# invocations, e.g. an unattended multi-hour stretch) needs ONE
+# continuous active-time budget spanning every task in it, not a fresh
+# one per run -- each CLI invocation is a separate process with no
+# shared memory, so this has to be a small file at the runs root,
+# exactly the same pattern as CURRENT_POINTER above. Distinct from any
+# single run's own metadata["time_control"] (per-run pause bookkeeping,
+# v0.12, unchanged).
+SESSION_TIME_CONTROL_FILENAME = ".session_time_control.json"
+
+
+def session_time_control_path(repo_root: str) -> str:
+    return os.path.join(runs_root(repo_root), SESSION_TIME_CONTROL_FILENAME)
+
+
+def load_session_time_control(repo_root: str) -> Optional[dict]:
+    path = session_time_control_path(repo_root)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_session_time_control(repo_root: str, data: dict) -> None:
+    os.makedirs(runs_root(repo_root), exist_ok=True)
+    path = session_time_control_path(repo_root)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
 def resolve_run(repo_root: str, run_id: Optional[str]) -> str:
     """Resolve an explicit --run value, or fall back to the current pointer."""
     if run_id:

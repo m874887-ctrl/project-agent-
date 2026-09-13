@@ -4467,5 +4467,252 @@ class ActiveTimeVsHardDeadlineIntegrationTests(unittest.TestCase):
             shutil.rmtree(repo, ignore_errors=True)
 
 
+class SessionGateTests(unittest.TestCase):
+    """v0.13: cli._check_session_gate() -- the actual connection point for
+    a long-run (many sequential `agent-flow new` calls). Fake clock only
+    (the `now` parameter), no sleep. Directly exercises the gate function
+    rather than going through cmd_new end-to-end, since cmd_new has no
+    time-injection seam of its own (real CLI use never needs one) and
+    this is sufficient to pin the actual decision logic under test."""
+
+    def setUp(self):
+        self.repo = _routing_repo(fast_path="auto")
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _seed_session(self, **start_kwargs):
+        config = config_mod.load_config(self.repo)
+        rt = run_time.RunTimeState.start(**start_kwargs)
+        runstore.save_session_time_control(self.repo, rt.to_dict())
+        return config
+
+    def test_1_new_task_allowed_well_within_active_budget(self):
+        config = self._seed_session(
+            now="2026-09-14T20:00:00+0900", active_budget_minutes=300, finalization_reserve_minutes=30,
+        )
+        gate = cli._check_session_gate(self.repo, config, now="2026-09-14T21:00:00+0900")
+        self.assertIsNone(gate)
+        # Must not have mutated the session as a side effect of a mere check.
+        raw = runstore.load_session_time_control(self.repo)
+        self.assertEqual(raw["state"], "RUNNING")
+
+    def test_2_finalization_reserve_reached_blocks_new_task_and_enters_finalizing(self):
+        config = self._seed_session(
+            now="2026-09-14T20:00:00+0900", active_budget_minutes=300, finalization_reserve_minutes=30,
+        )
+        # 4h30m elapsed of a 5h budget -- exactly the reserve boundary.
+        gate = cli._check_session_gate(self.repo, config, now="2026-09-15T00:30:00+0900")
+        self.assertEqual(gate, cli.SESSION_FINALIZING_EXIT_CODE)
+        raw = runstore.load_session_time_control(self.repo)
+        self.assertEqual(raw["state"], "FINALIZING")
+
+    def test_3_hard_deadline_blocks_new_task_even_with_active_budget_remaining(self):
+        config = self._seed_session(
+            now="2026-09-14T20:00:00+0900", active_budget_minutes=600,
+            hard_deadline_at="2026-09-14T21:00:00+0900",
+        )
+        gate = cli._check_session_gate(self.repo, config, now="2026-09-14T22:00:00+0900")
+        self.assertEqual(gate, cli.SESSION_DEADLINE_EXIT_CODE)
+
+    def test_4_paused_session_blocks_new_task(self):
+        config = self._seed_session(now="2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt = run_time.RunTimeState.from_dict(runstore.load_session_time_control(self.repo))
+        rt.pause("2026-09-14T21:00:00+0900", reason="claude quota exhausted", category=run_time.PAUSE_PROVIDER_QUOTA)
+        runstore.save_session_time_control(self.repo, rt.to_dict())
+        gate = cli._check_session_gate(self.repo, config, now="2026-09-14T21:30:00+0900")
+        self.assertEqual(gate, cli.SESSION_PAUSED_EXIT_CODE)
+
+    def test_unbounded_session_never_blocks(self):
+        # No active_budget_minutes/hard_deadline_at configured at all --
+        # must behave identically to every pre-v0.13 run (never gated).
+        config = config_mod.load_config(self.repo)
+        gate = cli._check_session_gate(self.repo, config, now="2099-01-01T00:00:00+0900")
+        self.assertIsNone(gate)
+
+    def test_cmd_new_is_actually_refused_once_finalizing(self):
+        # End-to-end: cmd_new (not just the gate function) must refuse.
+        config_path = os.path.join(self.repo, ".agent-flow.json")
+        with open(config_path, encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+        raw_cfg["workflow"]["active_budget_minutes"] = 300
+        raw_cfg["workflow"]["finalization_reserve_minutes"] = 30
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(raw_cfg, f)
+        rt = run_time.RunTimeState.start(
+            "2026-09-14T20:00:00+0900", active_budget_minutes=300, finalization_reserve_minutes=30,
+        )
+        rt.finalize("2026-09-15T00:35:00+0900")  # already past the reserve boundary
+        runstore.save_session_time_control(self.repo, rt.to_dict())
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_new(argparse.Namespace(request=LOW_RISK_PACKET, file=None, clipboard=False, model=None))
+            self.assertEqual(rc, cli.SESSION_FINALIZING_EXIT_CODE)
+            self.assertIsNone(runstore.get_current(self.repo))  # no run was created
+        finally:
+            os.chdir(old_cwd)
+
+
+class SessionContinueTests(unittest.TestCase):
+    """agent-flow continue --session: distinguishes a provider-capacity
+    pause (resumable once real time has passed) from FINALIZING due to
+    active-budget exhaustion (must refuse unless the budget was actually
+    raised in config -- never silently reset the same spent budget)."""
+
+    def setUp(self):
+        self.repo = _routing_repo(fast_path="auto")
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _config_path(self):
+        return os.path.join(self.repo, ".agent-flow.json")
+
+    def _set_workflow_budget(self, minutes):
+        with open(self._config_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+        raw["workflow"]["active_budget_minutes"] = minutes
+        with open(self._config_path(), "w", encoding="utf-8") as f:
+            json.dump(raw, f)
+
+    def test_continue_session_refuses_when_budget_was_not_raised(self):
+        self._set_workflow_budget(300)
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300, finalization_reserve_minutes=30)
+        rt.finalize()
+        runstore.save_session_time_control(self.repo, rt.to_dict())
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_continue(argparse.Namespace(run=None, session=True))
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, cli.SESSION_FINALIZING_EXIT_CODE)
+        raw = runstore.load_session_time_control(self.repo)
+        self.assertEqual(raw["state"], "FINALIZING")  # still finalizing, not silently reopened
+
+    def test_continue_session_succeeds_once_budget_is_actually_raised(self):
+        self._set_workflow_budget(300)
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300, finalization_reserve_minutes=30)
+        rt.finalize()
+        runstore.save_session_time_control(self.repo, rt.to_dict())
+        self._set_workflow_budget(600)  # human raises the budget
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_continue(argparse.Namespace(run=None, session=True))
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        raw = runstore.load_session_time_control(self.repo)
+        self.assertEqual(raw["state"], "RUNNING")
+        self.assertEqual(raw["active_budget_minutes"], 600)
+
+    def test_continue_session_resumes_a_provider_capacity_pause_without_needing_a_budget_change(self):
+        rt = run_time.RunTimeState.start("2026-09-14T20:00:00+0900", active_budget_minutes=300)
+        rt.pause(reason="codex quota exhausted", category=run_time.PAUSE_PROVIDER_QUOTA)
+        runstore.save_session_time_control(self.repo, rt.to_dict())
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_continue(argparse.Namespace(run=None, session=True))
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0)
+        raw = runstore.load_session_time_control(self.repo)
+        self.assertEqual(raw["state"], "RUNNING")
+
+
+class PlannerQaEscalateQuotaPauseTests(unittest.TestCase):
+    """v0.13: planner/QA/escalate have no implemented Codex alternative,
+    so a capacity failure there must PAUSE (never claim a fallback that
+    cannot actually happen) -- distinct from implement, which really can
+    fall back (already covered by ProviderQuotaPauseResumeTests)."""
+
+    def setUp(self):
+        self.orig_claude_invoke = claude_adapter.invoke
+
+    def tearDown(self):
+        claude_adapter.invoke = self.orig_claude_invoke
+
+    def _quota_exhausted_claude_fake(self):
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            result = type("R", (), {
+                "ok": False, "exit_code": 1, "stdout": "",
+                "stderr": "Error: you have exceeded your usage limit for this account", "error": None,
+            })()
+            return type("I", (), {"result": result, "parsed_json": None})()
+        claude_adapter.invoke = fake_invoke
+
+    def test_5_planner_quota_failure_pauses_not_fails(self):
+        repo = _routing_repo(fast_path="off")  # baseline path: cmd_plan calls the planner
+        self._quota_exhausted_claude_fake()
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=LOW_RISK_PACKET, file=None, clipboard=False, model=None)), 0)
+            run_id = runstore.get_current(repo)
+            rc = cli.cmd_plan(argparse.Namespace(run=run_id, dry_run=False, model=None, profile=None))
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, cli.PAUSED_EXIT_CODE)
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+            self.assertIsNone(meta.get("executor"))  # never silently assigned a fallback executor
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_7_qa_quota_failure_pauses_not_fails(self):
+        repo = _routing_repo(fast_path="off")
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=LOW_RISK_PACKET, file=None, clipboard=False, model=None)), 0)
+            run_id = runstore.get_current(repo)
+            runstore.update_metadata(repo, run_id, executor="CLAUDE")
+            runstore.mark_step(repo, run_id, "implement", "completed")
+            runstore.update_metadata(repo, run_id, tests_after_implement_counts={"passed": 1, "failed": 0, "failed_bool": False, "total": 1, "exit_code": 0})
+
+            self._quota_exhausted_claude_fake()
+            rc = cli.cmd_qa(argparse.Namespace(run=run_id, dry_run=False, model=None, profile=None, qa_round=1))
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, cli.PAUSED_EXIT_CODE)
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_8_escalation_quota_failure_pauses_not_escalation_failed(self):
+        repo = make_fixture_repo()
+        run_id = runstore.create_run(repo, "escalate quota確認")
+        cli._lock_model_policy(repo, run_id, config_mod.load_config(repo), None)
+        runstore.update_metadata(repo, run_id, executor="CLAUDE", preflight_risk=preflight.RISK_MEDIUM, escalation=escalation.build_escalation_state(
+            candidate=True, from_model="sonnet", to_model="opus", reason="2回のSonnet修正後もテスト失敗", sonnet_attempts=2,
+        ))
+        runstore.write_run_file(
+            repo, run_id, "escalation_packet.md",
+            "--- AGENT-FLOW ESCALATION PACKET ---\nrun: x\ntask_for_opus:\nFIX_THE_BUG_MARKER\n"
+            "--- END AGENT-FLOW ESCALATION PACKET ---\n",
+        )
+        runstore.write_run_file(
+            repo, run_id, "model_transition_packet.md",
+            "--- AGENT-FLOW MODEL TRANSITION ---\nrun: x\n--- END AGENT-FLOW MODEL TRANSITION ---\n",
+        )
+        with open(os.path.join(repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            json.dump({"commands": {"test": "true"}, "budget": {"max_opus_calls_per_run": 1}}, f)
+
+        self._quota_exhausted_claude_fake()
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            rc = cli.cmd_escalate(argparse.Namespace(run_id=run_id, model=None, execute=True))
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, cli.PAUSED_EXIT_CODE)
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+            self.assertNotEqual(meta.get("final_status"), "ESCALATION_FAILED")
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
