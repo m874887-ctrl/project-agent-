@@ -218,26 +218,93 @@ def render_codex_prompt(
     repo_root: str,
     run_dir_rel: str,
     test_command: str = "npm test",
+    supplied_files: Optional[list[tuple[str, str]]] = None,
+    config: Optional[dict] = None,
 ) -> str:
-    spec_ref = spec_reference_path(repo_root)
+    """`supplied_files` (v0.11 context-first prompting): an optional list
+    of (path, content) already read by agent-flow (see
+    cli._gather_fast_mode_context / context_reducer.py) and embedded
+    directly, so Codex does not have to rediscover what the deterministic
+    Context Reducer already knows. None (the default, and always the
+    case for the baseline/planner-driven path, which already has real
+    plan_sections content from the Claude planner) reproduces the exact
+    prior prompt shape for that path.
+
+    Two bugs fixed here regardless of `supplied_files` (found via a real
+    end-to-end Codex run -- see docs/AGENT_FLOW.md's v0.11 section):
+    the completion criteria always said "`npm test`" verbatim instead of
+    using `test_command`, and the "read these files first" / "update this
+    report template" instructions named `docs/AI_HANDOFF.md` and
+    `docs/agent_reports/templates/codex_report_template.md`
+    unconditionally even on projects where neither exists (observed
+    directly: Codex spent a command trying to read both and finding
+    nothing). Both are now existence-checked first.
+    """
+    if config is None:
+        config = _config.load_config(repo_root)
+    spec_ref = _config.spec_reference_path(repo_root, config)
+    spec_exists = os.path.exists(os.path.join(repo_root, spec_ref))
+
+    handoff_candidates = (config.get("context", {}) or {}).get("handoff") or []
+    existing_handoff = [h for h in handoff_candidates if os.path.exists(os.path.join(repo_root, h))]
+
+    report_template_rel = "docs/agent_reports/templates/codex_report_template.md"
+    report_template_exists = os.path.exists(os.path.join(repo_root, report_template_rel))
 
     def sec(name: str, default: str = "(claude_plan.mdに記載なし)") -> str:
         return plan_sections.get(name, default) or default
+
+    read_first = [f"`{h}`" for h in existing_handoff]
+    if spec_exists:
+        read_first.append(f"`{spec_ref}`")
+    read_first.append("下記「変更対象候補」に挙げたファイル（あれば）")
+    read_first_block = "\n".join(f"{i}. {line}" for i, line in enumerate(read_first, 1))
+
+    if supplied_files:
+        parts = [
+            "## 提供済みcontext（agent-flowが事前に取得済み）", "",
+            "以下はこの要求と関連度が高いと判定し、あらかじめ読み込んだファイルです。",
+            "まずこの内容を使って作業してください。不足・不明点がある場合のみ、",
+            "追加のsearch/readを自由に行って構いません（禁止されていません）。", "",
+        ]
+        for path, content in supplied_files:
+            parts += [f"### `{path}`", "```", content, "```", ""]
+        supplied_block = "\n".join(parts)
+    else:
+        supplied_block = ""
+
+    spec_note = (
+        f"`{spec_ref}` を正本として扱うこと。矛盾する変更をしないこと。\n"
+        f"仕様そのものが曖昧で判断できない場合は実装を止め、その旨を\n"
+        f"`docs/agent_reports/codex/latest.md`（このrunの報告）に明記すること。"
+        if spec_exists else
+        f"`{spec_ref}`（仕様参照候補）はこの作業ツリーに存在しません。"
+        f"「今回の要求」と「変更禁止範囲」のみを正として扱ってください。"
+    )
+
+    report_note = (
+        f"作業完了時に `docs/agent_reports/codex/latest.md` を\n"
+        f"`{report_template_rel}` の形式で更新すること。"
+        if report_template_exists else
+        "作業完了時に `docs/agent_reports/codex/latest.md` へ、実施内容・"
+        "変更ファイル・テスト結果を簡潔に記載すること"
+        "（このリポジトリに報告テンプレートファイルは存在しません）。"
+    )
 
     return f"""# Codexへの実装依頼
 
 このプロンプトは`{run_dir_rel}/claude_plan.md`から自動生成されています。
 リポジトリ全体を最初から再調査する必要はありません。下記の「最初に読むべき
-ファイル」と、あなた自身の判断で必要になった箇所だけを読んでください。
+ファイル」「提供済みcontext」と、あなた自身の判断で必要になった箇所だけを
+読んでください。
 
 ## 今回の要求
 {request_text}
 
 ## 最初に読むべきファイル
-1. `docs/AI_HANDOFF.md`
-2. `{spec_ref}`
-3. 下記「変更対象候補」に挙げたファイル
+{read_first_block}
 
+{supplied_block}
 ## 変更対象候補
 {sec("変更対象ファイル候補")}
 
@@ -249,22 +316,20 @@ def render_codex_prompt(
 
 ## 変更禁止範囲
 {sec("変更してはいけない部分")}
-（上記に加えて、恒久ルール: `{spec_ref}`の仕様内容そのもの・既存テストの意図・
+（上記に加えて、恒久ルール: {spec_ref if spec_exists else "既存仕様"}の内容そのもの・既存テストの意図・
 本オーケストレーター関連ファイル(`tools/`, `docs/agent_reports/`, `docs/agent_runs/`)は
 変更しないこと）
 
 ## 仕様参照先
-`{spec_ref}` を正本として扱うこと。矛盾する変更をしないこと。
-仕様そのものが曖昧で判断できない場合は実装を止め、その旨を
-`docs/agent_reports/codex/latest.md`（このrunの報告）に明記すること。
+{spec_note}
 
 ## 関連テスト
 {sec("追加すべきテスト")}
 
 ## 完了条件
 - 上記「今回の要求」を満たす変更が実装されている
-- `npm test` がすべて成功する
-- 既存のゲーム仕様・既存テストの意図を壊していない
+- `{test_command}` がすべて成功する
+- 既存の仕様・既存テストの意図を壊していない
 
 ## テスト方法
 ```
@@ -272,8 +337,7 @@ def render_codex_prompt(
 ```
 
 ## 報告ファイル
-作業完了時に `docs/agent_reports/codex/latest.md` を
-`docs/agent_reports/templates/codex_report_template.md` の形式で更新すること。
+{report_note}
 
 ## 実装難易度（planner評価）
 {sec("実装難易度")}

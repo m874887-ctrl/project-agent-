@@ -1936,6 +1936,159 @@ bindを拒否**する。
   形は変えなくて済むはず、という設計上の期待であり、実際に繋いで
   検証したものではない）。
 
+## v0.11 Codex-first routing と Context-first prompting（2026-09-14）
+
+### Codex-first routing
+
+`routing.py`（LLM呼び出しなし）が、既存の静的preflight risk（LOW/MEDIUM/
+HIGH、preflight.py、変更なし）と`providers.*.budget_hint`（v0.10で追加
+済み、本バージョンで初めて実際に参照）だけからexecutorを決定論的に選ぶ。
+以前は非fast-pathの全requestでClaude plannerを必ず呼び、その応答文
+（`## 推奨executor`）をclassify.pyがパースしてCLAUDE/CODEXを決めていた
+ため、「実装executorをCodexへ変えてもClaude 0-callにならない」構造上の
+問題があった。
+
+- LOW: 常にCodex（budget_hintに関わらず。Claude呼び出し0件がacceptance
+  criterion）。
+- MEDIUM: デフォルトCodex first。`codex budget_hint=="low"` かつ
+  `claude budget_hint`が`medium`/`high`の場合のみ直接baseline
+  （Claude planner）へ。それ以外の失敗（仕様確認要求・無変更・設定次第の
+  test失敗）は既存の`_run_fast_path`/`_fast_fallback_to_baseline`の
+  フォールバック機構をそのまま利用（新規escalationロジックは追加して
+  いない）。
+- HIGH: 常にClaude、budget_hintは一切参照しない。
+
+実E2E（安全なdummy repo、実Codex呼び出し）で発見・修正した実バグ：
+`cmd_implement`のCODEXブランチが、Claude用にロックされたmodel policy
+（例: `"sonnet"`）をそのまま`codex exec -m`へ渡しており、codex-cliが
+HTTP 400で拒否していた（`"sonnet" model is not supported`）。これは
+baseline経由でCODEXが選ばれた場合も同様に壊れていたはずで、`model=None`
+に修正しcodex-cli自身の既定モデルを使うようにした。
+
+### Context-first prompting（177,758 input tokensの診断と改善）
+
+**診断**: LOW risk dummy task（`subtract()`を1関数追加するだけの最小
+タスク）でCodex呼び出しの`turn.completed`イベントを実測したところ：
+
+| | Run A（診断時点の実装） |
+|---|---|
+| input_tokens | 165,540 |
+| cached_input_tokens | 133,632 |
+| output_tokens (+reasoning) | 1,878 + 271 |
+| command_execution数 | 6 |
+| 検索系コマンド数 | 3（`rg --files`、`find`×2） |
+| 読み込み対象ファイル数（heuristic） | 7（うち`docs/AI_HANDOFF.md`と
+  `docs/agent_reports/templates/codex_report_template.md`はこの
+  dummy repoに**存在しない**） |
+| 重複読み込み | 1件（自分が書いたreportを2回読む） |
+
+`agent-flow`が送るCodexプロンプト自体はわずか2,260バイトで、
+「`docs/AI_HANDOFF.md`と`{spec}`を読んでください」という**存在確認を
+していない**指示と、plannerを経由しない（fast/routed path）場合は
+`plan_sections`が空のため生まれる複数の「(claude_plan.mdに記載なし)」
+placeholderだけの内容だった。加えて「完了条件」に`npm test`が**test
+commandの設定値を無視してハードコード**されていた（このdummy repoは
+npmを使わないのに、Codexが`package.json`の有無を律儀に確認しに行く
+無駄なコマンドが実際に発生した）。既存の`context_reducer.py`
+（deterministic Context Reducer、v0.8で実装済み）は、fast/routed path
+のCodex実装ステップからは**一度も呼ばれていなかった**。
+
+`input_tokens`と`cached_input_tokens`の包含関係（`cached_input_tokens`
+が`input_tokens`の内訳/部分集合なのか、別枠の加算値なのか）は、
+codex-cli 0.147.0のREADME・`--help`・ローカルに入手可能などの資料でも
+明記が見つからず、**確認できませんでした（UNKNOWN）**。そのため
+`165758 - 154112`のような差分を「実消費token数」と定義することはして
+いません。実測できたのは両フィールドの生値のみです。
+
+**改善**: `_gather_fast_mode_context()`（cli.py）が、fast/routed path
+でも既存の`context_reducer.reduce_context()`を呼び出し、上位候補
+（既定: 最大5ファイル・合計6,000バイトまで。pointerのみの
+`context_packet.md`とは別に、実際のfile contentをprompt本文へ直接
+埋め込む）を`render_codex_prompt()`の新しい`supplied_files`引数へ渡す。
+存在しないファイルへの参照（AI_HANDOFF.md・report template）は
+`os.path.exists`で事前確認し、存在する場合のみ案内する。Codexの追加
+search/readは禁止していない（sandboxはworkspace-writeのまま、
+promptの文言でも明示的に許可）。
+
+**A/B実測**（同一初期状態のdummy repoを複製、同一request、実Codex呼び出し、
+単発比較・一般化は避けること）:
+
+| | A（旧prompt） | B（context-first） | 差分 |
+|---|---|---|---|
+| input_tokens | 165,540 | 147,582 | -17,958（-10.8%） |
+| cached_input_tokens | 133,504 | 133,632 | +128（誤差範囲） |
+| output_tokens(+reasoning) | 2,149 | 1,537 | -612（-28.5%） |
+| command_execution数 | 6 | 5 | -1 |
+| 検索系コマンド数 | 3 | 0 | -3（100%削減） |
+| 読み込み対象数（heuristic） | 7 | 4 | -3 |
+| 重複読み込み | 1件 | 0件 | 解消 |
+| コマンド出力バイト数 | 2,854 | 1,010 | -1,844（-64.6%） |
+| elapsed | 56.5秒 | 44.9秒 | -11.6秒（-20.5%） |
+| prompt_bytes | 2,260 | 3,777 | +1,517（埋め込みcontentの分） |
+| tests | PASS | PASS | 変化なし |
+| Claude calls | 0 | 0 | 変化なし |
+
+confound: 2回のrunは12分ほど離れて実行されており、Codex側のcache状態
+（`cached_input_tokens`が完全同一でなく128トークンだけ異なる）が両者で
+完全に同一とは言えない。単発A/Bであり、一般化（「常に10%減る」等）は
+していない。
+
+### Metrics（Codex invocationごと、実測できたもののみ）
+
+`token_usage_by_call`の各codexレコードに追加: `prompt_bytes`
+`request_packet_bytes`（すべて実測、bytes）、`context_packet_bytes`
+`supplied_file_count`/`supplied_source_bytes`（fast/routed pathのみ
+非ゼロ、baseline pathでは実際に0であり「未計測」ではない）、
+`codex_activity`（`codex_activity.py`が`--json`イベントログから解析。
+`command_execution_count`/`file_change_count`/`total_command_output_
+bytes`/`turn_count`/`usage`はイベントから直接の実測値、
+`extra_search_count`/`extra_read_count`/`repeated_file_read_count`/
+`repeated_read_bytes`はシェルコマンド文字列を正規表現で解析した
+**heuristic**——Codexは任意のコマンドを実行できるため、これらは
+下限の目安であり保証された正確な値ではない）。
+
+### 外側のClaude Code sessionとの区別
+
+本ドキュメント・metricsで言う`claude_calls`/`codex_calls`は、
+**agent-flowが自分でCLIを呼び出した回数**（`claude_adapter.invoke`/
+`codex_adapter.invoke`）のみを指す。現在この開発作業自体を行っている
+外側のClaude Code session（Claude Sonnet 5、agent-flowを開発している
+本エージェント自身）のtoken/costはこれに一切含まれない——別物であり、
+このセッション自身が自分のtoken/cost使用量を取得する手段はこの環境
+には存在しないため:
+
+```
+OUTER_CLAUDE_SESSION_USAGE: UNKNOWN
+```
+
+推測はしていない。
+
+### Project Briefについて
+
+「毎回同じ安定情報を再読している」ことは今回実測できた
+（`docs/AI_HANDOFF.md`・`app.py`・`DESIGN.md`等、requestの内容に依らず
+ほぼ固定のファイル集合が読まれていた）。ただし今回のA/B改善で
+すでに大部分（検索コマンド3→0、読み込み7→4）が解消されたため、
+Vector DB/embeddings/semantic index/巨大repository summary/AST
+database/Local LLMのような大規模な仕組みは**依然として不要**という
+判断を維持する。次に有効そうなのは、より単純な「小さなStable Project
+Brief」（1ファイル、対象repoの不変情報だけを列挙）だが、今回は導入して
+いない——上記A/B改善の効果が実運用（HEX FRONT等の実プロジェクト）でも
+再現するかを先に確認してから判断すべき。
+
+### 次に大きい浪費箇所（次回以降の候補、未着手）
+
+- `cached_input_tokens`が両runでほぼ同一（133,504→133,632）である
+  ことから、`input_tokens`の大半はCodex CLI自身のsystem prompt/tool
+  定義のharness overheadであり、agent-flow側のprompt改善では削減
+  できない可能性が高い（ただし包含関係がUNKNOWNのため断定はしない）。
+  この部分が本当に支配的かは、複数task・複数試行での再現確認が必要。
+- `.agent-flow.json`や`req.md`のような、実装対象そのものではない
+  ファイルもcontext_reducerの keyword-match でsupplied_filesに入って
+  しまうことがある（Run B参照）。除外リストの追加を検討する余地あり。
+- Codex自身が`AGENTS.md`を探しに行く挙動（codex-cli自身の既定動作）は
+  今回のprompt改善では変えられない。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

@@ -11,9 +11,9 @@ from datetime import datetime
 from typing import Optional
 
 from . import (
-    benchmark, classify, clipboard, config as config_mod, context_reducer, dashboard, deadline, doctor, escalation,
-    failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet,
-    preflight, routing, runstore, status_sync, templates,
+    benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
+    doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
+    model_audit, packet, preflight, routing, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -158,23 +158,109 @@ def _record_token_usage(
     _append_token_record_and_recompute(repo_root, run_id, record)
 
 
-def _record_codex_token_usage(repo_root: str, run_id: str, invocation, *, requested_model: Optional[str] = None) -> None:
+def _record_codex_token_usage(
+    repo_root: str, run_id: str, invocation, *, requested_model: Optional[str] = None,
+    context_stats: Optional[dict] = None, activity: Optional["codex_activity.CodexActivity"] = None,
+) -> None:
     """Codex counterpart of _record_token_usage(). `codex exec --json`
     reports real measured input/output/cache token counts (see
     agents.codex_adapter.parse_usage_jsonl) but no cost figure -- cost_usd
     is simply omitted from the record (never set to 0 or guessed), so
     every downstream sum/UNKNOWN rule already in metrics.py treats codex
-    cost the same way it treats any other call that reported no cost."""
+    cost the same way it treats any other call that reported no cost.
+
+    v0.11: also folds in prompt/context sizing (context_stats, from
+    _gather_fast_mode_context) and post-hoc activity analysis (activity,
+    from codex_activity.analyze_codex_log on the just-written log) into
+    the same per-call record, so a single row answers both "what did this
+    call cost" and "what did agent-flow give it vs. what did it go find
+    on its own". Appends a record whenever ANY of usage/context_stats/
+    activity has data -- previously a call whose usage never parsed (e.g.
+    it failed before any turn completed) got no record at all, which
+    would have silently dropped the context/activity data too."""
     usage = getattr(invocation, "parsed_usage", None)
-    if not usage:
-        return
-    record = {"role": "codex", "provider": "codex"}
+    record: dict = {"role": "codex", "provider": "codex"}
     if requested_model is not None:
         record["requested_model"] = requested_model
-    for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
-        if key in usage:
-            record[key] = usage[key]
+    has_data = False
+    if usage:
+        has_data = True
+        for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+            if key in usage:
+                record[key] = usage[key]
+    if context_stats:
+        has_data = True
+        record.update(context_stats)
+    if activity is not None:
+        has_data = True
+        record["codex_activity"] = activity.to_dict()
+    if not has_data:
+        return
     _append_token_record_and_recompute(repo_root, run_id, record)
+
+
+# Deliberately small: this embeds *full file content* (not pointers), so
+# it must stay much tighter than context_reducer's own max_context_bytes
+# (200_000 by default, sized for its pointer-only packet). Fixed rather
+# than config-driven for now -- v0.11's brief is a minimal, measured
+# improvement, not a new tunable subsystem.
+_FAST_MODE_MAX_SUPPLIED_FILES = 5
+_FAST_MODE_MAX_SUPPLIED_BYTES = 6000
+
+
+def _gather_fast_mode_context(repo_root: str, run_id: str, config: dict) -> dict:
+    """v0.11 context-first prompting: reuse the existing deterministic
+    Context Reducer (context_reducer.py -- no AI call, already used
+    elsewhere for the ChatGPT review packet) to find files relevant to
+    this request, and embed their *actual content* directly into the
+    Codex prompt via render_codex_prompt's `supplied_files`, instead of
+    only naming files and letting Codex rediscover them via shell
+    exploration. This is what a real end-to-end run showed was missing:
+    the reducer already existed but was never invoked on the fast/routed
+    (planner-skipping) implement path.
+
+    Read-only, deterministic, no AI call. Bounded by
+    _FAST_MODE_MAX_SUPPLIED_FILES/_FAST_MODE_MAX_SUPPLIED_BYTES so this
+    cannot itself become the next source of prompt bloat; a candidate
+    that would exceed the remaining byte budget is truncated (noted
+    inline) rather than silently dropped, so at least a partial, real
+    excerpt is still supplied.
+    """
+    result = context_reducer.reduce_context(repo_root, run_id, config=config)
+    supplied_files: list[tuple[str, str]] = []
+    total_bytes = 0
+    for candidate in result.candidates:
+        if len(supplied_files) >= _FAST_MODE_MAX_SUPPLIED_FILES:
+            break
+        full_path = os.path.join(repo_root, candidate.path)
+        try:
+            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except OSError:
+            continue
+        content_bytes = content.encode("utf-8")
+        if total_bytes + len(content_bytes) > _FAST_MODE_MAX_SUPPLIED_BYTES:
+            suffix = "\n...(truncated, budget内で収まらないため省略)"
+            remaining = _FAST_MODE_MAX_SUPPLIED_BYTES - total_bytes - len(suffix.encode("utf-8"))
+            if remaining < 200:
+                break
+            content = content_bytes[:remaining].decode("utf-8", errors="ignore") + suffix
+            content_bytes = content.encode("utf-8")
+        supplied_files.append((candidate.path, content))
+        total_bytes += len(content_bytes)
+
+    context_packet_text = context_reducer.render_context_packet(result)
+    return {
+        "supplied_files": supplied_files,
+        "context_packet_text": context_packet_text,
+        "stats": {
+            "context_packet_bytes": len(context_packet_text.encode("utf-8")),
+            "supplied_file_count": len(supplied_files),
+            "supplied_source_bytes": total_bytes,
+            "reduction_candidate_count": len(result.candidates),
+            "reduction_confidence": result.confidence,
+        },
+    }
 
 
 def _append_token_record_and_recompute(repo_root: str, run_id: str, record: dict) -> None:
@@ -898,11 +984,21 @@ def cmd_implement(args: argparse.Namespace) -> int:
     test_cmd_str = config["commands"]["test"]
     fast_mode = meta.get("mode") == "fast"
 
+    fast_context = None
     if fast_mode:
         # No planner ran, so there is no plan file to read; the constraints
-        # come from the Request Packet instead.
+        # come from the Request Packet instead. v0.11: also run the
+        # existing deterministic Context Reducer here and embed its top
+        # candidates' real content into the Codex prompt (see
+        # _gather_fast_mode_context) -- this is the context-first
+        # improvement; nothing changes for the baseline (planner-driven)
+        # path below, which already gets real plan_sections content.
         plan_sections = {}
-        runstore.append_metric_list(repo_root, run_id, "context_files", "request_normalized.md", "preflight.md")
+        fast_context = _gather_fast_mode_context(repo_root, run_id, config)
+        runstore.write_run_file(repo_root, run_id, "context_packet.md", fast_context["context_packet_text"])
+        runstore.append_metric_list(
+            repo_root, run_id, "context_files", "request_normalized.md", "preflight.md", "context_packet.md",
+        )
     else:
         plan_filename = runstore.latest_plan_filename(repo_root, run_id)
         plan_text = runstore.read_run_file(repo_root, run_id, plan_filename) or ""
@@ -927,9 +1023,23 @@ def cmd_implement(args: argparse.Namespace) -> int:
             codex_prompt = templates.render_codex_prompt(
                 run_id=run_id, request_text=request_text, plan_sections=plan_sections,
                 repo_root=repo_root, run_dir_rel=run_dir_rel, test_command=test_cmd_str,
+                supplied_files=(fast_context["supplied_files"] if fast_context else None),
+                config=config,
             )
             runstore.write_run_file(repo_root, run_id, "codex_prompt.md", codex_prompt)
             prompt_path = f"{run_dir_rel}/codex_prompt.md"
+            # v0.11 metrics: exact, measured byte counts for this call's
+            # prompt/context sizing -- request_packet_bytes/prompt_bytes
+            # are always known; context_packet_bytes/supplied_* are 0 (a
+            # real fact: none was built) when this is the baseline
+            # (planner-driven) path, not unknown.
+            codex_context_stats = {
+                "prompt_bytes": len(codex_prompt.encode("utf-8")),
+                "request_packet_bytes": len(request_text.encode("utf-8")),
+                "context_packet_bytes": (fast_context["stats"]["context_packet_bytes"] if fast_context else 0),
+                "supplied_file_count": (fast_context["stats"]["supplied_file_count"] if fast_context else 0),
+                "supplied_source_bytes": (fast_context["stats"]["supplied_source_bytes"] if fast_context else 0),
+            }
 
             if args.dry_run:
                 post = f"# Post-implement (dry-run)\n\n実行者: CODEX (dry-run, 未実行)\n"
@@ -959,7 +1069,19 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 )
                 codex_used = True
                 runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
-                _record_codex_token_usage(repo_root, run_id, invocation, requested_model=None)
+                # v0.11: post-hoc activity analysis of the log this same
+                # call just wrote -- what Codex actually did (searches,
+                # reads, repeats), not just what it cost. Best-effort
+                # (see codex_activity.py); never raises on a malformed log.
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                        codex_call_activity = codex_activity.analyze_codex_log(f.read())
+                except OSError:
+                    codex_call_activity = None
+                _record_codex_token_usage(
+                    repo_root, run_id, invocation, requested_model=None,
+                    context_stats=codex_context_stats, activity=codex_call_activity,
+                )
                 if not invocation.result.ok:
                     runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
                     _record_invocation_failure(repo_root, run_id, "implement_codex", invocation, provider="codex")

@@ -474,5 +474,57 @@ class CliWiringTests(unittest.TestCase):
             os.chdir(old_cwd)
 
 
+class FastModeContextGatheringTests(ContextReducerTestBase):
+    """v0.11: cli._gather_fast_mode_context() reuses this same reducer to
+    embed real file content into the Codex prompt for the fast/routed
+    (planner-skipping) path -- these tests are about that embedding step,
+    not the reducer's ranking itself (covered above)."""
+
+    def setUp(self):
+        super().setUp()
+        _write(self.repo, "session.py", "def handle_timeout():\n    pass\n")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "add session.py")
+
+    def test_supplied_files_contain_real_content_of_a_ranked_candidate(self):
+        from agent_flow import cli, config as config_mod
+        result = cli._gather_fast_mode_context(self.repo, self.run_id, config_mod.DEFAULT_CONFIG)
+        paths = [p for p, _ in result["supplied_files"]]
+        self.assertIn("session.py", paths)
+        content = dict(result["supplied_files"])["session.py"]
+        self.assertIn("handle_timeout", content)
+
+    def test_stats_byte_counts_are_internally_consistent(self):
+        from agent_flow import cli, config as config_mod
+        result = cli._gather_fast_mode_context(self.repo, self.run_id, config_mod.DEFAULT_CONFIG)
+        stats = result["stats"]
+        actual_supplied_bytes = sum(len(c.encode("utf-8")) for _, c in result["supplied_files"])
+        self.assertEqual(stats["supplied_source_bytes"], actual_supplied_bytes)
+        self.assertEqual(stats["supplied_file_count"], len(result["supplied_files"]))
+        self.assertEqual(stats["context_packet_bytes"], len(result["context_packet_text"].encode("utf-8")))
+
+    def test_supplied_files_never_exceed_the_fixed_file_and_byte_caps(self):
+        from agent_flow import cli, config as config_mod
+        # Add enough additional keyword-matching, non-generated files that
+        # the reducer would rank more than the cap if nothing bounded it.
+        for i in range(10):
+            _write(self.repo, f"session_extra_{i}.py", "def handle_timeout():\n" + ("    x = 1\n" * 500))
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "more session files")
+        result = cli._gather_fast_mode_context(self.repo, self.run_id, config_mod.DEFAULT_CONFIG)
+        self.assertLessEqual(len(result["supplied_files"]), cli._FAST_MODE_MAX_SUPPLIED_FILES)
+        self.assertLessEqual(result["stats"]["supplied_source_bytes"], cli._FAST_MODE_MAX_SUPPLIED_BYTES)
+
+    def test_context_packet_md_is_a_pointer_summary_not_full_content(self):
+        # The context_packet.md written alongside supplied_files stays the
+        # existing lightweight pointer format (see render_context_packet's
+        # own docstring) -- full content only goes into the prompt via
+        # supplied_files, never duplicated into this file too.
+        from agent_flow import cli, config as config_mod
+        result = cli._gather_fast_mode_context(self.repo, self.run_id, config_mod.DEFAULT_CONFIG)
+        self.assertIn("CONTEXT CANDIDATE PACKET", result["context_packet_text"])
+        self.assertLess(len(result["context_packet_text"]), 4000)
+
+
 if __name__ == "__main__":
     unittest.main()
