@@ -810,6 +810,68 @@ class ExternalChangeDetectionTests(unittest.TestCase):
         meta = runstore.load_metadata(self.repo, run_id)
         self.assertFalse(meta.get("external_change_detected"))
 
+    def test_failed_implement_invocation_is_not_reported_as_completed(self):
+        """A quota-exhausted (or otherwise failed) claude invocation during
+        implement must halt, not be silently treated as a successful
+        implementation. Found live 2026-09-13: a real 429 mid-implement
+        produced an `implement: completed` run and a final report claiming
+        success, despite zero code changes -- cmd_implement's CLAUDE/CODEX
+        branches never checked invocation.result.ok, unlike cmd_plan/cmd_qa
+        which both do."""
+        run_id = self.run_id
+        runstore.update_metadata(self.repo, run_id, executor="CLAUDE")
+        runstore.write_run_file(self.repo, run_id, "claude_plan.md", "# plan\n## 推奨executor\nCLAUDE\n")
+        runstore.mark_step(self.repo, run_id, "plan", "completed", executor="CLAUDE")
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            # Simulate a quota-exhausted call: no files touched, ok=False.
+            fake_result = type("R", (), {"ok": False, "exit_code": 1})()
+            return type("Inv", (), {"result": fake_result, "parsed_json": None})()
+
+        original_invoke = claude_adapter.invoke
+        claude_adapter.invoke = fake_invoke
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_implement(argparse.Namespace(
+                run=run_id, dry_run=False, model=None, no_codex=False, claude_only=False,
+            ))
+        finally:
+            os.chdir(old_cwd)
+            claude_adapter.invoke = original_invoke
+        self.assertNotEqual(rc, 0, "a failed AI invocation must not report success (rc=0)")
+        meta = runstore.load_metadata(self.repo, run_id)
+        self.assertEqual(meta.get("steps", {}).get("implement", {}).get("status"), "failed")
+
+    def test_failed_codex_implement_invocation_is_not_reported_as_completed(self):
+        """Same as above, for the CODEX executor branch."""
+        run_id = self.run_id
+        runstore.update_metadata(self.repo, run_id, executor="CODEX")
+        runstore.write_run_file(self.repo, run_id, "claude_plan.md", "# plan\n## 推奨executor\nCODEX\n")
+        runstore.mark_step(self.repo, run_id, "plan", "completed", executor="CODEX")
+
+        def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write", model=None, timeout=None):
+            fake_result = type("R", (), {"ok": False, "exit_code": 1})()
+            return type("Inv", (), {"result": fake_result, "last_message": None})()
+
+        original_available = codex_adapter.is_available
+        original_invoke = codex_adapter.invoke
+        codex_adapter.is_available = lambda: True
+        codex_adapter.invoke = fake_invoke
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_implement(argparse.Namespace(
+                run=run_id, dry_run=False, model=None, no_codex=False, claude_only=False,
+            ))
+        finally:
+            os.chdir(old_cwd)
+            codex_adapter.is_available = original_available
+            codex_adapter.invoke = original_invoke
+        self.assertNotEqual(rc, 0, "a failed Codex invocation must not report success (rc=0)")
+        meta = runstore.load_metadata(self.repo, run_id)
+        self.assertEqual(meta.get("steps", {}).get("implement", {}).get("status"), "failed")
+
 
 class NoDestructiveGitOperationsTests(unittest.TestCase):
     """agent-flow自身のコードにdestructiveなgit操作が実装されていないことの確認"""

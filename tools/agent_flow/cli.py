@@ -910,6 +910,10 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 )
                 codex_used = True
                 runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+                if not invocation.result.ok:
+                    runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
+                    _print(f"Codex呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
+                    return 1
                 post = (
                     f"# Post-implement\n\n実行者: CODEX\n\n"
                     f"exit_code: {invocation.result.exit_code}\n\n"
@@ -945,6 +949,10 @@ def cmd_implement(args: argparse.Namespace) -> int:
                     )
                     runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
                     _record_token_usage(repo_root, run_id, "implement", invocation, requested_model=args.model, policy_model=policy["default"])
+                    if not invocation.result.ok:
+                        runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
+                        _print(f"Claude呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
+                        return 1
                     exit_note = f"exit_code: {invocation.result.exit_code}"
                 except claude_adapter.ClaudeUnavailableError as exc:
                     exit_note = f"claude CLIが利用できません: {exc}"
