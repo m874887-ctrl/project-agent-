@@ -36,7 +36,19 @@ export class Game{
  visible(observer,target){const terrain=this.map[key(target)].terrain;const range=U[observer.type].vision-(arc(observer,target)>1?2:0)-(terrain==='urban'?1:0);if(dist(observer,target)>range)return false;const steps=dist(observer,target);for(let i=1;i<steps;i++){const q=observer.q+(target.q-observer.q)*i/steps,r=observer.r+(target.r-observer.r)*i/steps;let best=null,bd=Infinity;for(const p of Object.values(this.map)){const d=Math.abs(p.q-q)+Math.abs(p.r-r)+Math.abs(p.q+p.r-q-r);if(d<bd){best=p;bd=d}}if(best.terrain==='mountain')return false;}return true}
  detect(dt){for(const o of this.live()){for(const [id,m] of Object.entries(o.intel)){if(this.time-m.time>C.memory)delete o.intel[id];else if(!m.current&&this.visible(o,m)&&!this.live(1-o.side).some(t=>key(t)===key(m)))delete o.intel[id];else m.current=false;}for(const t of this.live(1-o.side)){if(!this.visible(o,t))continue;const efficiency=o.type==='scout'?[0,.4,.65,.85,1][Math.min(4,o.men)]:Math.min(1,.4+o.men/50);const gain=dt*Math.max(.2,(105-this.stealth(t))/30)*(o.type==='scout'?1.5:1)*efficiency;o.progress[t.id]=(o.progress[t.id]||0)+gain;const v=o.progress[t.id];const level=v>=85?3:v>=50?2:v>=20?1:0;if(level)o.intel[t.id]={id:t.id,q:level===1?Math.floor(t.q/2)*2:t.q,r:level===1?Math.floor(t.r/2)*2:t.r,level,time:this.time,current:true,type:level===3?t.type:undefined,category:level>=2?(U[t.type].infantry?'歩兵':'車両・火器'):undefined};}}
  for(const side of [0,1]){const edges=this.links(side);for(let i=0;i<this.live(side).length;i++)for(const [a,b] of edges){const ua=this.units.find(u=>u.id===a),ub=this.units.find(u=>u.id===b);for(const [x,y] of [[ua,ub],[ub,ua]])for(const [id,m] of Object.entries(x.intel)){const old=y.intel[id];if(!old||old.time<m.time||(old.time===m.time&&old.level<m.level))y.intel[id]={...m};}}}}
- advance(){let guard=0;while(this.ready().length&&guard++<100){const next=this.ready()[0].next,dt=next-this.time;this.time=next;for(const u of this.live()){if(u.radioRestore&&u.radioRestore<=this.time){u.equipment=U[u.type].equipment;delete u.radioRestore;}if(u.mobilityUntil<=this.time)u.mobility=0;if(u.stateUntil<=this.time){u.state=u.state==='packing'?'transport':'ready';delete u.stateUntil;}if(this.time-u.lastAct>=20&&T[this.map[key(u)].terrain].cover>0)u.exposure=Math.max(0,u.exposure-dt);const base=this.bases.find(b=>b.side===u.side&&dist(u,b)<=1&&b.hp>0);if(base){u.hp=Math.min(this.maxHP(u),u.hp+dt*.15*base.hp/base.maxHp);if(u.severe&&this.time-u.lastShot>40){u.severe=false;}if(u.evac&&key(u)===key(base)){base.recruits+=u.evac;u.evac=0;}}}this.detect(dt);if(this.ready()[0].side===0||this.winner!==null)break;this.ai(this.ready()[0]);}}
+ // One time-tick: advance to the next ready moment and apply the same
+ // per-tick housekeeping (radio/mobility/state recovery, exposure decay,
+ // base healing/recruits) and detection pass advance() always ran inline.
+ // Returns false when nothing is left to advance to.
+ tick(){if(!this.ready().length)return false;const next=this.ready()[0].next,dt=next-this.time;this.time=next;for(const u of this.live()){if(u.radioRestore&&u.radioRestore<=this.time){u.equipment=U[u.type].equipment;delete u.radioRestore;}if(u.mobilityUntil<=this.time)u.mobility=0;if(u.stateUntil<=this.time){u.state=u.state==='packing'?'transport':'ready';delete u.stateUntil;}if(this.time-u.lastAct>=20&&T[this.map[key(u)].terrain].cover>0)u.exposure=Math.max(0,u.exposure-dt);const base=this.bases.find(b=>b.side===u.side&&dist(u,b)<=1&&b.hp>0);if(base){u.hp=Math.min(this.maxHP(u),u.hp+dt*.15*base.hp/base.maxHp);if(u.severe&&this.time-u.lastShot>40){u.severe=false;}if(u.evac&&key(u)===key(base)){base.recruits+=u.evac;u.evac=0;}}}this.detect(dt);return true;}
+ advance(){let guard=0;while(this.ready().length&&guard++<100){if(!this.tick())break;if(this.ready()[0].side===0||this.winner!==null)break;this.ai(this.ready()[0]);}}
+ // Spectator Mode: identical tick housekeeping and the same ai()/act()
+ // legality path as advance(), but never stops early for side 0 -- both
+ // sides are AI-driven. Advances exactly one unit's action per call so a
+ // caller can pace/highlight/pause between individual actions. Returns
+ // the acting unit's decision (see ai()) or null when there is nothing
+ // left to do (nothing ready, or the game has already been won).
+ spectatorStep(){if(this.winner!==null||!this.tick())return null;if(this.winner!==null||!this.ready().length)return null;return this.ai(this.ready()[0]);}
  path(u,to){const budget=U[u.type].move*(U[u.type].infantry?P[u.posture].move:1)*(u.mobility===1?.5:u.mobility===2?0:1),costs={[key(u)]:0},paths={[key(u)]:[]},queue=[u];while(queue.length){queue.sort((a,b)=>costs[key(a)]-costs[key(b)]);const a=queue.shift();for(const p of adjacent(a)){const cell=this.map[key(p)];if(!cell||this.live().some(v=>v.id!==u.id&&key(v)===key(p)&&(v.side===u.side||(u.intel[v.id]?.current&&u.intel[v.id].level>=2))))continue;let c=T[cell.terrain].move;if(cell.terrain==='trench'&&cell.side!==u.side&&U[u.type].infantry)c=2;const n=costs[key(a)]+c;if(n<=budget&&(costs[key(p)]===undefined||n<costs[key(p)])){costs[key(p)]=n;paths[key(p)]=[...paths[key(a)],p];queue.push(p)}}}return to?{path:paths[key(to)],cost:costs[key(to)]}:{costs,paths}}
  safe(u){return this.time-u.lastShot>=20&&!this.live(1-u.side).some(e=>e.intel[u.id]?.current&&e.intel[u.id].level>=2)}
  damage(u,n){u.hp=Math.max(0,u.hp-n);if(!u.hp){const med=this.live(u.side).find(v=>v.type==='medic'&&!v.emergency&&dist(v,u)<=1);if(U[u.type].infantry&&med){med.emergency=true;u.severe=true;u.hp=this.maxHP(u);this.note(`${u.id} 緊急処置・重症`)}else {u.alive=false;this.note(`${u.id} 戦闘不能`)}}}
@@ -79,7 +91,21 @@ export class Game{
  case 'smoke':need(u.pp.smoke>0,'煙幕不足');u.pp.smoke--;u.exposure=Math.max(0,u.exposure-30);return 10;
  default:throw Error('未実装の行動です');}}
  ai(u){ // Tactical decisions read only this unit's acquired intelligence; no hidden player coordinate lookup.
- const contacts=Object.values(u.intel).filter(m=>m.level>=2).sort((a,b)=>dist(u,a)-dist(u,b));const target=contacts[0];try{if(U[u.type].infantry&&this.bases.some(b=>key(b)===key(u)&&b.side!==u.side)&&!contacts.some(v=>v.current&&dist(v,u)<=1)){this.act(u.id,'capture');return}if(U[u.type].fixed&&u.state==='transport'){this.act(u.id,'deploy');return}if(target&&target.current&&U[u.type].weapon&&dist(u,target)<=W[U[u.type].weapon].range&&u.pp.fire){this.act(u.id,'fire',target);return}const objective=target||this.bases.find(b=>b.side!==u.side);if(objective&&!U[u.type].fixed){const choices=Object.values(this.path(u).paths).filter(p=>p.length).map(p=>p.at(-1)).sort((a,b)=>dist(a,objective)-dist(b,objective));if(choices.length&&dist(choices[0],objective)<dist(u,objective)){this.act(u.id,'move',{...choices[0],facing:direction(u,objective)});return}}this.act(u.id,'scan');}catch{this.act(u.id,'wait')}}
+ // Returns {unit,cmd,params,cost,error?} describing the action actually
+ // taken (via the same act()/perform() legality path below), so a caller
+ // (e.g. Spectator Mode) can display/trace AI decisions without
+ // re-deciding or duplicating this logic.
+ const contacts=Object.values(u.intel).filter(m=>m.level>=2).sort((a,b)=>dist(u,a)-dist(u,b));const target=contacts[0];
+ const run=(cmd,params={})=>({unit:u.id,cmd,params,cost:this.act(u.id,cmd,params)});
+ try{
+  if(U[u.type].infantry&&this.bases.some(b=>key(b)===key(u)&&b.side!==u.side)&&!contacts.some(v=>v.current&&dist(v,u)<=1))return run('capture');
+  if(U[u.type].fixed&&u.state==='transport')return run('deploy');
+  if(target&&target.current&&U[u.type].weapon&&dist(u,target)<=W[U[u.type].weapon].range&&u.pp.fire)return run('fire',target);
+  const objective=target||this.bases.find(b=>b.side!==u.side);
+  if(objective&&!U[u.type].fixed){const choices=Object.values(this.path(u).paths).filter(p=>p.length).map(p=>p.at(-1)).sort((a,b)=>dist(a,objective)-dist(b,objective));if(choices.length&&dist(choices[0],objective)<dist(u,objective))return run('move',{...choices[0],facing:direction(u,objective)});}
+  return run('scan');
+ }catch(e){this.act(u.id,'wait');return {unit:u.id,cmd:'wait',params:{},cost:C.wait,error:e.message};}
+ }
  serialize(){return JSON.stringify({...this,wires:this.wires.map(s=>[...s])})}
  restore(s){Object.assign(this,JSON.parse(s));this.wires=this.wires.map(s=>new Set(s));return this}
 }

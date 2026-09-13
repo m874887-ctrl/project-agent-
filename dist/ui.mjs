@@ -9,6 +9,67 @@ const stateNames={ready:'準備完了',transport:'輸送状態',deploying:'展�
 const names={ambush:'待ち伏せ',wait:'待機',scan:'索敵',hide:'隠匿',move:'移動先を指定',fire:'通常射撃',suppress:'制圧射撃',at:'対戦車射撃',assault:'肉薄攻撃',split:'6人分割',merge:'再統合',dig:'塹壕構築',clear:'地雷除去',breach:'爆破突破',bridge:'橋設置／破壊',repair:'応急修理',deploy:'展開',pack:'撤収',resupply:'弾薬補給',recruit:'補充人員生成',load:'人員搭載',replace:'人員交代',heal:'治療',capture:'占領',surrender:'降伏勧告',disarm:'武装破壊',wire:'通信線接続',smoke:'煙幕',snipe:'通信要員狙撃'};
 let g=new Game(),selected=g.ready()[0].id,target=null,plan=new MovePlan(g,selected),aiming=false,hover=null;
 let movement=new Map(),attacks=new Set(),projection=null,cacheKey='';
+// Spectator Mode (AI vs AI observation). Both sides are driven by
+// Game.spectatorStep(), which reuses the exact same ai()/act() legality
+// path as normal Human vs AI play (see engine.mjs) -- nothing here
+// re-implements move/attack legality, and nothing here gives either
+// side's AI any information beyond what Game.ai() itself already reads
+// (each unit's own accumulated intel). This module only decides *when*
+// to call spectatorStep() and how to display what it reports back.
+let spectatorMode=false,spectatorPaused=true,spectatorSpeed=1,spectatorTimerId=null,spectatorLast=null,spectatorEvents=[];
+function unitLabel(id){const u=g.units.find(x=>x.id===id);return u?`${u.id} ${U[u.type].name}（${u.side===0?'西方':'東方'}）`:id}
+// Captures level AND current (actively observed vs last-known-but-not-
+// currently-confirmed) per contact, plus q/r, so diffIntel() can report
+// every direction of change detect() can produce: new discovery, level
+// upgrade, gaining/losing active contact, and the entry disappearing
+// entirely (memory expiry or a confirmed-empty check).
+function snapshotIntel(){const snap={};for(const u of g.live())snap[u.id]=Object.fromEntries(Object.entries(u.intel).map(([id,m])=>[id,{level:m.level,current:m.current,q:m.q,r:m.r}]));return snap}
+const levelName=lvl=>({1:'兆候',2:'接触',3:'識別'}[lvl]||String(lvl));
+function diffIntel(before,after){
+  const changes=[];
+  for(const u of g.live()){
+    const b=before[u.id]||{},a=after[u.id]||{};
+    for(const id of new Set([...Object.keys(b),...Object.keys(a)])){
+      const bb=b[id],aa=a[id];
+      if(!bb&&aa)changes.push(`${unitLabel(u.id)}が${id}を新たに発見（${levelName(aa.level)}）`);
+      else if(bb&&!aa)changes.push(`${unitLabel(u.id)}が${id}の位置情報を失った（記憶期限切れまたは現地確認）`);
+      else if(bb.level!==aa.level)changes.push(`${unitLabel(u.id)}の${id}への情報が更新（${levelName(bb.level)}→${levelName(aa.level)}）`);
+      else if(bb.current!==aa.current)changes.push(`${unitLabel(u.id)}が${id}を${aa.current?'再捕捉':'見失った（最終確認位置のみ）'}`);
+    }
+  }
+  return changes;
+}
+function spectatorIntervalMs(){return {0.25:4000,0.5:2000,1:1000}[spectatorSpeed]||1000}
+function stopSpectatorTimer(){if(spectatorTimerId){clearTimeout(spectatorTimerId);spectatorTimerId=null}}
+function doSpectatorStep(){
+  const before=snapshotIntel();
+  // Snapshot position/next for every currently-ready unit -- we don't
+  // know which one spectatorStep() will pick until it returns, but only
+  // units ready this tick are eligible actors.
+  const beforeState={};for(const u of g.ready())beforeState[u.id]={q:u.q,r:u.r,next:u.next};
+  const result=g.spectatorStep();
+  if(!result){spectatorPaused=true;stopSpectatorTimer();render();return false}
+  const changes=diffIntel(before,snapshotIntel());
+  const pre=beforeState[result.unit],actor=g.units.find(x=>x.id===result.unit);
+  // act() returns perform()'s base cost, not the equipment-weight-adjusted
+  // delay actually added to next (see engine.mjs actionDelay()) -- derive
+  // the real elapsed TU from the unit's own next before/after instead of
+  // trusting result.cost verbatim, so the displayed number always matches
+  // what actually happened to the clock.
+  result.delay=pre&&actor?actor.next-pre.next:result.cost;
+  result.from=pre?{q:pre.q,r:pre.r}:null;
+  spectatorLast=result;
+  for(const c of changes)spectatorEvents.unshift(`[${g.time} TU] ${c}`);
+  spectatorEvents=spectatorEvents.slice(0,50);
+  render();
+  return true;
+}
+function scheduleSpectatorLoop(){
+  stopSpectatorTimer();
+  if(!spectatorMode||spectatorPaused)return;
+  const ok=doSpectatorStep();
+  if(ok&&spectatorMode&&!spectatorPaused)spectatorTimerId=setTimeout(scheduleSpectatorLoop,spectatorIntervalMs());
+}
 const pos=p=>({x:45+Math.sqrt(3)*26*(p.q+p.r/2),y:42+39*p.r});
 const polygon=(p,size=25)=>{const {x,y}=pos(p);return Array.from({length:6},(_,i)=>{const a=(i*60-30)*Math.PI/180;return `${x+size*Math.cos(a)},${y+size*Math.sin(a)}`}).join(' ')};
 const coords=p=>`${p.q}:${p.r}`;
@@ -21,6 +82,7 @@ function refreshQueries(){
 }
 function choose(id){selected=id;plan=new MovePlan(g,id);target=null;hover=null;aiming=false;render();}
 function render(){
+  if(spectatorMode){renderSpectator();return}
   const u=g.live(0).find(v=>v.id===selected)||g.live(0)[0];
   $('victory').textContent=g.winner===null?'':g.winner===0?'西方遠征隊の勝利：東岸陣地をすべて確保しました。':'西方遠征隊の敗北：陣地をすべて奪われました。';
   if(!u){message('全部隊が戦闘不能です。再開始できます。');return}
@@ -35,6 +97,62 @@ function render(){
   $('log').innerHTML=g.log.map(s=>`<div>${s}</div>`).join('');
   $('attackmode').value=plan.kind;$('mapmode').disabled=!!plan.destination;
   $('rangeinfo').textContent=`移動 ${movement.size}hex / ${modes[plan.kind]} ${attacks.size}hex${attacks.size?'':'（現在の条件で射撃可能な地点なし）'}`;
+}
+function renderSpectator(){
+  $('victory').textContent=g.winner===null?'':g.winner===0?'西方遠征隊の勝利：東岸陣地をすべて確保しました。':'西方遠征隊の敗北：陣地をすべて奪われました。';
+  $('time').textContent=`${g.time} TU`;
+  $('resources').textContent=`補給 西${g.resources[0]}・東${g.resources[1]} / 指揮 西${g.cp[0]}・東${g.cp[1]}`;
+  $('queue').innerHTML='';
+  $('spectator-pause').textContent=spectatorPaused?'再生':'一時停止';
+  $('spectator-pause').disabled=!!(g.winner!==null||!g.live().length);
+  renderSpectatorMap();
+  renderSpectatorStatus();
+  $('log').innerHTML=g.log.map(s=>`<div>${s}</div>`).join('');
+}
+function renderSpectatorMap(){
+  let svg='';
+  for(const c of Object.values(g.map)){
+    const p=pos(c);
+    svg+=`<g data-hex="${key(c)}"><polygon points="${polygon(c)}" fill="${T[c.terrain].color}" stroke="#72827255"/><text x="${p.x}" y="${p.y+18}" fill="#c8d1c099" text-anchor="middle" font-size="9">${coords(c)}</text>${['forest','mountain','trench'].includes(c.terrain)?`<text x="${p.x}" y="${p.y+4}" fill="#a8bdaa88" text-anchor="middle" font-size="17">${c.terrain==='forest'?'♠':c.terrain==='mountain'?'△':'≡'}</text>`:''}</g>`;
+  }
+  svg+='<g pointer-events="none" aria-hidden="true">';
+  for(const b of g.bases){const p=pos(b);svg+=`<text x="${p.x}" y="${p.y-11}" text-anchor="middle" fill="${b.side?'#f49b86':'#ead299'}" font-size="24">⚑</text>`;}
+  for(const m of g.mines.filter(m=>m.strength)){const p=pos(m);svg+=`<text x="${p.x+12}" y="${p.y-8}" fill="#f1ac70" font-size="18">×</text>`;}
+  // Spectator Mode is a deliberately omniscient viewpoint for the human
+  // observer (both sides' true positions), separate from Game.ai()'s own
+  // decision-making -- which still only ever reads the acting unit's own
+  // .intel (see engine.mjs). Showing both sides here does not give either
+  // side's AI any information it would not otherwise have.
+  for(const v of g.live()){
+    const p=pos(v),isActor=spectatorLast&&spectatorLast.unit===v.id;
+    svg+=`<g data-current-unit="${v.id}" class="${isActor?'spectator-actor':''}"><circle cx="${p.x}" cy="${p.y}" r="16" fill="${v.side===0?'#173e37':'#3e2321'}" stroke="${v.side===0?'#91b6a0':'#e0958a'}" stroke-width="2"/><text x="${p.x}" y="${p.y+5}" text-anchor="middle" fill="#e3eee4" font-size="13" font-weight="bold">${U[v.type].symbol}</text>${arrow(v,v.facing,v.side===0?'#f6e2ae':'#f2b79a')}</g>`;
+  }
+  if(spectatorLast&&spectatorLast.cmd==='fire'&&spectatorLast.params?.q!==undefined){
+    const t=pos(spectatorLast.params);
+    svg+=`<circle cx="${t.x}" cy="${t.y}" r="22" fill="none" stroke="#ff8a65" stroke-width="3" stroke-dasharray="4 3"/>`;
+  }
+  if(spectatorLast&&spectatorLast.cmd==='move'&&spectatorLast.from){
+    const actor=g.units.find(x=>x.id===spectatorLast.unit);
+    if(actor){const o=pos(spectatorLast.from),d=pos(actor);svg+=`<circle cx="${o.x}" cy="${o.y}" r="18" fill="none" stroke="#a6d7a6" stroke-width="2" stroke-dasharray="3 3"/><line x1="${o.x}" y1="${o.y}" x2="${d.x}" y2="${d.y}" stroke="#a6d7a6" stroke-width="2" stroke-dasharray="5 4"/>`;}
+  }
+  svg+='</g>';
+  const width=Math.ceil(Math.max(...Object.values(g.map).map(c=>pos(c).x))+35),height=Math.ceil(Math.max(...Object.values(g.map).map(c=>pos(c).y))+46);
+  $('map').style.setProperty('--map-width',`${width}px`);
+  $('map').innerHTML=`<svg viewBox="0 0 ${width} ${height}" aria-label="観戦モード：全部隊表示">${svg}</svg>`;
+}
+function renderSpectatorStatus(){
+  const r=spectatorLast;
+  if(!r){
+    $('spectator-status').textContent=g.winner!==null?'決着がつきました。「再開始」から新しい観戦を始められます。':'観戦モードを開始しました。「再生」または「1手進める」を押してください。';
+  }else{
+    const actor=g.units.find(x=>x.id===r.unit);
+    const detail=r.cmd==='move'&&r.params?.q!==undefined?` → ${coords(r.params)}`:r.cmd==='fire'&&r.params?.id?` → ${r.params.id}（${coords(r.params)}）`:'';
+    const ready=g.ready();
+    const nextText=ready.length?ready.map(u=>`${unitLabel(u.id)}（${u.next} TU）`).join('、'):'（なし）';
+    const actionName={...names,move:'移動'}[r.cmd]||r.cmd;
+    $('spectator-status').innerHTML=`<div><b>${unitLabel(r.unit)}</b> が <b>${actionName}</b>${detail} を実行（消費 ${r.delay} TU・次回行動 ${actor?actor.next:'?'} TU）</div><div>現在 ${g.time} TU ／ 次に行動可能：${nextText}</div>`;
+  }
+  $('spectator-events').innerHTML=spectatorEvents.length?spectatorEvents.map(s=>`<div>${s}</div>`).join(''):'<div>まだdetection状態の変化はありません。</div>';
 }
 function renderMap(u){
   const overlay=$('overlay').value,marks=Object.values(u.intel).filter(m=>m.current||overlay==='memory');
@@ -103,11 +221,11 @@ function confirmMove(){try{plan.commit();finishAction('移動を実行しまし�
 function finishAction(text){g.advance();selected=g.ready().find(u=>u.side===0)?.id||selected;plan=new MovePlan(g,selected);hover=null;aiming=false;target=null;render();message(text)}
 function run(cmd,extra={}){try{const u=g.units.find(v=>v.id===selected),friend=target&&g.live(0).find(v=>key(v)===key(target)&&v.id!==selected),mark=target&&Object.values(u.intel).find(v=>key(v)===key(target));g.act(selected,cmd,{...(target||{}),target:friend?.id||mark?.id||(target&&g.bases.some(b=>b.side===0&&key(b)===key(target))?key(target):undefined),facing:plan.facing,...extra});finishAction(`${names[cmd]||cmd} 完了。`)}catch(e){message(e.message)}}
 function hexFromEvent(e){const el=e.target.closest('[data-hex]');return el?g.map[el.dataset.hex]:null}
-function clickHex(p){if(!p)return;target={q:p.q,r:p.r};hover=null;if($('mapmode').value==='target'&&!plan.destination){render();message('行動対象を選択しました。右パネルで射撃・工兵作業などを実行してください。');return}if(aiming&&projection){try{plan.aim(p);aiming=false;render();message('移動＋射撃の予定を追加しました。内容を確認して実行してください。')}catch(e){message(e.message)}return}if(movement.has(key(p)))stage(p);else {render();message(projection?'この地点には移動できません。予定は維持しています。':'対象地点を選択しました。移動範囲外です。')}}
+function clickHex(p){if(!p||spectatorMode)return;target={q:p.q,r:p.r};hover=null;if($('mapmode').value==='target'&&!plan.destination){render();message('行動対象を選択しました。右パネルで射撃・工兵作業などを実行してください。');return}if(aiming&&projection){try{plan.aim(p);aiming=false;render();message('移動＋射撃の予定を追加しました。内容を確認して実行してください。')}catch(e){message(e.message)}return}if(movement.has(key(p)))stage(p);else {render();message(projection?'この地点には移動できません。予定は維持しています。':'対象地点を選択しました。移動範囲外です。')}}
 $('map').onclick=e=>clickHex(hexFromEvent(e));
 $('map').onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();clickHex(hexFromEvent(e))}if(e.key==='Escape')cancelPlan()};
-$('map').onpointermove=e=>{const p=hexFromEvent(e);const next=!aiming&&p&&movement.has(key(p))?p:null;if((next&&key(next))!==(hover&&key(hover))){hover=next;drawPreview()}};
-$('map').onpointerleave=()=>{hover=null;drawPreview()};
+$('map').onpointermove=e=>{if(spectatorMode)return;const p=hexFromEvent(e);const next=!aiming&&p&&movement.has(key(p))?p:null;if((next&&key(next))!==(hover&&key(hover))){hover=next;drawPreview()}};
+$('map').onpointerleave=()=>{if(spectatorMode)return;hover=null;drawPreview()};
 $('overlay').onchange=render;
 $('mapmode').onchange=()=>{hover=null;target=null;render();message($('mapmode').value==='target'?'対象hexを選び、右パネルで行動を実行してください。':'移動可能hexを選び、予定を確認してください。')};
 $('attackmode').onchange=()=>{plan.setKind($('attackmode').value);hover=null;aiming=false;render()};
@@ -115,6 +233,17 @@ $('help').onclick=()=>$('guide').showModal();
 $('save').onclick=()=>{try{localStorage.setItem('hex-front-v1',g.serialize());message('戦況を保存しました。予定は保存に含まれません。')}catch{message('保存できません。')}};
 $('load').onclick=()=>{try{const s=localStorage.getItem('hex-front-v1');if(!s)throw Error('保存がありません');g=new Game().restore(s);choose(g.live(0)[0].id);message('戦況を読み込みました。')}catch(e){message(e.message)}};
 $('reset').onclick=()=>{if(confirm('現在の戦況を破棄して再開始しますか？')){g=new Game();choose(g.ready()[0].id);message('作戦を再開始しました。')}};
+$('spectator-toggle').onclick=()=>{
+  spectatorMode=!spectatorMode;spectatorPaused=true;stopSpectatorTimer();spectatorLast=null;spectatorEvents=[];
+  document.body.classList.toggle('spectator-active',spectatorMode);
+  $('spectator-toggle').setAttribute('aria-pressed',spectatorMode?'true':'false');
+  $('spectator-bar').hidden=!spectatorMode;
+  if(!spectatorMode){const first=g.live(0).find(v=>g.ready().includes(v))||g.live(0)[0];if(first)choose(first.id);else render()}
+  else render();
+};
+$('spectator-speed').onchange=()=>{spectatorSpeed=Number($('spectator-speed').value)};
+$('spectator-pause').onclick=()=>{spectatorPaused=!spectatorPaused;if(!spectatorPaused)scheduleSpectatorLoop();else{stopSpectatorTimer();render()}};
+$('spectator-step').onclick=()=>{spectatorPaused=true;stopSpectatorTimer();doSpectatorStep()};
 render();
 if(!localStorage.getItem('hex-front-guide-shown')){$('guide').showModal();localStorage.setItem('hex-front-guide-shown','1')}
 // Existing optional agent interface: stage movement first; commit is explicit.
