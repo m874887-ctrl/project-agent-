@@ -83,8 +83,8 @@ DEFAULT_CONFIG = {
     # meant to feed a routing policy (see docs/AGENT_FLOW.md's Provider
     # Routing design note) without ever being treated as a measurement.
     "providers": {
-        "claude": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None},
-        "codex": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None},
+        "claude": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None, "resource_updated_at": None, "resource_source": None},
+        "codex": {"quota": "unknown", "budget_hint": "unknown", "remaining_capacity_hint": "unknown", "reset_at": None, "resource_updated_at": None, "resource_source": None},
         "local": {"availability": "unavailable", "budget_hint": "unknown"},
     },
     # Reset-Aware Resource Rebalance v1 (see resource_rebalance.py /
@@ -324,6 +324,160 @@ def provider_reset_at(config: dict, provider: str) -> Optional[str]:
     safe fallback), not this accessor."""
     value = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("reset_at")
     return value if isinstance(value, str) and value.strip() else None
+
+
+VALID_CAPACITY_HINTS = ("low", "medium", "high", "unknown")
+VALID_PROVIDERS = ("claude", "codex")
+ISO_FMT = "%Y-%m-%dT%H:%M:%S%z"
+_RELATIVE_PATTERN = None  # lazy-compiled
+
+
+def _relative_re():
+    global _RELATIVE_PATTERN
+    if _RELATIVE_PATTERN is None:
+        import re
+        _RELATIVE_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)\s*(h|d|m)$", re.IGNORECASE)
+    return _RELATIVE_PATTERN
+
+
+def parse_relative_time(value: str, *, now: str | None = None) -> str:
+    """Convert '6h', '2d', '30m' to an absolute ISO-8601 timestamp string.
+    Returns the absolute timestamp. Raises ValueError on bad input."""
+    from datetime import datetime, timedelta, timezone
+    m = _relative_re().match(value.strip())
+    if not m:
+        raise ValueError(f"相対時間の形式が不正です: {value!r}（例: 6h, 2d, 30m）")
+    amount = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "h":
+        delta = timedelta(hours=amount)
+    elif unit == "d":
+        delta = timedelta(days=amount)
+    elif unit == "m":
+        delta = timedelta(minutes=amount)
+    else:
+        raise ValueError(f"未対応の単位: {unit}")
+    if now:
+        now_dt = datetime.strptime(now, ISO_FMT)
+    else:
+        now_dt = datetime.now().astimezone()
+    target = now_dt + delta
+    return target.strftime(ISO_FMT)
+
+
+def parse_reset_time(value: str, *, now: str | None = None) -> str:
+    """Accept either an absolute ISO-8601 timestamp or a relative offset
+    (6h, 2d, 30m). Returns an absolute ISO-8601 string. Raises ValueError."""
+    from datetime import datetime
+    value = value.strip()
+    if _relative_re().match(value):
+        return parse_relative_time(value, now=now)
+    try:
+        datetime.strptime(value, ISO_FMT)
+        return value
+    except ValueError:
+        pass
+    raise ValueError(f"reset時刻の形式が不正です: {value!r}（ISO-8601例: 2026-09-14T18:00:00+0900 または相対: 6h, 2d）")
+
+
+def provider_resource_updated_at(config: dict, provider: str) -> str | None:
+    value = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("resource_updated_at")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def provider_resource_source(config: dict, provider: str) -> str | None:
+    value = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("resource_source")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _load_raw_config(repo_root: str) -> dict:
+    """Load the raw user-written .agent-flow.json (not merged with defaults)."""
+    path = os.path.join(repo_root, CONFIG_FILENAME)
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def _save_raw_config(repo_root: str, raw: dict) -> None:
+    path = os.path.join(repo_root, CONFIG_FILENAME)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(raw, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+
+
+def update_resource_state(
+    repo_root: str, provider: str, *,
+    capacity: str | None = None,
+    reset_at: str | None = None,
+    source: str = "manual",
+    now: str | None = None,
+) -> dict:
+    """Update a provider's resource state in .agent-flow.json.
+    Returns the updated provider section."""
+    if provider not in VALID_PROVIDERS:
+        raise ValueError(f"不正なprovider: {provider!r}（{', '.join(VALID_PROVIDERS)}のいずれか）")
+    if capacity is not None and capacity not in VALID_CAPACITY_HINTS:
+        raise ValueError(f"不正なcapacity: {capacity!r}（{', '.join(VALID_CAPACITY_HINTS)}のいずれか）")
+
+    raw = _load_raw_config(repo_root)
+    if "providers" not in raw:
+        raw["providers"] = {}
+    if provider not in raw["providers"]:
+        raw["providers"][provider] = {}
+
+    prov = raw["providers"][provider]
+    if capacity is not None:
+        prov["remaining_capacity_hint"] = capacity
+    if reset_at is not None:
+        prov["reset_at"] = reset_at
+
+    from datetime import datetime
+    if now:
+        prov["resource_updated_at"] = now
+    else:
+        prov["resource_updated_at"] = datetime.now().astimezone().strftime(ISO_FMT)
+    prov["resource_source"] = source
+
+    _save_raw_config(repo_root, raw)
+    return prov
+
+
+def clear_resource_state(repo_root: str, provider: str) -> None:
+    """Reset a provider's resource state to defaults in .agent-flow.json."""
+    if provider not in VALID_PROVIDERS:
+        raise ValueError(f"不正なprovider: {provider!r}（{', '.join(VALID_PROVIDERS)}のいずれか）")
+
+    raw = _load_raw_config(repo_root)
+    if "providers" not in raw or provider not in raw.get("providers", {}):
+        return
+    prov = raw["providers"][provider]
+    for key in ("remaining_capacity_hint", "reset_at", "resource_updated_at", "resource_source"):
+        prov.pop(key, None)
+    if not prov:
+        del raw["providers"][provider]
+    if not raw.get("providers"):
+        raw.pop("providers", None)
+    _save_raw_config(repo_root, raw)
+
+
+def is_resource_state_stale(config: dict, provider: str, *, now: str | None = None, stale_hours: float = 12.0) -> bool | None:
+    """True if the resource state for this provider was last updated more than
+    stale_hours ago. None if updated_at is not set (unknown freshness)."""
+    from datetime import datetime
+    updated_at = provider_resource_updated_at(config, provider)
+    if not updated_at:
+        return None
+    try:
+        updated_dt = datetime.strptime(updated_at, ISO_FMT)
+    except ValueError:
+        return None
+    if now:
+        now_dt = datetime.strptime(now, ISO_FMT)
+    else:
+        now_dt = datetime.now().astimezone()
+    hours = (now_dt - updated_dt).total_seconds() / 3600.0
+    return hours > stale_hours
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:

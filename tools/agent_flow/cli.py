@@ -909,7 +909,9 @@ def _print_resource_state(repo_root: str, config: dict) -> None:
     for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
         pressure = resource_rebalance.reset_pressure(config, provider)
         reset_note = pressure.reset_at or "(未設定)"
-        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} reset_pressure={pressure.pressure}")
+        stale = config_mod.is_resource_state_stale(config, provider)
+        stale_mark = " [STALE]" if stale is True else ""
+        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} reset_pressure={pressure.pressure}{stale_mark}")
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -3269,6 +3271,115 @@ def cmd_preprocess_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_resource(args: argparse.Namespace) -> int:
+    """Resource state management for Reset-Aware Resource Rebalance."""
+    subcmd = getattr(args, "resource_cmd", None)
+    if subcmd == "status":
+        return _cmd_resource_status(args)
+    elif subcmd == "set":
+        return _cmd_resource_set(args)
+    elif subcmd == "clear":
+        return _cmd_resource_clear(args)
+    else:
+        _print("サブコマンドを指定してください: status, set, clear")
+        return 1
+
+
+def _cmd_resource_status(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    _print("RESOURCE STATE")
+    for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
+        pressure = resource_rebalance.reset_pressure(config, provider)
+        updated_at = config_mod.provider_resource_updated_at(config, provider)
+        source = config_mod.provider_resource_source(config, provider)
+        stale = config_mod.is_resource_state_stale(config, provider)
+        stale_mark = ""
+        if stale is True:
+            stale_mark = " [STALE]"
+        elif stale is None and pressure.capacity_hint != "unknown":
+            stale_mark = " [updated_at未記録]"
+        reset_display = pressure.reset_at or "未設定"
+        if pressure.hours_until_reset is not None and pressure.hours_until_reset > 0:
+            h = int(pressure.hours_until_reset)
+            m = int((pressure.hours_until_reset - h) * 60)
+            reset_display += f" (残り{h}h{m:02d}m)"
+        elif pressure.hours_until_reset is not None and pressure.hours_until_reset <= 0:
+            reset_display += " (期限切れ)"
+        _print(f"\n  {provider.upper()}")
+        _print(f"    capacity     : {pressure.capacity_hint}")
+        _print(f"    reset        : {reset_display}")
+        _print(f"    pressure     : {pressure.pressure}")
+        _print(f"    source       : {source or '未設定'}")
+        _print(f"    updated      : {updated_at or '未設定'}{stale_mark}")
+    _print("")
+    return 0
+
+
+def _cmd_resource_set(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    provider = args.provider
+
+    capacity = getattr(args, "capacity", None)
+    reset_at_raw = getattr(args, "reset_at", None)
+    reset_in_raw = getattr(args, "reset_in", None)
+
+    if capacity is None and reset_at_raw is None and reset_in_raw is None:
+        _print("--capacity, --reset-at, --reset-in のいずれかを指定してください。")
+        return 1
+
+    if reset_at_raw and reset_in_raw:
+        _print("--reset-at と --reset-in は同時に指定できません。")
+        return 1
+
+    reset_at = None
+    if reset_at_raw:
+        try:
+            reset_at = config_mod.parse_reset_time(reset_at_raw)
+        except ValueError as exc:
+            _print(str(exc))
+            return 1
+    elif reset_in_raw:
+        try:
+            reset_at = config_mod.parse_relative_time(reset_in_raw)
+        except ValueError as exc:
+            _print(str(exc))
+            return 1
+
+    try:
+        result = config_mod.update_resource_state(
+            repo_root, provider, capacity=capacity, reset_at=reset_at,
+        )
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+
+    _print(f"{provider} resource state を更新しました:")
+    _print(f"  remaining_capacity_hint: {result.get('remaining_capacity_hint', 'unknown')}")
+    _print(f"  reset_at: {result.get('reset_at') or '未設定'}")
+    _print(f"  updated_at: {result.get('resource_updated_at')}")
+    _print(f"  source: {result.get('resource_source')}")
+
+    config = _load_config(repo_root)
+    pressure = resource_rebalance.reset_pressure(config, provider)
+    _print(f"  reset_pressure: {pressure.pressure} ({pressure.reason})")
+    return 0
+
+
+def _cmd_resource_clear(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    provider = args.provider
+
+    try:
+        config_mod.clear_resource_state(repo_root, provider)
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+
+    _print(f"{provider} resource state をクリアしました。")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """v0.9: read-only environment diagnostics -- the first command a
     fresh machine/fresh user should run. Never installs anything, never
@@ -3628,6 +3739,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_continue.add_argument("--run", default=None, help="対象run_id（省略時は現在のrun）")
     p_continue.add_argument("--session", action="store_true", help="run単位ではなくsession（long-run全体）のactive budget gateを再開する")
     p_continue.set_defaults(func=cmd_continue)
+
+    p_resource = sub.add_parser(
+        "resource",
+        help="provider resource stateの確認・設定（remaining_capacity_hint/reset_at、Reset-Aware Resource Rebalance v1用）",
+    )
+    resource_sub = p_resource.add_subparsers(dest="resource_cmd", required=True)
+    resource_sub.add_parser("status", help="provider resource stateを表示する").set_defaults(func=cmd_resource)
+    p_res_set = resource_sub.add_parser("set", help="providerのresource stateを設定する")
+    p_res_set.add_argument("provider", choices=list(config_mod.VALID_PROVIDERS), help="対象provider")
+    p_res_set.add_argument("--capacity", choices=list(config_mod.VALID_CAPACITY_HINTS), default=None,
+                           help="remaining_capacity_hint（low/medium/high/unknown）")
+    p_res_set.add_argument("--reset-at", default=None, help="次回reset時刻（ISO-8601、例: 2026-09-14T18:00:00+0900）")
+    p_res_set.add_argument("--reset-in", default=None, help="次回resetまでの相対時間（例: 6h, 2d, 30m）")
+    p_res_set.set_defaults(func=cmd_resource)
+    p_res_clear = resource_sub.add_parser("clear", help="providerのresource stateをクリアする")
+    p_res_clear.add_argument("provider", choices=list(config_mod.VALID_PROVIDERS), help="対象provider")
+    p_res_clear.set_defaults(func=cmd_resource)
 
     sub.add_parser("lock-status", help="ロック状態を表示").set_defaults(func=cmd_lock_status)
     p_unlock = sub.add_parser("unlock", help="ロックを解除")

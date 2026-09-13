@@ -2524,6 +2524,61 @@ cost取得手段は引き続き存在しない）。
 接続、Dashboard改修、speed mode、学習型adaptive routing、
 Vector DB/embeddings、HEX FRONT本体——指示どおり一切着手していない。
 
+## v1.1 Resource State Input（2026-09-14）
+
+v1 Reset-Aware Resource Rebalanceの日常運用性改善。
+`.agent-flow.json`を直接編集しなくても、CLIからprovider resource stateを設定・確認・クリアできるようにした。
+
+### Resource State CLI
+
+```bash
+# 現在のresource stateを一覧表示
+agent-flow resource status
+
+# providerのcapacity/reset時刻を設定
+agent-flow resource set claude --capacity high --reset-in 6h
+agent-flow resource set codex --capacity medium --reset-at "2026-09-14T18:00:00+0900"
+
+# 複数フィールドを同時に設定
+agent-flow resource set claude --capacity high --reset-in 2d
+
+# providerのresource stateをクリア（デフォルトへ戻す）
+agent-flow resource clear claude
+```
+
+### 相対時間
+
+`--reset-in` は `6h`（6時間後）、`2d`（2日後）、`30m`（30分後）の形式を受け付ける。
+内部的にはローカルタイムゾーンの絶対ISO-8601タイムスタンプへ正規化して保存する。
+`--reset-at` は従来どおり絶対ISO-8601タイムスタンプ。両者を同時指定はできない。
+
+### Freshness tracking
+
+`resource set` コマンドは自動的に以下を記録する：
+- `resource_updated_at`: 設定変更時刻（ISO-8601）
+- `resource_source`: 設定元（現在は `manual` のみ）
+
+`resource status` と `agent-flow status` は12時間以上未更新の場合 `[STALE]` マークを表示。
+`doctor` も同様にstale状態を警告し、`agent-flow resource set` での更新を促す。
+
+reset_atを過ぎた後にcapacityを推測することは一切行わない（設計方針通り）。
+古い情報はSTALEとして表示し、人間に更新を促すのみ。
+
+### 既存Reset-Awareとの接続
+
+`resource set` で設定した値は `.agent-flow.json` の `providers` セクションに直接書き込まれるため、
+次の `agent-flow new` / `agent-flow run` 実行時に `resource_rebalance.rebalance()` が即座に反映する。
+別のresource cacheは存在しない。config/stateが唯一のsource of truth。
+
+### テスト
+
+19テスト追加（計588、全PASS）：
+- capacity set / reset-at set / reset-in set / clear
+- unknown default / invalid capacity rejection / invalid time rejection
+- past reset safe handling / stale detection / freshness tracking
+- rebalance即時反映 / LOW不変 / HIGH不変 / far reset→通常routing
+- parse_reset_time absolute/relative/garbage
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

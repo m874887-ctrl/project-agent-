@@ -196,10 +196,22 @@ def check_resource_state(repo_root: str, config: dict) -> list:
     results = []
     for provider in ("claude", "codex"):
         pressure = resource_rebalance.reset_pressure(config, provider)
+        updated_at = config_mod.provider_resource_updated_at(config, provider)
+        source = config_mod.provider_resource_source(config, provider)
+        stale = config_mod.is_resource_state_stale(config, provider)
+        notes = [f"reset_at: {pressure.reset_at or '未設定'}", pressure.reason]
+        if updated_at:
+            notes.append(f"updated_at: {updated_at} (source: {source or '不明'})")
+        if stale is True:
+            notes.append("⚠ resource stateが古くなっています（12時間以上未更新）。agent-flow resource set で更新してください。")
+        elif stale is None and pressure.capacity_hint not in ("unknown",):
+            notes.append("updated_atが記録されていません。agent-flow resource set コマンドで設定すると鮮度が追跡されます。")
+        detail = f"capacity_hint={pressure.capacity_hint} reset_pressure={pressure.pressure}"
+        if stale is True:
+            detail += " [STALE]"
         results.append(CheckResult(
             category="resource", name=f"provider.{provider}", found=True,
-            detail=f"capacity_hint={pressure.capacity_hint} reset_pressure={pressure.pressure}",
-            notes=[f"reset_at: {pressure.reset_at or '未設定'}", pressure.reason],
+            detail=detail, notes=notes,
         ))
     session_raw = runstore.load_session_time_control(repo_root)
     if session_raw:
