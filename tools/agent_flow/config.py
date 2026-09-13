@@ -66,6 +66,17 @@ DEFAULT_CONFIG = {
         # run unless a human raises this explicitly.
         "max_opus_calls_per_run": 1,
     },
+    # Provider availability / budget hints (v0.10). Neither CLI reports a
+    # real-time remaining-quota figure, so "quota" always stays "unknown"
+    # here -- inventing a number would contradict metrics.py's core rule.
+    # "budget_hint" is a human-set signal only (LOW/MEDIUM/HIGH/UNKNOWN),
+    # meant to feed a routing policy (see docs/AGENT_FLOW.md's Provider
+    # Routing design note) without ever being treated as a measurement.
+    "providers": {
+        "claude": {"quota": "unknown", "budget_hint": "unknown"},
+        "codex": {"quota": "unknown", "budget_hint": "unknown"},
+        "local": {"availability": "unavailable", "budget_hint": "unknown"},
+    },
     # Sustained Throughput Benchmark (v0.7, see docs/AGENT_FLOW.md). Model
     # names here are opaque strings this project never validates or
     # assumes exist -- they reuse the same abstract family labels already
@@ -252,6 +263,22 @@ def detect_model_policy_drift(policy: dict, config: dict) -> Optional[dict]:
         "current_escalation": current_escalation,
         "action": "run continues using locked policy",
     }
+
+
+VALID_BUDGET_HINTS = ("low", "medium", "high", "unknown")
+
+
+def budget_hint(config: dict, provider: str) -> str:
+    """A project's self-reported sense of how much headroom `provider`
+    (claude/codex/local) has right now -- "low"/"medium"/"high", or
+    "unknown" (the default) when nobody has set it. This is never derived
+    from real usage data (no CLI here exposes a live quota figure); it
+    exists purely as an input a routing policy can consult, set by a human
+    editing .agent-flow.json. An invalid/missing value always resolves to
+    "unknown" rather than guessing "medium" as a false middle ground."""
+    hint = ((config.get("providers", {}) or {}).get(provider, {}) or {}).get("budget_hint", "unknown")
+    hint = str(hint).lower() if hint else "unknown"
+    return hint if hint in VALID_BUDGET_HINTS else "unknown"
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:

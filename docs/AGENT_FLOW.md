@@ -1846,6 +1846,96 @@ bindを拒否**する。
   containment検証も行う（symlinkによる脱出も遮断）
 - `claude_adapter`/`codex_adapter`/`gitutil`のいずれもimportしない
 
+## v0.10 Provider Load Distribution（2026-09-13、Night Ops振り返り対応）
+
+2026-09-13の無人5時間run（"Night Ops"）で実際に起きた「Claude利用枠へ
+負荷が集中し、Claude枠だけ先に枯れる」「予定5時間・実働約6時間24分」
+という2つの問題への対応。**今回はagent-flowの全面再設計はしていない**
+（既存のrisk分類・実行フロー・executor選択ロジックはそのまま）。実装
+したのは計測・分類・締切チェックのみで、ルーティングの挙動自体は
+デフォルトで一切変わらない。
+
+### 実装したもの
+
+- **Provider Usage Accounting**（`metrics.py`, `agents/codex_adapter.py`）
+  Claude/Codex/Localを独立して集計できるようになった。目玉は
+  Codexの実測token化: `codex exec --json`が`turn.completed`イベントで
+  `usage`（input_tokens/cached_input_tokens/cache_write_input_tokens/
+  output_tokens/reasoning_output_tokens）を実際に返すことを2026-09-13
+  時点のcodex-cli 0.147.0で実機確認し（`docs`のどこにも事前記載が
+  なかったため、`codex exec --help`と実呼び出しで検証）、
+  `codex_adapter.parse_usage_jsonl()`で取り込むようにした。ただし
+  **codexはcost（USD）を一切報告しない**ため、`codex_cost_usd`は常に
+  `unknown`。`collect_run()`の戻り値に`claude_calls`/`codex_calls`/
+  `local_calls`とそれぞれのtoken/cost集計フィールドが追加された
+  （`local_*`は現状すべて0/unknown — local-preprocessorの呼び出しが
+  `token_usage_by_call`へ記録される経路がまだ存在しないため。実装の
+  余地であって「動いているのに0」ではない）。
+- **Provider failure classification**（`failure_classify.py`）
+  `PROVIDER_QUOTA_EXHAUSTED` / `RATE_LIMIT` / `CONTEXT_LIMIT` /
+  `INVOCATION_FAILED`の4分類。stdout/stderr/起動エラー文字列への
+  ヒューリスティック一致であり、`confidence`が`"heuristic"`か
+  `"unclassified"`かを必ず併記する（分類できたと言い切れる場面としか
+  言い張らない）。既存の6箇所すべての「AI呼び出し失敗」パスに
+  追加済み（挙動・戻り値・exit codeは一切変更していない、純粋な
+  追加計測）。無限retryのコードパスは監査した範囲では元々存在しない
+  （QA自動修正ループは`max_auto_fix_rounds`で既に境界あり）。
+- **Long-run deadline**（`deadline.py`, `agent-flow deadline`）
+  `--started-at`/`--hours`/`--reserve-minutes`から`deadline_at`と
+  `stop_new_tasks_at`を実時計（`datetime.now()`）で計算する、状態を
+  持たないコマンド。AI自身の経過時間の感覚に依存しない。今回は
+  `cmd_run`など既存パイプラインへの自動組み込みはしていない
+  （呼ぶかどうかはオーケストレーター側＝人間またはAIエージェントの
+  判断に委ねている）。
+- **Provider availability / budget hint**（`config.py`の`providers`
+  セクション）`{claude,codex,local}.budget_hint`（low/medium/high/
+  unknown）と`quota`（常に`"unknown"`——実際のCLIから残量を取得する
+  手段が存在しないため）。ルーティング判断への入力候補として用意した
+  設定面のみで、これを読んで挙動を変えるロジックはまだない（下記
+  Provider Routingの設計メモ参照）。
+- **Metrics**: `metrics.aggregate_provider_metrics()`で
+  `provider_usage_share`（実測calls数からの比率、未計測なら`unknown`）、
+  `tasks_before_first_provider_exhaustion`（PROVIDER_QUOTA_EXHAUSTEDが
+  最初に記録されたrunより前に完了したrun数。一度も観測されなければ
+  `"not_observed"`、run自体が無ければ`unknown`）、
+  `unused_provider_capacity_at_stop`（**常に`unknown`** — 測定手段が
+  存在しないため。将来CLIが対応したら差し替える前提の関数）を追加。
+
+### 設計メモ（未実装 — 次回以降の検討事項）
+
+- **Provider Routing（B3, Codex-first）**: 提案するpolicy案は
+  「TRIVIAL→deterministic、LOW→Codex first、MEDIUM→Codex first→
+  failure/evidenceに応じClaude、HIGH→Claude」。既存の`classify.py`の
+  risk判定とexecutor選択（`cmd_implement`のCLAUDE/CODEX分岐）は密結合
+  しており、デフォルト挙動を変えると既存の全runの振る舞いに影響する
+  ため、今回は実装を見送った。導入する場合は
+  `workflow.default_executor_policy`のようなopt-inフラグを新設し、
+  既定値では現行動作（Claudeが標準executor）を一切変えない形にすべき。
+  上記の`providers.*.budget_hint`はこのpolicyへの入力として使える
+  ように設計してある。
+- **Conversational Task Intake（B7）**: `DISCUSSING → PROPOSED →
+  APPROVED → RUNNING → REVIEW → DONE`という状態遷移をRequest Packet
+  の前段に置く案。最小data modelとしては、既存の`packet.py`の
+  Request Packetに`status`フィールドを1つ追加し、`new`が
+  `DISCUSSING`で作成→人間またはAIの対話で内容を詰める→`APPROVED`に
+  なって初めて`plan`/`implement`が動く、という形が既存構造に一番
+  近い拡張になる。外部ChatGPT API連携・pluginは今回スコープ外とした
+  指示どおり実装していない。
+- **Dashboard可視化（B8）**: `dashboard.py`は既に`executor`/`model`と
+  step別status tableを持っており、「誰が何を担当したか」の主要な
+  metadataは揃っている。今回追加したprovider別内訳
+  （`claude_calls`/`codex_calls`/`local_calls`等）も`collect_run()`
+  経由で既に取得可能なため、**表示側の追加metadataは不要**——見た目の
+  実装（テーブルへの列追加等）だけが残っている。今回は指示どおり
+  大規模なDashboard改造はしていない。
+- **Local LLM（B9）**: このManjaro機には実行可能なLocal LLM runtime/
+  GPUが無いため、実接続は行っていない。`config.py`の`local_preprocessor`
+  セクション、`local`のprovider集計フィールド、`unused_provider_
+  capacity_at_stop`のような関数シグネチャは、将来local runtimeが
+  繋がった際にそのまま値を埋められるよう設計してある（interfaceの
+  形は変えなくて済むはず、という設計上の期待であり、実際に繋いで
+  検証したものではない）。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

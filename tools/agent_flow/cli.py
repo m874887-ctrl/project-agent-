@@ -11,9 +11,9 @@ from datetime import datetime
 from typing import Optional
 
 from . import (
-    benchmark, classify, clipboard, config as config_mod, context_reducer, dashboard, doctor, escalation,
-    fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet, preflight,
-    runstore, status_sync, templates,
+    benchmark, classify, clipboard, config as config_mod, context_reducer, dashboard, deadline, doctor, escalation,
+    failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod, model_audit, packet,
+    preflight, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -155,6 +155,29 @@ def _record_token_usage(
         actual = sorted(pj["modelUsage"].keys())
         record["actual_models"] = actual
         record["models"] = actual
+    _append_token_record_and_recompute(repo_root, run_id, record)
+
+
+def _record_codex_token_usage(repo_root: str, run_id: str, invocation, *, requested_model: Optional[str] = None) -> None:
+    """Codex counterpart of _record_token_usage(). `codex exec --json`
+    reports real measured input/output/cache token counts (see
+    agents.codex_adapter.parse_usage_jsonl) but no cost figure -- cost_usd
+    is simply omitted from the record (never set to 0 or guessed), so
+    every downstream sum/UNKNOWN rule already in metrics.py treats codex
+    cost the same way it treats any other call that reported no cost."""
+    usage = getattr(invocation, "parsed_usage", None)
+    if not usage:
+        return
+    record = {"role": "codex", "provider": "codex"}
+    if requested_model is not None:
+        record["requested_model"] = requested_model
+    for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        if key in usage:
+            record[key] = usage[key]
+    _append_token_record_and_recompute(repo_root, run_id, record)
+
+
+def _append_token_record_and_recompute(repo_root: str, run_id: str, record: dict) -> None:
     runstore.append_metric_record(repo_root, run_id, "token_usage_by_call", record)
 
     meta = runstore.load_metadata(repo_root, run_id)
@@ -166,6 +189,22 @@ def _record_token_usage(
         repo_root, run_id, "token_usage",
         {"total_cost_usd": round(total_cost, 6), "input_tokens": total_in, "output_tokens": total_out, "calls": len(calls)},
     )
+
+
+def _record_invocation_failure(repo_root: str, run_id: str, step: str, invocation, *, provider: str = "claude") -> dict:
+    """Best-effort classification (see failure_classify.py) of why an AI
+    CLI call failed, recorded alongside the existing "failed" step marker
+    -- purely additive instrumentation, never changes control flow or
+    causes a retry. `provider` tags which CLI failed (claude/codex) so
+    cross-run aggregates (see metrics.aggregate_provider_metrics) can
+    answer "how many tasks ran before Claude's quota was first hit" per
+    provider, not just in aggregate. Returns the classification dict for
+    the caller to log if useful."""
+    classification = failure_classify.classify_failure(invocation.result)
+    runstore.append_metric_record(repo_root, run_id, "invocation_failures", {
+        "step": step, "provider": provider, "exit_code": invocation.result.exit_code, **classification,
+    })
+    return classification
 
 
 def _resolve_profile(args: argparse.Namespace, config: dict) -> str:
@@ -749,6 +788,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     if not invocation.result.ok:
         runstore.mark_step(repo_root, run_id, "plan", "failed", exit_code=invocation.result.exit_code)
+        _record_invocation_failure(repo_root, run_id, "plan", invocation)
         _print(f"planner呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
         return 1
 
@@ -910,8 +950,10 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 )
                 codex_used = True
                 runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
+                _record_codex_token_usage(repo_root, run_id, invocation, requested_model=args.model)
                 if not invocation.result.ok:
                     runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
+                    _record_invocation_failure(repo_root, run_id, "implement_codex", invocation, provider="codex")
                     _print(f"Codex呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
                     return 1
                 post = (
@@ -951,6 +993,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                     _record_token_usage(repo_root, run_id, "implement", invocation, requested_model=args.model, policy_model=policy["default"])
                     if not invocation.result.ok:
                         runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
+                        _record_invocation_failure(repo_root, run_id, "implement_claude", invocation)
                         _print(f"Claude呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
                         return 1
                     exit_note = f"exit_code: {invocation.result.exit_code}"
@@ -1142,6 +1185,7 @@ def cmd_qa(args: argparse.Namespace) -> int:
 
         if not invocation.result.ok:
             runstore.mark_step(repo_root, run_id, "qa", "failed", exit_code=invocation.result.exit_code)
+            _record_invocation_failure(repo_root, run_id, "qa", invocation)
             _print(f"QA呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
             return 1
 
@@ -1350,6 +1394,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     if not invocation.result.ok:
         runstore.mark_step(repo_root, run_id, f"resume_{n:03d}", "failed", exit_code=invocation.result.exit_code)
+        _record_invocation_failure(repo_root, run_id, f"resume_{n:03d}", invocation)
         _print(f"resume呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
         return 1
 
@@ -1645,6 +1690,7 @@ def _execute_escalation(
 
     if not invocation.result.ok:
         runstore.mark_step(repo_root, run_id, "escalate", "failed", exit_code=invocation.result.exit_code)
+        _record_invocation_failure(repo_root, run_id, "escalate", invocation)
         runstore.update_metadata(repo_root, run_id, final_status="ESCALATION_FAILED")
         _write_escalation_result_report(repo_root, run_id, config, meta, target_model, ok=False, counts=None)
         _print(f"Opus呼び出しが失敗しました（exit={invocation.result.exit_code}）。ESCALATION_FAILEDとして記録しました。")
@@ -1679,6 +1725,39 @@ def _execute_escalation(
     _print(f"{final_status}: テスト {summary}")
     _print(f"  ログ: {run_dir_rel}/opus_escalation_invoke.log")
     return 0 if ok else 1
+
+
+def cmd_deadline(args: argparse.Namespace) -> int:
+    """Wall-clock-only long-run deadline check (see deadline.py). Stateless:
+    every call recomputes from `--started-at`/`--hours`/`--reserve-minutes`
+    plus the real current time -- nothing here reads step counts, AI call
+    counts, or any other proxy for elapsed time. Intended to be called
+    repeatedly (by a human or an orchestrating AI) across a long
+    unattended run to decide "is it still safe to start a new task"
+    without trusting the run's own sense of how much time has passed."""
+    try:
+        plan = deadline.plan_deadline(
+            started_at=args.started_at, total_minutes=args.hours * 60.0,
+            finalization_reserved_minutes=args.reserve_minutes,
+        )
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+    status = deadline.check_deadline(plan, now=args.now)
+    payload = {**plan.as_dict(), **status}
+    if args.json:
+        _print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        _print(f"開始: {plan.started_at}")
+        _print(f"締切: {plan.deadline_at}（残り {status['minutes_until_deadline']} 分）")
+        _print(f"新規タスク停止目安: {plan.stop_new_tasks_at}（残り {status['minutes_until_stop_new_tasks']} 分）")
+        if status["past_deadline"]:
+            _print("PAST_DEADLINE: 締切を過ぎています。新規タスクを開始せず、finalize（tests/report）のみ行ってください。")
+        elif status["past_stop_new_tasks_at"]:
+            _print("STOP_NEW_TASKS: 新規タスク停止時刻を過ぎています。今のタスクを終えたらfinalizeへ移ってください。")
+        else:
+            _print("CONTINUE: 新規タスクを開始してよい時間帯です。")
+    return 0
 
 
 def cmd_selftest(args: argparse.Namespace) -> int:
@@ -2825,6 +2904,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--cleanup", action="store_true", help="終了後にworktreeを削除する（--forceは使いません）")
     p_ab.add_argument("--dry-run", action="store_true", help="AIを呼ばず、実行計画とコマンドのみ表示")
     p_ab.set_defaults(func=cmd_experiment)
+
+    p_deadline = sub.add_parser("deadline", help="実時計ベースの長時間run締切チェック（AI自身の時間感覚に依存しない）")
+    p_deadline.add_argument("--started-at", required=True, help="run開始時刻（ISO8601、例: 2026-09-13T20:00:00+0900）")
+    p_deadline.add_argument("--hours", type=float, required=True, help="run全体の予定時間（時間単位）")
+    p_deadline.add_argument("--reserve-minutes", type=float, default=30.0,
+                            help="締切直前に新規タスクを止めてfinalize（tests/report）に充てる分数（既定30分）")
+    p_deadline.add_argument("--now", default=None, help="現在時刻を明示指定（省略時は実時計を使用、主にテスト用）")
+    p_deadline.add_argument("--json", action="store_true", help="JSON形式で出力")
+    p_deadline.set_defaults(func=cmd_deadline)
 
     sub.add_parser("selftest", help="オーケストレーター自身のテストを実行").set_defaults(func=cmd_selftest)
 

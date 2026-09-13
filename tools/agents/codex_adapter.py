@@ -35,6 +35,7 @@ The prompt is always sent via stdin, matching the documented behavior
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -60,6 +61,49 @@ def is_available() -> bool:
 class CodexInvocation:
     result: CommandResult
     last_message: Optional[str]
+    # Real measured usage for this call, or None if `--json` produced no
+    # parseable turn.completed event (older codex-cli, a failed call before
+    # any turn finished, etc.) -- never fabricated, see parse_usage_jsonl().
+    parsed_usage: Optional[dict]
+
+
+# `codex exec --json` prints one JSON object per line to stdout ("Print
+# events to stdout as JSONL", confirmed via `codex exec --help` on
+# codex-cli 0.147.0). A `turn.completed` event carries the turn's real
+# measured usage, e.g.:
+#   {"type":"turn.completed","usage":{"input_tokens":16288,
+#    "cached_input_tokens":7680,"cache_write_input_tokens":0,
+#    "output_tokens":5,"reasoning_output_tokens":0}}
+# Field names are normalized to the same vocabulary claude_adapter/metrics
+# already use (input_tokens/output_tokens/cache_read_input_tokens/
+# cache_creation_input_tokens) so both providers can be summed and
+# tabulated together. reasoning_output_tokens is folded into output_tokens
+# since it is generated (and billed) output, not a separate token pool.
+# No cost figure exists in this event -- codex-cli does not compute a USD
+# cost the way `claude --output-format json` does, so cost stays
+# unknown for every codex call (see docs/AGENT_FLOW.md).
+def parse_usage_jsonl(stdout_text: str) -> Optional[dict]:
+    totals: dict[str, int] = {}
+    seen = False
+    for line in stdout_text.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "turn.completed":
+            continue
+        usage = event.get("usage") or {}
+        if not usage:
+            continue
+        seen = True
+        totals["input_tokens"] = totals.get("input_tokens", 0) + int(usage.get("input_tokens") or 0)
+        totals["output_tokens"] = totals.get("output_tokens", 0) + int(usage.get("output_tokens") or 0) + int(usage.get("reasoning_output_tokens") or 0)
+        totals["cache_read_input_tokens"] = totals.get("cache_read_input_tokens", 0) + int(usage.get("cached_input_tokens") or 0)
+        totals["cache_creation_input_tokens"] = totals.get("cache_creation_input_tokens", 0) + int(usage.get("cache_write_input_tokens") or 0)
+    return totals if seen else None
 
 
 def invoke(
@@ -78,6 +122,7 @@ def invoke(
 
     args = [
         "codex", "exec",
+        "--json",
         "-C", repo_root,
         "-s", sandbox,
         "-o", last_message_path,
@@ -92,4 +137,6 @@ def invoke(
         with open(last_message_path, "r", encoding="utf-8") as f:
             last_message = f.read()
 
-    return CodexInvocation(result=result, last_message=last_message)
+    parsed_usage = parse_usage_jsonl(result.stdout) if result.stdout else None
+
+    return CodexInvocation(result=result, last_message=last_message, parsed_usage=parsed_usage)

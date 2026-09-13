@@ -51,6 +51,22 @@ FIELDS = (
     "sonnet_cache_read_input_tokens", "sonnet_cache_creation_input_tokens", "sonnet_cost_usd",
     "opus_input_tokens", "opus_output_tokens",
     "opus_cache_read_input_tokens", "opus_cache_creation_input_tokens", "opus_cost_usd",
+    # Provider Usage Accounting (v0.10): claude/codex/local summed
+    # independently of the sonnet/opus per-model split above (a "claude"
+    # call is always exactly a sonnet or opus call today, so
+    # claude_calls == sonnet_calls + opus_calls; kept as its own field
+    # rather than computed inline so a future third Claude-family model
+    # doesn't require touching every caller). codex_cost_usd is UNKNOWN by
+    # design -- codex-cli's `--json` usage event reports no cost figure.
+    # local_* stays UNKNOWN/0 until a local-preprocessor call is ever
+    # actually recorded into token_usage_by_call (see runtime_adapter.py);
+    # its presence here is scaffolding, not a claim that it is populated.
+    "claude_calls", "claude_input_tokens", "claude_output_tokens",
+    "claude_cache_read_input_tokens", "claude_cache_creation_input_tokens", "claude_cost_usd",
+    "codex_calls", "codex_input_tokens", "codex_output_tokens",
+    "codex_cache_read_input_tokens", "codex_cache_creation_input_tokens", "codex_cost_usd",
+    "local_calls", "local_input_tokens", "local_output_tokens",
+    "local_cache_read_input_tokens", "local_cache_creation_input_tokens", "local_cost_usd",
     "escalation_count", "escalation_reason", "sonnet_fix_rounds",
     "cost_before_escalation", "total_cost",
     "elapsed_before_escalation", "total_elapsed",
@@ -108,6 +124,19 @@ _LOG_ROLE_PATTERNS = (
 
 _STDOUT_RE = re.compile(r"\n--- stdout ---\n(.*)\n--- stderr ---\n", re.S)
 
+# Provider-level accounting (v0.10): every call already carries a "role"
+# (planner/implement/qa/resume_planner/codex); this maps role -> provider
+# so Claude/Codex/Local can be summed independently, in addition to the
+# pre-existing per-model (sonnet/opus) breakdown. "local" has no role
+# pattern above yet because no caller records local-preprocessor calls into
+# token_usage_by_call today -- see docs/AGENT_FLOW.md's Local LLM section.
+# A record missing here (role is None, e.g. a future role not yet mapped)
+# is simply excluded from every provider bucket rather than guessed.
+_ROLE_TO_PROVIDER = {
+    "planner": "claude", "resume_planner": "claude", "implement": "claude", "qa": "claude",
+    "codex": "codex",
+}
+
 
 @dataclass(frozen=True)
 class RunMetrics:
@@ -139,6 +168,45 @@ def parse_invoke_log(text: str) -> Optional[dict]:
         return None
 
 
+def parse_codex_invoke_log(text: str) -> Optional[dict]:
+    """Codex counterpart of parse_invoke_log(): `codex exec --json` writes
+    one JSON object per stdout line (JSONL), not a single JSON document, so
+    this cannot reuse json.loads() on the whole stdout section the way the
+    Claude path does. Sums every turn.completed event's usage in the log
+    the same way agents.codex_adapter.parse_usage_jsonl() does for a live
+    call -- duplicated rather than imported to keep tools/agent_flow/ from
+    depending on tools/agents/ (the reverse already holds). Returns None
+    when the transcript has no stdout section or no turn.completed usage
+    was ever recorded (e.g. a log written before --json existed, or a call
+    that failed before any turn finished)."""
+    match = _STDOUT_RE.search(text)
+    if not match:
+        return None
+    totals: dict[str, int] = {}
+    seen = False
+    for line in match.group(1).strip().splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "turn.completed":
+            continue
+        usage = event.get("usage") or {}
+        if not usage:
+            continue
+        seen = True
+        totals["input_tokens"] = totals.get("input_tokens", 0) + int(usage.get("input_tokens") or 0)
+        totals["output_tokens"] = totals.get("output_tokens", 0) + int(usage.get("output_tokens") or 0) + int(usage.get("reasoning_output_tokens") or 0)
+        totals["cache_read_input_tokens"] = totals.get("cache_read_input_tokens", 0) + int(usage.get("cached_input_tokens") or 0)
+        totals["cache_creation_input_tokens"] = totals.get("cache_creation_input_tokens", 0) + int(usage.get("cache_write_input_tokens") or 0)
+    if not seen:
+        return None
+    return {"usage": totals}
+
+
 def scan_invoke_logs(repo_root: str, run_id: str) -> list[dict]:
     """Token/cost records recovered from this run's AI invocation logs.
 
@@ -155,7 +223,8 @@ def scan_invoke_logs(repo_root: str, run_id: str) -> list[dict]:
         if role is None:
             continue
         with open(os.path.join(run_path, filename), "r", encoding="utf-8", errors="replace") as f:
-            parsed = parse_invoke_log(f.read())
+            text = f.read()
+        parsed = parse_codex_invoke_log(text) if role == "codex" else parse_invoke_log(text)
         if not parsed:
             continue
         usage = parsed.get("usage") or {}
@@ -216,6 +285,25 @@ def per_model_breakdown(records: list[dict], substrings: tuple[str, ...]) -> dic
         r for r in records
         if any(s in m.lower() for m in (r.get("actual_models") or r.get("models") or []) for s in substrings)
     ]
+    out: dict[str, Any] = {"calls": len(matched)}
+    zero_or_unknown = 0 if records else UNKNOWN
+    for field in TOKEN_FIELDS + ("cost_usd",):
+        if not matched:
+            out[field] = zero_or_unknown
+            continue
+        value, note = _sum_or_unknown(matched, field)
+        out[field] = value
+        if note:
+            out[f"{field}_note"] = note
+    return out
+
+
+def per_provider_breakdown(records: list[dict], provider: str) -> dict:
+    """Sums token/cost fields across records whose role maps to `provider`
+    (see _ROLE_TO_PROVIDER). Same calls=0-vs-UNKNOWN convention as
+    per_model_breakdown(): 0 means "measured, and none happened", UNKNOWN
+    means "no call data existed to measure at all"."""
+    matched = [r for r in records if _ROLE_TO_PROVIDER.get(r.get("role")) == provider]
     out: dict[str, Any] = {"calls": len(matched)}
     zero_or_unknown = 0 if records else UNKNOWN
     for field in TOKEN_FIELDS + ("cost_usd",):
@@ -339,6 +427,9 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
 
     sonnet_breakdown = per_model_breakdown(model_records, ("sonnet",))
     opus_breakdown = per_model_breakdown(model_records, ("opus",))
+    claude_breakdown = per_provider_breakdown(records, "claude")
+    codex_breakdown = per_provider_breakdown(records, "codex")
+    local_breakdown = per_provider_breakdown(records, "local")
     escalation = meta.get("escalation") or {}
 
     requested_models: list[str] = []
@@ -402,6 +493,24 @@ def collect_run(repo_root: str, run_id: str, *, allow_log_scan: bool = True) -> 
         "opus_cache_read_input_tokens": opus_breakdown["cache_read_input_tokens"],
         "opus_cache_creation_input_tokens": opus_breakdown["cache_creation_input_tokens"],
         "opus_cost_usd": opus_breakdown["cost_usd"],
+        "claude_calls": claude_breakdown["calls"],
+        "claude_input_tokens": claude_breakdown["input_tokens"],
+        "claude_output_tokens": claude_breakdown["output_tokens"],
+        "claude_cache_read_input_tokens": claude_breakdown["cache_read_input_tokens"],
+        "claude_cache_creation_input_tokens": claude_breakdown["cache_creation_input_tokens"],
+        "claude_cost_usd": claude_breakdown["cost_usd"],
+        "codex_calls": codex_breakdown["calls"],
+        "codex_input_tokens": codex_breakdown["input_tokens"],
+        "codex_output_tokens": codex_breakdown["output_tokens"],
+        "codex_cache_read_input_tokens": codex_breakdown["cache_read_input_tokens"],
+        "codex_cache_creation_input_tokens": codex_breakdown["cache_creation_input_tokens"],
+        "codex_cost_usd": codex_breakdown["cost_usd"],
+        "local_calls": local_breakdown["calls"],
+        "local_input_tokens": local_breakdown["input_tokens"],
+        "local_output_tokens": local_breakdown["output_tokens"],
+        "local_cache_read_input_tokens": local_breakdown["cache_read_input_tokens"],
+        "local_cache_creation_input_tokens": local_breakdown["cache_creation_input_tokens"],
+        "local_cost_usd": local_breakdown["cost_usd"],
         "escalation_count": 1 if escalation.get("candidate") else 0,
         "escalation_reason": escalation.get("reason") or "",
         "sonnet_fix_rounds": escalation.get("sonnet_attempts", UNKNOWN),
@@ -473,6 +582,80 @@ def diff_rows(a: RunMetrics, b: RunMetrics) -> dict:
             entry["ratio"] = round(bv / av, 6) if av else UNKNOWN
         result[field] = entry
     return result
+
+
+def provider_usage_share(rows: list[RunMetrics]) -> dict:
+    """Fraction of total AI calls (across the given rows) made through each
+    provider. UNKNOWN for a provider whose call count was never measured
+    in ANY row; 0.0 is a real "this provider was never used", distinct
+    from that."""
+    counts = {"claude": 0, "codex": 0, "local": 0}
+    any_known = False
+    for row in rows:
+        for provider in counts:
+            value = row.get(f"{provider}_calls")
+            if isinstance(value, int):
+                counts[provider] += value
+                any_known = True
+    total = sum(counts.values())
+    if not any_known or total == 0:
+        return {p: UNKNOWN for p in counts}
+    return {p: round(counts[p] / total, 4) for p in counts}
+
+
+def tasks_before_first_provider_exhaustion(repo_root: str, run_ids: Optional[list[str]] = None) -> dict:
+    """For each provider, how many runs (in chronological order, i.e.
+    runstore.list_runs()'s own sort order) completed before the first one
+    whose recorded invocation_failures include a PROVIDER_QUOTA_EXHAUSTED
+    classification for that provider (see failure_classify.py /
+    cli._record_invocation_failure).
+
+    Returns an int (count of prior runs) if exhaustion was ever observed
+    for that provider, the string "not_observed" if every given run was
+    checked and none showed it, or UNKNOWN only when there was no run data
+    to check at all (an empty run set) -- "never happened, in what we
+    could check" must never collapse into "we don't know"."""
+    ids = run_ids if run_ids is not None else runstore.list_runs(repo_root)
+    if not ids:
+        return {"claude": UNKNOWN, "codex": UNKNOWN, "local": UNKNOWN}
+    result: dict[str, Any] = {"claude": "not_observed", "codex": "not_observed", "local": "not_observed"}
+    for index, run_id in enumerate(ids):
+        try:
+            meta = runstore.load_metadata(repo_root, run_id)
+        except (FileNotFoundError, json.JSONDecodeError):
+            continue
+        failures = (meta.get("metrics", {}) or {}).get("invocation_failures") or []
+        for failure in failures:
+            provider = failure.get("provider")
+            if provider in result and result[provider] == "not_observed" and failure.get("category") == "PROVIDER_QUOTA_EXHAUSTED":
+                result[provider] = index
+    return result
+
+
+def unused_provider_capacity_at_stop() -> dict:
+    """Deliberately always UNKNOWN for every provider: neither the claude
+    nor codex CLI exposes a live remaining-quota figure (confirmed via
+    `--help` and real invocation output as of the versions this project
+    has verified against -- see docs/AGENT_FLOW.md). Reporting anything
+    other than UNKNOWN here would mean inventing a number, which is the
+    one thing this module refuses to do. Kept as a function (not a
+    constant) so a future CLI version that does expose this can replace
+    the body without changing every call site."""
+    return {"claude": UNKNOWN, "codex": UNKNOWN, "local": UNKNOWN}
+
+
+def aggregate_provider_metrics(repo_root: str, run_ids: Optional[list[str]] = None) -> dict:
+    """Cross-run provider-distribution metrics (v0.10) for a batch of runs
+    -- provider_usage_share and tasks_before_first_provider_exhaustion are
+    real, measured-only figures; unused_provider_capacity_at_stop is
+    always unknown by design (see its own docstring)."""
+    ids = run_ids if run_ids is not None else runstore.list_runs(repo_root)
+    rows = collect_runs(repo_root, ids)
+    return {
+        "provider_usage_share": provider_usage_share(rows),
+        "tasks_before_first_provider_exhaustion": tasks_before_first_provider_exhaustion(repo_root, ids),
+        "unused_provider_capacity_at_stop": unused_provider_capacity_at_stop(),
+    }
 
 
 def render_table(rows: list[RunMetrics], *, fmt: str = "md") -> str:

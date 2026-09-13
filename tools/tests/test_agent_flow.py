@@ -649,6 +649,26 @@ class ConfigFileTests(unittest.TestCase):
             f.write("rules\n")
         self.assertEqual(config_mod.spec_reference_path(self.repo, cfg), "CUSTOM_RULES.md")
 
+    def test_default_provider_budget_hints_are_unknown_not_a_guessed_middle_value(self):
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(config_mod.budget_hint(cfg, "claude"), "unknown")
+        self.assertEqual(config_mod.budget_hint(cfg, "codex"), "unknown")
+        self.assertEqual(cfg["providers"]["local"]["availability"], "unavailable")
+
+    def test_project_config_can_set_a_real_budget_hint_per_provider(self):
+        with open(os.path.join(self.repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            f.write('{"providers": {"claude": {"budget_hint": "low"}, "codex": {"budget_hint": "HIGH"}}}')
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(config_mod.budget_hint(cfg, "claude"), "low")
+        self.assertEqual(config_mod.budget_hint(cfg, "codex"), "high")
+
+    def test_invalid_or_missing_budget_hint_resolves_to_unknown_never_a_guess(self):
+        with open(os.path.join(self.repo, config_mod.CONFIG_FILENAME), "w", encoding="utf-8") as f:
+            f.write('{"providers": {"claude": {"budget_hint": "extremely high"}}}')
+        cfg = config_mod.load_config(self.repo)
+        self.assertEqual(config_mod.budget_hint(cfg, "claude"), "unknown")
+        self.assertEqual(config_mod.budget_hint(cfg, "some_future_provider"), "unknown")
+
     def test_default_config_exposes_models_and_budget_without_breaking_old_shape(self):
         cfg = config_mod.load_config(self.repo)
         self.assertEqual(cfg["models"]["default"], "sonnet")
@@ -1605,6 +1625,52 @@ class MetricsCollectionTests(unittest.TestCase):
         row = metrics_mod.collect_run(self.repo, self.run_id)
         self.assertEqual(row.get("elapsed_seconds"), metrics_mod.UNKNOWN)
 
+    def test_provider_breakdown_separates_claude_and_codex_and_reports_no_codex_cost(self):
+        self._write_meta(metrics={"token_usage_by_call": [
+            {"role": "implement", "cost_usd": 0.2, "input_tokens": 10, "output_tokens": 20,
+             "cache_read_input_tokens": 1, "cache_creation_input_tokens": 2},
+            {"role": "qa", "cost_usd": 0.1, "input_tokens": 5, "output_tokens": 8,
+             "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            {"role": "codex", "input_tokens": 16288, "output_tokens": 5,
+             "cache_read_input_tokens": 7680, "cache_creation_input_tokens": 0},
+        ]})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("claude_calls"), 2)
+        self.assertEqual(row.get("claude_input_tokens"), 15)
+        self.assertAlmostEqual(row.get("claude_cost_usd"), 0.3)
+        self.assertEqual(row.get("codex_calls"), 1)
+        self.assertEqual(row.get("codex_input_tokens"), 16288)
+        self.assertEqual(row.get("codex_output_tokens"), 5)
+        # codex-cli's --json usage event carries no cost figure -- a call
+        # that never reported cost_usd must stay unknown, not become 0.
+        self.assertEqual(row.get("codex_cost_usd"), metrics_mod.UNKNOWN)
+        # No local-preprocessor call was recorded in this run, but other
+        # providers *were* measured -- local_calls is a real "0 calls
+        # happened", not "nothing could be measured".
+        self.assertEqual(row.get("local_calls"), 0)
+
+    def test_provider_calls_are_zero_but_token_fields_stay_unknown_when_nothing_was_measured(self):
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("claude_calls"), 0)
+        self.assertEqual(row.get("codex_calls"), 0)
+        self.assertEqual(row.get("codex_input_tokens"), metrics_mod.UNKNOWN)
+
+    def test_codex_jsonl_usage_is_recovered_from_invoke_log(self):
+        real_jsonl = (
+            '{"type":"thread.started","thread_id":"x"}\n'
+            '{"type":"turn.started"}\n'
+            '{"type":"turn.completed","usage":{"input_tokens":16288,"cached_input_tokens":7680,'
+            '"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}\n'
+        )
+        log = "$ codex exec --json\ncwd: /x\nexit_code: 0\n\n--- stdout ---\n" + real_jsonl + "--- stderr ---\n\n"
+        runstore.write_run_file(self.repo, self.run_id, "codex_output.log", log)
+        self._write_meta(metrics={"start_time": "2026-09-11T02:00:00+0900"})
+        row = metrics_mod.collect_run(self.repo, self.run_id)
+        self.assertEqual(row.get("token_source"), "invoke_log")
+        self.assertEqual(row.get("codex_input_tokens"), 16288)
+        self.assertEqual(row.get("codex_output_tokens"), 5)
+        self.assertEqual(row.get("codex_cache_read_input_tokens"), 7680)
+
     def test_partial_token_reporting_is_unknown_with_a_note(self):
         self._write_meta(metrics={"token_usage_by_call": [
             {"role": "planner", "input_tokens": 5},
@@ -1668,6 +1734,64 @@ class MetricsCollectionTests(unittest.TestCase):
         for line in table.splitlines():
             if line.startswith("| ") and "---" not in line:
                 self.assertNotIn("|  |", line, "an empty cell hides whether a value was measured")
+
+
+class ProviderAggregateMetricsTests(unittest.TestCase):
+    """v0.10 cross-run provider distribution metrics, added after the
+    2026-09-13 Night Ops run where Claude quota exhaustion wasn't
+    distinguishable from any other failure in the run's own records."""
+
+    def setUp(self):
+        self.repo = make_fixture_repo()
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def _run_with(self, label, *, calls=None, failures=None):
+        run_id = runstore.create_run(self.repo, label)
+        meta = runstore.load_metadata(self.repo, run_id)
+        metrics = {}
+        if calls is not None:
+            metrics["token_usage_by_call"] = calls
+        if failures is not None:
+            metrics["invocation_failures"] = failures
+        meta["metrics"] = metrics
+        runstore.save_metadata(self.repo, run_id, meta)
+        return run_id
+
+    def test_provider_usage_share_is_a_real_fraction_of_measured_calls(self):
+        ids = [
+            self._run_with("A", calls=[{"role": "implement"}, {"role": "codex"}]),
+            self._run_with("B", calls=[{"role": "implement"}, {"role": "implement"}]),
+        ]
+        share = metrics_mod.aggregate_provider_metrics(self.repo, ids)["provider_usage_share"]
+        self.assertAlmostEqual(share["claude"], 0.75)
+        self.assertAlmostEqual(share["codex"], 0.25)
+        self.assertEqual(share["local"], 0.0)
+
+    def test_provider_usage_share_is_unknown_when_no_run_ever_measured_a_call(self):
+        ids = [self._run_with("A")]
+        share = metrics_mod.aggregate_provider_metrics(self.repo, ids)["provider_usage_share"]
+        self.assertEqual(share["claude"], metrics_mod.UNKNOWN)
+
+    def test_tasks_before_first_provider_exhaustion_counts_prior_runs_in_chronological_order(self):
+        ids = [
+            self._run_with("A"),
+            self._run_with("B"),
+            self._run_with("C", failures=[{"provider": "claude", "category": "PROVIDER_QUOTA_EXHAUSTED"}]),
+            self._run_with("D"),
+        ]
+        result = metrics_mod.aggregate_provider_metrics(self.repo, ids)["tasks_before_first_provider_exhaustion"]
+        self.assertEqual(result["claude"], 2)  # A and B ran before C hit it
+        self.assertEqual(result["codex"], "not_observed")
+
+    def test_tasks_before_first_provider_exhaustion_is_unknown_only_when_there_is_no_run_data(self):
+        result = metrics_mod.aggregate_provider_metrics(self.repo, [])["tasks_before_first_provider_exhaustion"]
+        self.assertEqual(result["claude"], metrics_mod.UNKNOWN)
+
+    def test_unused_provider_capacity_at_stop_is_always_unknown_never_a_guessed_number(self):
+        result = metrics_mod.aggregate_provider_metrics(self.repo, [self._run_with("A")])["unused_provider_capacity_at_stop"]
+        self.assertEqual(result, {"claude": metrics_mod.UNKNOWN, "codex": metrics_mod.UNKNOWN, "local": metrics_mod.UNKNOWN})
 
 
 class MetricsCorruptRunReportingTests(unittest.TestCase):
