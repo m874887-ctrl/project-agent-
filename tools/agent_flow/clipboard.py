@@ -1,8 +1,8 @@
 """Clipboard access via whatever backend actually exists on this machine.
 
 No new external dependency: everything here shells out to a standard
-Linux clipboard CLI tool if present (wl-clipboard for Wayland, xclip or
-xsel for X11). No backend is assumed -- each is detected with
+clipboard CLI tool if present (wl-clipboard/xclip/xsel on Linux, pbcopy/
+pbpaste on macOS). No backend is assumed -- each is detected with
 shutil.which before use.
 """
 from __future__ import annotations
@@ -15,11 +15,13 @@ READ_BACKENDS = [
     ("wl-paste", ["wl-paste", "--no-newline"]),
     ("xclip", ["xclip", "-selection", "clipboard", "-o"]),
     ("xsel", ["xsel", "--clipboard", "--output"]),
+    ("pbpaste", ["pbpaste"]),
 ]
 WRITE_BACKENDS = [
     ("wl-copy", ["wl-copy"]),
     ("xclip", ["xclip", "-selection", "clipboard"]),
     ("xsel", ["xsel", "--clipboard", "--input"]),
+    ("pbcopy", ["pbcopy"]),
 ]
 
 NO_BACKEND_MESSAGE = "clipboard backendがありません。stdinまたは--fileを使用してください"

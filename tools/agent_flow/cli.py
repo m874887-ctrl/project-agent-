@@ -1018,7 +1018,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
         runstore.mark_step(repo_root, run_id, "implement", "dry_run" if args.dry_run else "completed", executor=executor)
 
         if codex_used:
-            _sync_codex_report(repo_root, run_id)
+            _sync_codex_report(repo_root, run_id, test_cmd_str)
 
         # Baseline is taken last, after every write agent-flow itself makes
         # this phase (including the docs/agent_reports/ sync above) -- that
@@ -1032,7 +1032,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
         lock.release(repo_root, run_id)
 
 
-def _sync_codex_report(repo_root: str, run_id: str) -> None:
+def _sync_codex_report(repo_root: str, run_id: str, test_cmd_str: str = "npm test") -> None:
     meta = runstore.load_metadata(repo_root, run_id)
     template_path = os.path.join(repo_root, "docs", "agent_reports", "templates", "codex_report_template.md")
     body = f"""# Codex Implementation Report
@@ -1055,7 +1055,7 @@ def _sync_codex_report(repo_root: str, run_id: str) -> None:
 {meta.get('request')}
 
 ## テスト
-- 実行したコマンド: `npm test`
+- 実行したコマンド: `{test_cmd_str}`
 - 結果: {meta.get('tests_after_implement')}
 
 ## 変更ファイル
