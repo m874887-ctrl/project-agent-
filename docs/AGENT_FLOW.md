@@ -2089,6 +2089,123 @@ Brief」（1ファイル、対象repoの不変情報だけを列挙）だが、�
 - Codex自身が`AGENTS.md`を探しに行く挙動（codex-cli自身の既定動作）は
   今回のprompt改善では変えられない。
 
+## v0.12 Provider quota fallback / Pause・Resume / Active-time budget（2026-09-14）
+
+### 変更前のrun/time semantics
+
+runには単発の`created_at`しかなく、「進行中/停止中」を表す正式なstateは
+存在しなかった（`executor=="HUMAN_REQUIRED"`や`external_change_detected`
+フラグが個別に意味を持つのみ）。時間の概念はdeadline.py（v0.10、状態を
+持たない単発計算コマンド）しかなく、pauseという概念自体が無かったため、
+「一時停止していた時間」を除外する仕組みも存在しなかった。
+
+### 変更後のstate model
+
+新規`run_time.py`（実時計注入で完全にfake-clock testable、sleep不使用）が
+`RunTimeState`を導入: `RUNNING`/`PAUSED`/`FINALIZING`/`DONE`/`FAILED`/
+`HUMAN_REQUIRED`。**`HUMAN_REQUIRED`はこのfieldから判定に使われることは
+一切ない**——既存の`meta["executor"]=="HUMAN_REQUIRED"`/
+`halted_human_required`が唯一の正となる既存機構のまま（表示用にこの値を
+取りうるだけ）。active時間は「閉じたsegmentの合計」として計算され、
+単一incrementingカウンタは使っていない（pauseでsegmentを閉じ、resumeで
+新しいsegmentを開く。ズレ・二重計上が起きない設計）。
+
+### quota exhaustion時の挙動
+
+`cmd_implement`のCLAUDE/CODEX実装失敗パス（実装ステップのみ、今回の
+スコープ）に`provider_fallback.decide()`を接続。既存の
+`failure_classify.py`（v0.10実装済み、今回初めて実際に接続）の
+`PROVIDER_QUOTA_EXHAUSTED`/`RATE_LIMIT`のみをfallback/pause対象とし、
+`CONTEXT_LIMIT`/`INVOCATION_FAILED`は既存のSTOP挙動のまま変更していない
+（provider切替で直る性質の失敗ではないため）。
+
+### Claude→Codex fallback / Codex→Claude fallback
+
+`escalation.py`の既存安全判定（`is_excluded`、
+`CANONICAL_CONFLICT_SIGNALS`）をそのまま再利用。安全な場合のみ
+`meta["executor"]`を切替え、`PROVIDER_FALLBACK_EXIT_CODE`を返す。
+`_run_fast_path`/`cmd_run`がこのexit codeを検知したら**一度だけ**
+`cmd_implement`を再実行（新しい`no_codex`/`claude_only`強制なしで）。
+
+### fallbackしない条件
+
+HIGH risk（budget_hintに関わらず）、`HUMAN_REQUIRED`、
+`EXTERNAL_CHANGE_DETECTED`、`REVERTED_CHANGES_DETECTED`、
+canonical仕様矛盾シグナル、design_status未confirmed、
+両provider枯渇報告済み、このrunで既に1回fallback済み
+（`MAX_FALLBACKS_PER_RUN=1`、ping-pong禁止）——いずれもPAUSEへ。
+非capacity系分類（CONTEXT_LIMIT/INVOCATION_FAILED）は常にSTOP
+（既存挙動、無変更）。
+
+### pause metadata
+
+`meta["time_control"]`に`state`/`segments`/`pause_reason`/`paused_at`/
+`pause_provider_state`/`active_budget_minutes`/`hard_deadline_at`/
+`finalization_reserve_minutes`を保存。PAUSE時には
+`runstore.save_baseline_snapshot`で現在の作業ツリーを新baselineとして
+保存する（`_idle_drift_check`が使う既存機構をそのまま再利用）。
+
+### resume safety
+
+新規`agent-flow continue --run <id>`（既存の`resume`はHUMAN_REQUIRED用
+のため名称衝突を避けて新設）。resume時は`_idle_drift_check`
+（既存、無変更）をそのまま呼び出し、pause中の外部変更を検出した場合は
+既存のEXTERNAL_CHANGE_DETECTED処理へ委譲する（新しいdrift検出ロジックは
+一切追加していない）。
+
+### active-time budget / hard deadline
+
+`config.py`の`workflow.active_budget_minutes`/`hard_deadline_at`/
+`finalization_reserve_minutes`（すべて既定None/0、既存runの挙動は
+無変更）から`RunTimeState`を初期化。**active時間はpause中は進まず**、
+**hard deadlineはpause中も実時計どおり進む**——`run_time.py`の
+`active_elapsed_seconds()`/`past_hard_deadline()`で明確に分離。
+`should_start_new_task()`がfinalization reserveを差し引いた残り予算と
+hard deadlineの両方を見て新規タスク着手可否を返す（今回はこの関数を
+呼ぶ自動finalizationループ自体はcli.pyへ組み込んでいない——関数として
+提供し、`agent-flow deadline`同様、呼び出し側の判断に委ねる設計）。
+
+### 実測（今回の開発作業自体をdogfood、安全なdisposable dummy repo）
+
+安全のため、cli.py編集中の同一working tree上でagent-flow自身を実行する
+ことはせず（run自体が不安定になるリスクを避けるため）、実装完了後の
+`tools/`を毎回disposable dummy repoへコピーして実行した。
+
+LOW risk task（`multiply()`を1関数追加）:
+
+| | 値 |
+|---|---|
+| Claude calls | 0 |
+| Codex calls | 1 |
+| Codex input_tokens | 108,271 |
+| Codex cache_read(cached)_input_tokens | 84,864 |
+| Codex output_tokens(+reasoning) | 957+66 |
+| Codex prompt_bytes | 3,069 |
+| Codex context_packet_bytes | 1,263 |
+| Codex supplied_file_count | 3 |
+| Codex supplied_source_bytes | 270 |
+| extra_search_count | 0 |
+| extra_read_count | 5（うち1件repeated: 自分の書いたreportの再読） |
+| elapsed | 31.7秒 |
+| tests | PASS |
+
+`outer_claude_session_usage: UNKNOWN`（本開発session自身のtoken/cost
+取得手段は引き続き存在しない）。
+
+### 今回やらなかったこと（意図的、次回以降の候補）
+
+- `provider_fallback`/`_pause_run`の接続はimplementステップのみ
+  （planner/QA/resume/escalateの各失敗site は既存のSTOPのまま。
+  `failure_classify.py`による分類自体は全siteで既に記録されている）。
+- `should_start_new_task()`を実際に呼んで新規task着手を止める
+  finalizationループはcli.pyへ未接続（関数として提供のみ）。
+- reset-aware spend-down、Local LLM、Conversational Task Intake、
+  Dashboard改造は指示どおり未着手。ただし`providers.*`
+  config面・`time_control`のフィールド形は、将来
+  reset time/remaining capacityを追加しても構造を壊さずに拡張できる
+  形にしてある（新フィールド追加で対応可能、既存フィールドの
+  意味変更は不要）。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

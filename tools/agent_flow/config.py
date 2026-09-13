@@ -45,6 +45,16 @@ DEFAULT_CONFIG = {
         # max_auto_fix_rounds (the pre-existing QA auto-fix loop bound) --
         # this one governs the escalation decision, not the loop itself.
         "max_sonnet_fix_rounds": 2,
+        # v0.12: active-time budget (real work time only, excluding any
+        # PAUSED stretch -- see run_time.py) vs. a separate hard wall-clock
+        # deadline that keeps advancing during a pause. Both None means
+        # "unbounded", matching pre-v0.12 behavior exactly (no run has ever
+        # been time-limited). finalization_reserve_minutes only matters
+        # once active_budget_minutes is set: it is the tail of that budget
+        # reserved for tests/report instead of new work.
+        "active_budget_minutes": None,
+        "hard_deadline_at": None,          # ISO-8601 with offset, e.g. "2026-09-16T18:00:00+0900"
+        "finalization_reserve_minutes": 0.0,
     },
     # v0.6.1: paths matching these patterns are never, by themselves,
     # classified as an EXTERNAL_CHANGE -- they must also be untracked (a

@@ -13,7 +13,7 @@ from typing import Optional
 from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
-    model_audit, packet, preflight, routing, runstore, status_sync, templates,
+    model_audit, packet, preflight, provider_fallback, routing, run_time, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -291,6 +291,104 @@ def _record_invocation_failure(repo_root: str, run_id: str, step: str, invocatio
         "step": step, "provider": provider, "exit_code": invocation.result.exit_code, **classification,
     })
     return classification
+
+
+# ---------------------------------------------------------------------------
+# v0.12: provider quota fallback, pause/resume, active-time vs. hard deadline
+# ---------------------------------------------------------------------------
+
+def _get_or_init_time_control(repo_root: str, run_id: str, meta: dict, config: dict) -> "run_time.RunTimeState":
+    """The run's RunTimeState, restored from meta["time_control"] if
+    present, else lazily initialized (anchored at the run's own
+    created_at, not "now" -- so active_elapsed correctly includes time
+    already spent before this is first called) from optional
+    workflow.active_budget_minutes / workflow.hard_deadline_at /
+    workflow.finalization_reserve_minutes config values. A run that never
+    configures any of these still gets a RunTimeState (state=RUNNING, no
+    budget/deadline), so pause/resume/status all have something real to
+    operate on -- but should_start_new_task() is always True for it,
+    identical to today's unbounded behavior."""
+    raw = meta.get("time_control")
+    if raw:
+        return run_time.RunTimeState.from_dict(raw)
+    workflow = config.get("workflow", {}) or {}
+    return run_time.RunTimeState.start(
+        meta.get("created_at"),
+        active_budget_minutes=workflow.get("active_budget_minutes"),
+        hard_deadline_at=workflow.get("hard_deadline_at"),
+        finalization_reserve_minutes=float(workflow.get("finalization_reserve_minutes") or 0.0),
+    )
+
+
+def _save_time_control(repo_root: str, run_id: str, rt: "run_time.RunTimeState") -> None:
+    runstore.update_metadata(repo_root, run_id, time_control=rt.to_dict())
+
+
+def _pause_run(repo_root: str, run_id: str, config: dict, meta: dict, *, reason: str, provider_state: Optional[dict] = None) -> None:
+    """Transition to PAUSED and snapshot the working tree as the new
+    baseline -- reuses the exact same fingerprint/baseline machinery
+    _idle_drift_check already relies on, so a resume automatically gets
+    external-change protection for anything that happened during the
+    pause, with no new drift-detection logic."""
+    rt = _get_or_init_time_control(repo_root, run_id, meta, config)
+    rt.pause(reason=reason, provider_state=provider_state)
+    _save_time_control(repo_root, run_id, rt)
+    runstore.save_baseline_snapshot(repo_root, run_id, _snapshot(repo_root, run_id))
+    runstore.mark_step(repo_root, run_id, "pause", "paused", reason=reason)
+
+
+def _route_provider_failure(
+    repo_root: str, run_id: str, config: dict, meta: dict, classification: dict, *, provider: str, risk: str,
+) -> "provider_fallback.FallbackDecision":
+    """Wraps provider_fallback.decide() with this run's actual context
+    (parsed Request Packet, preflight signals, prior fallback count, and
+    whether the *other* provider has itself already been reported
+    exhausted this run)."""
+    req = packet.parse_request_packet(runstore.read_run_file(repo_root, run_id, "request_original.md") or "")
+    other_provider = "claude" if provider == "codex" else "codex"
+    exhausted_providers = set(meta.get("provider_exhausted", []) or [])
+    return provider_fallback.decide(
+        category=classification.get("category", failure_classify.INVOCATION_FAILED),
+        failed_provider=provider, risk=risk, meta=meta, req=req,
+        preflight_signals=meta.get("preflight_signals"),
+        other_provider_known_exhausted=other_provider in exhausted_providers,
+        fallback_count_so_far=int(meta.get("provider_fallback_count", 0) or 0),
+    )
+
+
+def _apply_provider_failure_decision(
+    repo_root: str, run_id: str, config: dict, meta: dict, decision: "provider_fallback.FallbackDecision", *, provider: str,
+) -> int:
+    """Acts on a FallbackDecision that was not STOP (STOP means: do
+    nothing here, let the existing pre-v0.12 failure path continue
+    exactly as before). Returns the exit code the caller should return
+    immediately."""
+    exhausted = set(meta.get("provider_exhausted", []) or [])
+    if decision.action == provider_fallback.PAUSE:
+        exhausted.add(provider)
+        runstore.update_metadata(repo_root, run_id, provider_exhausted=sorted(exhausted))
+        _pause_run(
+            repo_root, run_id, config, meta, reason=f"{decision.reason}",
+            provider_state={p: "PROVIDER_QUOTA_EXHAUSTED" for p in exhausted},
+        )
+        _print(f"PAUSED: {decision.reason}")
+        _print(f"再開するには: agent-flow continue --run {run_id}")
+        return PAUSED_EXIT_CODE
+
+    # FALLBACK
+    exhausted.add(provider)
+    runstore.update_metadata(
+        repo_root, run_id, executor=decision.target_provider.upper(),
+        executor_matched_via=f"provider_fallback ({decision.reason})",
+        provider_exhausted=sorted(exhausted),
+        provider_fallback_count=int(meta.get("provider_fallback_count", 0) or 0) + 1,
+    )
+    runstore.append_metric_record(repo_root, run_id, "provider_fallbacks", {
+        "from_provider": provider, "to_provider": decision.target_provider, "reason": decision.reason,
+    })
+    _print(f"PROVIDER FALLBACK: {decision.reason}")
+    _print(f"executorを{decision.target_provider.upper()}へ切り替えました。再実行するには: agent-flow implement --run {run_id}")
+    return PROVIDER_FALLBACK_EXIT_CODE
 
 
 def _resolve_profile(args: argparse.Namespace, config: dict) -> str:
@@ -709,6 +807,16 @@ def cmd_status(args: argparse.Namespace) -> int:
             _print(f"  test status   : {test_status}")
             _print(f"  HUMAN_REQUIRED: {'はい' if human_required else 'いいえ'}")
             _print(f"  EXTERNAL_CHANGE_DETECTED: {'はい (' + str(meta.get('external_change_phase')) + ')' if meta.get('external_change_detected') else 'いいえ'}")
+            if meta.get("time_control"):
+                rt = run_time.RunTimeState.from_dict(meta["time_control"])
+                remaining = rt.remaining_active_budget_seconds_after_reserve()
+                remaining_note = f" / 残りactive budget: 約{round(remaining / 60)}分" if remaining is not None else ""
+                deadline_note = f" / hard_deadline_at: {rt.hard_deadline_at}" if rt.hard_deadline_at else ""
+                _print(f"  run_state     : {rt.state}{remaining_note}{deadline_note}")
+                if rt.state == run_time.PAUSED:
+                    _print(f"    pause理由   : {rt.pause_reason}")
+                    _print(f"    paused_at   : {rt.paused_at}")
+                    _print(f"    provider状態: {rt.pause_provider_state}")
             _print(f"  baseline履歴    : {meta.get('current_baseline_index', 0)}件 ({', '.join(runstore.list_baseline_snapshots(repo_root, current)) or 'なし'})")
             review = runstore.read_run_file(repo_root, current, "chatgpt_review_packet.md")
             _print(f"  review packet : {'あり (' + _run_dir_rel(current) + '/chatgpt_review_packet.md)' if review else 'なし'}")
@@ -1084,7 +1192,13 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 )
                 if not invocation.result.ok:
                     runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
-                    _record_invocation_failure(repo_root, run_id, "implement_codex", invocation, provider="codex")
+                    classification = _record_invocation_failure(repo_root, run_id, "implement_codex", invocation, provider="codex")
+                    decision = _route_provider_failure(
+                        repo_root, run_id, config, meta, classification,
+                        provider="codex", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
+                    )
+                    if decision.action != provider_fallback.STOP:
+                        return _apply_provider_failure_decision(repo_root, run_id, config, meta, decision, provider="codex")
                     _print(f"Codex呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
                     return 1
                 post = (
@@ -1124,7 +1238,13 @@ def cmd_implement(args: argparse.Namespace) -> int:
                     _record_token_usage(repo_root, run_id, "implement", invocation, requested_model=args.model, policy_model=policy["default"])
                     if not invocation.result.ok:
                         runstore.mark_step(repo_root, run_id, "implement", "failed", exit_code=invocation.result.exit_code)
-                        _record_invocation_failure(repo_root, run_id, "implement_claude", invocation)
+                        classification = _record_invocation_failure(repo_root, run_id, "implement_claude", invocation)
+                        decision = _route_provider_failure(
+                            repo_root, run_id, config, meta, classification,
+                            provider="claude", risk=meta.get("preflight_risk") or preflight.RISK_MEDIUM,
+                        )
+                        if decision.action != provider_fallback.STOP:
+                            return _apply_provider_failure_decision(repo_root, run_id, config, meta, decision, provider="claude")
                         _print(f"Claude呼び出しが失敗しました（exit={invocation.result.exit_code}）。ログ: {log_path}")
                         return 1
                     exit_note = f"exit_code: {invocation.result.exit_code}"
@@ -1901,6 +2021,56 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def cmd_pause(args: argparse.Namespace) -> int:
+    """Manual pause (v0.12) -- the same _pause_run() a PROVIDER_QUOTA_EXHAUSTED/
+    RATE_LIMIT failure triggers automatically during `implement`, exposed
+    directly for operational use (e.g. a human or an external monitor
+    pausing a run ahead of a known quota reset window) and for tests."""
+    repo_root = find_repo_root()
+    run_id = runstore.resolve_run(repo_root, args.run)
+    meta = runstore.load_metadata(repo_root, run_id)
+    config = _load_config(repo_root)
+    rt = _get_or_init_time_control(repo_root, run_id, meta, config)
+    if rt.state not in (run_time.RUNNING, run_time.FINALIZING):
+        _print(f"このrunは一時停止できる状態ではありません（現在: {rt.state}）。")
+        return 1
+    reason = args.reason or "manual pause"
+    _pause_run(repo_root, run_id, config, meta, reason=reason)
+    _print(f"PAUSEDにしました（理由: {reason}）。再開するには: agent-flow continue --run {run_id}")
+    return 0
+
+
+def cmd_continue(args: argparse.Namespace) -> int:
+    """Resume a PAUSED run (v0.12) -- distinct from the pre-existing
+    `resume` subcommand, which re-runs the planner after a human answers
+    a HUMAN_REQUIRED question. This resumes a run that was PAUSED for
+    provider-capacity or operational reasons, with no new work done yet.
+
+    External-change safety reuses _idle_drift_check exactly as any other
+    phase already does -- the baseline saved at pause time (see
+    _pause_run) is what it diffs against, so a change made to the
+    repository while paused is caught the same way any other
+    between-invocations drift already is, with no new detection logic."""
+    repo_root = find_repo_root()
+    run_id = runstore.resolve_run(repo_root, args.run)
+    meta = runstore.load_metadata(repo_root, run_id)
+    config = _load_config(repo_root)
+    rt = _get_or_init_time_control(repo_root, run_id, meta, config)
+    if rt.state != run_time.PAUSED:
+        _print(f"このrunはPAUSED状態ではありません（現在: {rt.state}）。")
+        return 1
+    halt = _idle_drift_check(repo_root, run_id, config, meta, "continue")
+    if halt is not None:
+        return halt
+    rt.resume()
+    _save_time_control(repo_root, run_id, rt)
+    runstore.mark_step(repo_root, run_id, "continue", "resumed")
+    remaining = rt.remaining_active_budget_seconds_after_reserve()
+    remaining_note = f"（残り active budget: 約{round(remaining / 60)}分）" if remaining is not None else ""
+    _print(f"再開しました{remaining_note}。続きは: agent-flow implement --run {run_id}")
+    return 0
+
+
 def cmd_lock_status(args: argparse.Namespace) -> int:
     repo_root = find_repo_root()
     _print(lock.status(repo_root))
@@ -1991,6 +2161,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         no_codex=args.no_codex, claude_only=claude_only,
     )
     rc = cmd_implement(implement_ns)
+    # v0.12: see the matching comment in _run_fast_path -- a fallback
+    # target is retried once, without the original run's --no-codex/
+    # --claude-only forcing, since a real capacity failure just occurred
+    # on the provider that forcing pointed at.
+    if rc == PROVIDER_FALLBACK_EXIT_CODE:
+        rc = cmd_implement(argparse.Namespace(
+            run=run_id, dry_run=args.dry_run, model=args.model, profile=profile,
+            no_codex=False, claude_only=False,
+        ))
     if rc != 0:
         return rc
 
@@ -2005,6 +2184,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 FAILED_EXIT_CODE = 5
 FAST_PATH_REFUSED_EXIT_CODE = 6
 ESCALATION_EXIT_CODE = 7
+PAUSED_EXIT_CODE = 8
+PROVIDER_FALLBACK_EXIT_CODE = 9
 
 
 def _resolve_run_mode(repo_root: str, run_id: str, args: argparse.Namespace, config: dict) -> str:
@@ -2109,11 +2290,29 @@ def _run_fast_path(
     )
     rc = cmd_implement(implement_ns)
 
+    # v0.12: a PROVIDER_FALLBACK_EXIT_CODE means _apply_provider_failure_decision
+    # already updated meta["executor"] to the other provider and recorded
+    # why -- retry cmd_implement exactly once, this time without forcing
+    # no_codex/claude_only (those reflected the *original* routing choice,
+    # not the fallback target), so it picks up the new executor naturally.
+    # provider_fallback.decide()'s own MAX_FALLBACKS_PER_RUN already
+    # guarantees a second capacity failure here becomes PAUSE, not another
+    # FALLBACK -- this loop can never spin.
+    if rc == PROVIDER_FALLBACK_EXIT_CODE:
+        retry_ns = argparse.Namespace(
+            run=run_id, dry_run=args.dry_run, model=args.model, profile=profile,
+            no_codex=False, claude_only=False,
+        )
+        rc = cmd_implement(retry_ns)
+
     # Anything that is not a clean success is a stop, not a retry: these exit
     # codes mean the working tree or another process is in a state where
     # re-driving an AI would be unsafe or pointless.
     if rc != 0:
-        _print(f"fast pathのimplementが成功しませんでした（exit={rc}）。fallbackせず停止します。")
+        if rc == PAUSED_EXIT_CODE:
+            _print("fast pathがPAUSEDになりました。")
+        else:
+            _print(f"fast pathのimplementが成功しませんでした（exit={rc}）。fallbackせず停止します。")
         return rc
 
     meta = runstore.load_metadata(repo_root, run_id)
@@ -3090,6 +3289,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_deadline.set_defaults(func=cmd_deadline)
 
     sub.add_parser("selftest", help="オーケストレーター自身のテストを実行").set_defaults(func=cmd_selftest)
+
+    p_pause = sub.add_parser("pause", help="runを一時停止する（v0.12。provider quota枯渇時は自動でも実行される）")
+    p_pause.add_argument("--run", default=None, help="対象run_id（省略時は現在のrun）")
+    p_pause.add_argument("--reason", default=None, help="一時停止理由（省略時は'manual pause'）")
+    p_pause.set_defaults(func=cmd_pause)
+
+    p_continue = sub.add_parser("continue", help="PAUSED状態のrunを再開する（v0.12。HUMAN_REQUIRED用のresumeとは別）")
+    p_continue.add_argument("--run", default=None, help="対象run_id（省略時は現在のrun）")
+    p_continue.set_defaults(func=cmd_continue)
 
     sub.add_parser("lock-status", help="ロック状態を表示").set_defaults(func=cmd_lock_status)
     p_unlock = sub.add_parser("unlock", help="ロックを解除")

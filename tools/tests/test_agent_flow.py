@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import io
 import json
 
-from agent_flow import classify, cli, clipboard, config as config_mod, escalation, gitutil, lock, logging_util, model_audit, packet, runstore, templates  # noqa: E402
+from agent_flow import classify, cli, clipboard, config as config_mod, escalation, gitutil, lock, logging_util, model_audit, packet, run_time, runstore, templates  # noqa: E402
 from agents import claude_adapter, codex_adapter  # noqa: E402
 
 
@@ -4224,6 +4224,247 @@ class LocalPreprocessorQaIntegrationTests(unittest.TestCase):
             self.assertTrue(os.path.exists(runstore.run_path(repo, run_id, "preprocessed_log.json")))
         finally:
             rt.tearDown()
+
+
+class ProviderQuotaPauseResumeTests(unittest.TestCase):
+    """v0.12 end-to-end: a real PROVIDER_QUOTA_EXHAUSTED-shaped failure
+    during `cmd_run` either falls back to the other provider once (safe
+    cases) or PAUSEs the run (HIGH risk / excluded states) -- never an
+    immediate "just try the other AI" regardless of context, and never
+    more than one fallback per run."""
+
+    def setUp(self):
+        self.orig_claude_invoke = claude_adapter.invoke
+        self.orig_codex_invoke = codex_adapter.invoke
+        self.orig_codex_available = codex_adapter.is_available
+        self.claude_calls: list = []
+        self.codex_calls: list = []
+
+    def tearDown(self):
+        claude_adapter.invoke = self.orig_claude_invoke
+        codex_adapter.invoke = self.orig_codex_invoke
+        codex_adapter.is_available = self.orig_codex_available
+
+    def _install_codex_quota_exhausted_fake(self):
+        calls = self.codex_calls
+
+        def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write",
+                        approval="never", model=None, timeout=None):
+            calls.append("implement")
+            result = type("R", (), {
+                "ok": False, "exit_code": 1, "stdout": "",
+                "stderr": "Error: you have exceeded your usage limit for this account", "error": None,
+            })()
+            return type("Inv", (), {"result": result, "last_message": None, "parsed_usage": None})()
+
+        codex_adapter.invoke = fake_invoke
+        codex_adapter.is_available = lambda: True
+
+    def _install_claude_success_fake(self):
+        calls = self.claude_calls
+
+        def fake_invoke(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            calls.append(role)
+            run_id = runstore.get_current(repo_root)
+            with open(os.path.join(repo_root, "app.py"), "a", encoding="utf-8") as f:
+                f.write("\ndef subtract(a, b):\n    return a - b\n")
+            runstore.write_run_file(repo_root, run_id, "post_codex.md", "実行者: CLAUDE\n実装しました。\n")
+            result = type("R", (), {"ok": True, "exit_code": 0})()
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = fake_invoke
+
+    def _run(self, repo, packet_text):
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            with open(os.path.join(repo, "req.md"), "w", encoding="utf-8") as f:
+                f.write(packet_text)
+            return cli.cmd_run(argparse.Namespace(
+                request=None, file="req.md", clipboard=False, auto=True, stop_after_plan=False,
+                no_codex=False, claude_only=False, claude=False, dry_run=False, model=None, mode=None,
+            ))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_low_risk_codex_quota_exhaustion_falls_back_to_claude_and_completes(self):
+        repo = _routing_repo(fast_path="auto")
+        self._install_codex_quota_exhausted_fake()
+        self._install_claude_success_fake()
+        try:
+            rc = self._run(repo, LOW_RISK_PACKET)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, 0)
+            self.assertEqual(self.codex_calls, ["implement"])
+            self.assertEqual(self.claude_calls, ["implement"])
+            self.assertEqual(meta["executor"], "CLAUDE")
+            self.assertEqual(meta.get("provider_fallback_count"), 1)
+            fallbacks = meta.get("metrics", {}).get("provider_fallbacks", [])
+            self.assertEqual(len(fallbacks), 1)
+            self.assertEqual(fallbacks[0]["from_provider"], "codex")
+            self.assertEqual(fallbacks[0]["to_provider"], "claude")
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_high_risk_codex_quota_exhaustion_pauses_instead_of_falling_back(self):
+        # HIGH risk's human-approval gate (cmd_run's high_gate mode) always
+        # stops non-interactively before implement is ever reached -- that
+        # gate is pre-existing/unrelated behavior, so this test invokes
+        # cmd_implement directly (as the existing
+        # test_failed_codex_implement_invocation_is_not_reported_as_completed
+        # test already does for the same reason) to reach the actual
+        # decision under test: a HIGH-risk quota-exhaustion PAUSEs, never
+        # silently falls back to Claude.
+        repo = _routing_repo(fast_path="auto")
+        old_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=HIGH_RISK_PACKET, file=None, clipboard=False, model=None)), 0)
+            run_id = runstore.get_current(repo)
+            runstore.update_metadata(repo, run_id, executor="CODEX", preflight_risk=preflight.RISK_HIGH, mode="fast")
+            runstore.mark_step(repo, run_id, "plan", "skipped_fast_path")
+
+            self._install_codex_quota_exhausted_fake()
+
+            def boom_claude(*args, **kwargs):
+                raise AssertionError("HIGH risk quota exhaustion must PAUSE, never silently fall back to Claude")
+            claude_adapter.invoke = boom_claude
+
+            rc = cli.cmd_implement(argparse.Namespace(run=run_id, dry_run=False, model=None, no_codex=False, claude_only=False))
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, cli.PAUSED_EXIT_CODE)
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+            self.assertIn("HIGH", meta["time_control"]["pause_reason"])
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(repo, ignore_errors=True)
+
+    def test_a_second_capacity_failure_after_one_fallback_pauses_not_ping_pongs(self):
+        # codex exhausted -> fallback to claude -> claude *also* fails
+        # with a capacity-shaped error -> must PAUSE, never bounce back
+        # to codex a second time.
+        repo = _routing_repo(fast_path="auto")
+        self._install_codex_quota_exhausted_fake()
+
+        def claude_also_exhausted(*, role, prompt, repo_root, log_path, model=None, timeout=None, profile="manual", config=None):
+            self.claude_calls.append(role)
+            result = type("R", (), {"ok": False, "exit_code": 1})()
+            result.stdout, result.stderr, result.error = "", "rate_limit_error: please retry later", None
+            return type("I", (), {"result": result, "parsed_json": None})()
+
+        claude_adapter.invoke = claude_also_exhausted
+        try:
+            rc = self._run(repo, LOW_RISK_PACKET)
+            run_id = runstore.get_current(repo)
+            meta = runstore.load_metadata(repo, run_id)
+            self.assertEqual(rc, cli.PAUSED_EXIT_CODE)
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+            self.assertEqual(meta.get("provider_fallback_count"), 1)  # never incremented a 2nd time
+            self.assertEqual(sorted(meta.get("provider_exhausted", [])), ["claude", "codex"])
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+
+
+class ManualPauseContinueTests(unittest.TestCase):
+    """cmd_pause / cmd_continue: operational manual control, and the
+    external-change safety check on resume (reusing _idle_drift_check
+    exactly as any other phase transition already does)."""
+
+    def setUp(self):
+        self.repo = _routing_repo(fast_path="auto")
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            self.assertEqual(cli.cmd_new(argparse.Namespace(request=LOW_RISK_PACKET, file=None, clipboard=False, model=None)), 0)
+            self.run_id = runstore.get_current(self.repo)
+        finally:
+            os.chdir(old_cwd)
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def test_pause_then_continue_with_no_external_change_resumes_cleanly(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_pause(argparse.Namespace(run=self.run_id, reason="test pause"))
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(self.repo, self.run_id)
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+            self.assertEqual(meta["time_control"]["pause_reason"], "test pause")
+
+            rc = cli.cmd_continue(argparse.Namespace(run=self.run_id))
+            self.assertEqual(rc, 0)
+            meta = runstore.load_metadata(self.repo, self.run_id)
+            self.assertEqual(meta["time_control"]["state"], "RUNNING")
+            self.assertIsNone(meta["time_control"]["pause_reason"])
+        finally:
+            os.chdir(old_cwd)
+
+    def test_continuing_a_run_that_is_not_paused_is_refused(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            rc = cli.cmd_continue(argparse.Namespace(run=self.run_id))
+            self.assertNotEqual(rc, 0)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_external_change_while_paused_is_caught_on_continue(self):
+        old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            self.assertEqual(cli.cmd_pause(argparse.Namespace(run=self.run_id, reason="test pause")), 0)
+            # Simulate an unrelated process editing the tree while paused.
+            with open(os.path.join(self.repo, "app.py"), "a", encoding="utf-8") as f:
+                f.write("\n# edited while paused\n")
+            subprocess.run(["git", "add", "-A"], cwd=self.repo, check=True, capture_output=True)
+
+            rc = cli.cmd_continue(argparse.Namespace(run=self.run_id))
+            self.assertNotEqual(rc, 0)
+            meta = runstore.load_metadata(self.repo, self.run_id)
+            self.assertTrue(meta.get("external_change_detected"))
+            # Must still be PAUSED, not silently flipped to RUNNING.
+            self.assertEqual(meta["time_control"]["state"], "PAUSED")
+        finally:
+            os.chdir(old_cwd)
+
+
+class ActiveTimeVsHardDeadlineIntegrationTests(unittest.TestCase):
+    """_get_or_init_time_control() actually reads the new
+    workflow.active_budget_minutes/hard_deadline_at/
+    finalization_reserve_minutes config keys (v0.12) -- this is the glue
+    test between config.py and run_time.py; run_time.py's own tests cover
+    the time-math exhaustively with fake clocks."""
+
+    def test_time_control_is_initialized_from_workflow_config_on_first_use(self):
+        repo = _routing_repo(fast_path="auto")
+        try:
+            import json as _json
+            cfg_path = os.path.join(repo, ".agent-flow.json")
+            with open(cfg_path, encoding="utf-8") as f:
+                raw_cfg = _json.load(f)
+            raw_cfg["workflow"]["active_budget_minutes"] = 300
+            raw_cfg["workflow"]["finalization_reserve_minutes"] = 30
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                _json.dump(raw_cfg, f)
+
+            old_cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                self.assertEqual(cli.cmd_new(argparse.Namespace(request=LOW_RISK_PACKET, file=None, clipboard=False, model=None)), 0)
+                run_id = runstore.get_current(repo)
+                meta = runstore.load_metadata(repo, run_id)
+                config = config_mod.load_config(repo)
+                rt = cli._get_or_init_time_control(repo, run_id, meta, config)
+                self.assertEqual(rt.active_budget_minutes, 300)
+                self.assertEqual(rt.finalization_reserve_minutes, 30)
+                self.assertEqual(rt.state, run_time.RUNNING)
+            finally:
+                os.chdir(old_cwd)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
 
 
 if __name__ == "__main__":
