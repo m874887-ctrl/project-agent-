@@ -419,6 +419,18 @@ test('qa-L surrender becomes available once the enemy is disarmed', () => {
   assert.equal(e.alive, false);
 });
 
+test('qa-L surrender becomes available once the enemy is immobilized', () => {
+  const g = arena();
+  const a = g.add('infantry', 0, 1, 1);
+  const e = g.add('infantry', 1, 2, 1);
+  intel(g, a, e);
+  assert.throws(() => g.act(a.id, 'surrender', {target: e.id}));
+  g.units.find(u => u.id === e.id).mobility = 2;
+  g.rand = () => 0;
+  g.act(a.id, 'surrender', {target: e.id});
+  assert.equal(g.units.find(u => u.id === e.id).alive, false);
+});
+
 test('qa-L a failed surrender attempt increases exposure without removing the enemy', () => {
   const g = arena();
   const a = g.add('infantry', 0, 1, 1);
