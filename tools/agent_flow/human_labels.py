@@ -27,6 +27,7 @@ _RISK = {"LOW": "低", "MEDIUM": "中", "HIGH": "高", "UNKNOWN": "不明"}
 _RUN_STATE = {
     "RUNNING": "実行中", "PAUSED": "一時停止", "FINALIZING": "終了処理中",
     "DONE": "完了", "FAILED": "失敗", "HUMAN_REQUIRED": "要人間判断",
+    "WAITING_FOR_CAPACITY": "容量回復待ち",
 }
 
 _PRESSURE = {"NORMAL": "通常", "ELEVATED": "上昇", "HIGH": "高"}

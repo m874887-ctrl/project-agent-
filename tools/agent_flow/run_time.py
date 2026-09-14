@@ -42,8 +42,17 @@ FINALIZING = "FINALIZING"
 DONE = "DONE"
 FAILED = "FAILED"
 HUMAN_REQUIRED = "HUMAN_REQUIRED"
+# Deadline-Aware Unattended Run (v0.1, see unattended.py). A session-level
+# pre-RUNNING state only -- no per-run RunTimeState ever starts here (see
+# RunTimeState.start(), unchanged). Distinct from PAUSED: PAUSED means work
+# was interrupted mid-flight; WAITING_FOR_CAPACITY means work has not
+# started yet because a cheap, deterministic, rule-based check (see
+# unattended.decide_capacity_state) judged that a nearby provider reset was
+# worth waiting for. No segment is open while waiting, so active-time
+# accounting never counts the wait itself as work.
+WAITING_FOR_CAPACITY = "WAITING_FOR_CAPACITY"
 
-VALID_STATES = (RUNNING, PAUSED, FINALIZING, DONE, FAILED, HUMAN_REQUIRED)
+VALID_STATES = (RUNNING, PAUSED, FINALIZING, DONE, FAILED, HUMAN_REQUIRED, WAITING_FOR_CAPACITY)
 
 # v0.13: machine-readable *why* a pause happened, distinct from the
 # human-readable `pause_reason` sentence -- resume (see cli.cmd_continue)
@@ -110,6 +119,12 @@ class RunTimeState:
     # can detect whether the budget was actually raised since -- compared
     # against the *current* config value, never silently reset itself.
     budget_minutes_at_pause: Optional[float] = None
+    # Deadline-Aware Unattended Run (v0.1): set only while state is
+    # WAITING_FOR_CAPACITY -- the absolute timestamp a human-configured
+    # max_capacity_wait decided is not worth waiting past. Always cleared
+    # (None) once the session leaves WAITING_FOR_CAPACITY, in either
+    # direction (begin_active_work or finalize).
+    wait_until: Optional[str] = None
 
     # -- construction ---------------------------------------------------
 
@@ -123,7 +138,43 @@ class RunTimeState:
             finalization_reserve_minutes=finalization_reserve_minutes,
         )
 
+    @staticmethod
+    def start_waiting_for_capacity(
+        now: Optional[str] = None, *, wait_until: str, active_budget_minutes: Optional[float] = None,
+        hard_deadline_at: Optional[str] = None, finalization_reserve_minutes: float = 0.0,
+    ) -> "RunTimeState":
+        """A session that begins in WAITING_FOR_CAPACITY instead of
+        RUNNING -- no segment is opened yet, so the wait itself never
+        counts against active_budget_minutes. `wait_until` is the
+        already-decided absolute cutoff (see unattended.py); this
+        constructor does not compute it."""
+        return RunTimeState(
+            state=WAITING_FOR_CAPACITY, segments=[], wait_until=wait_until,
+            active_budget_minutes=active_budget_minutes, hard_deadline_at=hard_deadline_at,
+            finalization_reserve_minutes=finalization_reserve_minutes,
+        )
+
     # -- transitions ------------------------------------------------------
+
+    def begin_active_work(self, now: Optional[str] = None) -> "RunTimeState":
+        """WAITING_FOR_CAPACITY -> RUNNING: opens the first segment now,
+        the same way start() does for a session that never waited."""
+        if self.state != WAITING_FOR_CAPACITY:
+            raise ValueError(f"cannot begin_active_work from state {self.state} (must be WAITING_FOR_CAPACITY)")
+        now = now or _now_str()
+        self.segments.append(Segment(started_at=now))
+        self.state = RUNNING
+        self.wait_until = None
+        return self
+
+    def capacity_wait_expired(self, now: Optional[str] = None) -> bool:
+        """True once `now` has reached wait_until, or if wait_until was
+        never set (nothing to wait for -- treated as already expired
+        rather than waiting forever)."""
+        if self.wait_until is None:
+            return True
+        now = now or _now_str()
+        return _parse(now) >= _parse(self.wait_until)
 
     def pause(
         self, now: Optional[str] = None, *, reason: str,
@@ -156,8 +207,14 @@ class RunTimeState:
         return self
 
     def finalize(self, now: Optional[str] = None) -> "RunTimeState":
-        if self.state not in (RUNNING, FINALIZING):
+        """RUNNING, FINALIZING (no-op), or WAITING_FOR_CAPACITY (v0.1) may
+        all enter FINALIZING -- the hard deadline must win even if a
+        session never got past waiting and did zero work (see
+        unattended.py's module docstring: the hard deadline is always
+        checked first, before any capacity-wait decision)."""
+        if self.state not in (RUNNING, FINALIZING, WAITING_FOR_CAPACITY):
             raise ValueError(f"cannot enter FINALIZING from state {self.state}")
+        self.wait_until = None
         self.state = FINALIZING
         return self
 
@@ -251,6 +308,7 @@ class RunTimeState:
             "pause_provider_state": self.pause_provider_state,
             "paused_at": self.paused_at,
             "budget_minutes_at_pause": self.budget_minutes_at_pause,
+            "wait_until": self.wait_until,
         }
 
     @staticmethod
@@ -266,4 +324,5 @@ class RunTimeState:
             pause_provider_state=d.get("pause_provider_state"),
             paused_at=d.get("paused_at"),
             budget_minutes_at_pause=d.get("budget_minutes_at_pause"),
+            wait_until=d.get("wait_until"),
         )

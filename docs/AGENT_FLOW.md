@@ -3308,6 +3308,132 @@ UNKNOWN保持・privacy marker/repo pathの非流出・failure_class・
 CLI引数解析・round-trip）。全てAI呼び出しなし（`codex_adapter.invoke`/
 `claude_adapter.invoke`を明示的にmonkeypatch）。
 
+## v0.1 Deadline-Aware Unattended Run（2026-09-15）
+
+### 目的
+
+「人間が不在の時間窓の中で、providerの利用可能状態やresetを考慮しつつ
+作業を進め、十分なfinalization時間を確保して、安全に停止する」ための
+最小基盤。「10時間放置して最大限働かせる」ことが目的ではなく、
+「戻った時点で安全に止まっていること」を優先する。
+
+### 既存機構の薄い束ねとして実装（新しいstate machineではない）
+
+v0.13で既に、`.session_time_control.json`（`run_time.RunTimeState`の
+session版）とそれを毎回チェックする`cli._check_session_gate()`（毎回の
+`agent-flow new`/`run`/`pilot run`の起点）が存在し、hard deadline到達・
+active budget（finalization reserve控除後）消費時のFINALIZING自動移行
+は**既にv0.13で実装済み**だった。v0.1で新規に追加したのは以下のみ：
+
+1. `run_time.py`へ新state `WAITING_FOR_CAPACITY`を1つだけ追加
+   （`RUNNING`/`PAUSED`/`FINALIZING`/`DONE`/`FAILED`/`HUMAN_REQUIRED`
+   の並び）。RUNNING開始前の「まだ何も始めていない」状態で、PAUSED
+   （作業中断）とは意図的に区別している。
+2. [unattended.py](tools/agent_flow/unattended.py)（新規）: 決定論的な
+   rule-based判定（`decide_capacity_state`）のみ。AI呼び出しなし、
+   予測モデルなし。
+3. `_check_session_gate()`へWAITING_FOR_CAPACITYの再評価を追加
+   （既存のFINALIZING自動移行ロジックとほぼ同じ形）。
+4. `agent-flow unattended start/status/preview`（新規CLI）。
+
+**バックグラウンドプロセス・daemon・schedulerは一切作っていない**。
+不在時間中の実際の進行は、人間または外部のloop/cronが
+`agent-flow pilot run "<task>"`等を定期的に呼び出すことで実現する
+想定。各呼び出しは既存のsession gateを自然に通過するため、
+WAITING_FOR_CAPACITY→RUNNING、RUNNING→FINALIZINGの遷移も、
+その定期呼び出しのたびに自動的に評価される（別途"tick"コマンドは
+不要だった）。
+
+### 状態遷移
+
+```
+WAITING_FOR_CAPACITY → RUNNING → FINALIZING → （安全停止 = 新規work開始なしの状態を維持）
+```
+hard deadlineは常に最優先。WAITING_FOR_CAPACITY中に到達しても、一度も
+RUNNINGにならずFINALIZINGへ直行する（`RunTimeState.finalize()`を
+WAITING_FOR_CAPACITYからも呼べるよう最小拡張した）。
+
+### 入力（CLI）
+
+```bash
+agent-flow unattended preview --absence-window 10h --max-active-work 5h \
+  --finalization-reserve 30m --max-capacity-wait 3h
+agent-flow unattended start --absence-window 10h --max-active-work 5h
+agent-flow unattended status
+```
+duration入力（`10h`/`30m`/`1d`）のみv0.1で対応（絶対時刻入力は
+今回未対応、既存`config.parse_relative_time`と同じ表記に揃えた）。
+`--finalization-reserve`既定30分、`--max-capacity-wait`既定3時間。
+`start`は既存sessionがRUNNING/WAITING_FOR_CAPACITY/PAUSED/FINALIZING
+のいずれかであれば`--force`なしで拒否する（不在時間窓の開始時に
+既存sessionを誤って上書きするのが最も危険なため）。
+
+### WAITING_FOR_CAPACITY判断（単純なrule-based、予測なし）
+
+1. 少なくとも一方のproviderが「利用可能」（`provider_health`が
+   明確に故障と判定しておらず、かつ`remaining_capacity_hint`が
+   `low`ではない。`unknown`は利用可能として扱う——未設定の値を
+   制約として扱わない、という既存routingの原則を踏襲）なら、
+   即座にRUNNING。
+2. 両方とも利用不可なら、次のreset時刻（`reset_schedule`/手動
+   `reset_at`のいずれか、capacity_hintによるgateなしで直接参照——
+   `resource_rebalance.reset_pressure()`のhours_until_resetは
+   「余力の再配分」用に設計されておりcapacity=lowの場合は常に
+   Noneを返すため、今回はそれを流用せず`reset_schedule.effective_resource_state()`
+   のreset_atを直接使うよう設計した）を確認する。
+3. resetが`--max-capacity-wait`の範囲内、かつ待った後も
+   `--max-active-work` + `--finalization-reserve`分の時間が
+   不在時間窓に残るなら、そのresetまでWAITING_FOR_CAPACITY。
+4. それ以外（reset情報がない/範囲外/待つと時間が足りなくなる）は
+   常にRUNNINGへ即進む——「両方回復するまで待つ」設計には**しない**。
+
+### Provider単一稼働・失敗時の扱い
+
+ACTIVE PROVIDER = 1は既存routing（1task=1provider）がそもそも保証して
+おり、新たな並列制御は追加していない。provider失敗時の安全な
+fallback/pause（無限retryしない）も既存`provider_fallback.py`/
+`provider_health.py`をそのまま再利用し、双方向の複雑なhandoffは
+v0.1のスコープ外のまま。
+
+### UNKNOWNの扱い
+
+`capacity_hint=unknown`は「利用不可」ではなく「利用可能」として扱う
+（0や「十分」とは別の第三の意味として維持、既存原則を継承）。
+reset_atが未設定・不正な形式の場合は「今すぐresetする」と推測せず、
+安全側（待つ根拠なし→即開始）にfallbackする。
+
+### Dry-run / Preview
+
+`agent-flow unattended preview`は何も書き込まず、現在時刻・安全停止
+期限・判定・待機予定・作業開始見込み・終了処理開始見込み・両provider
+のcapacity/reset_pressureを日本語で表示する。`unattended start`も
+同じフォーマットで実際に書き込んだ内容を表示する。`unattended status`
+は現在のsession状態と、WAITING_FOR_CAPACITY中ならcapacityの再評価
+結果を表示する（read-only、何も変更しない）。
+
+### テスト
+
+24テスト追加（計744、全PASS）。要求されたシナリオA〜G全て:
+reset待機が成立するケース・待つ価値がない3パターン（reset遠すぎ/
+待つと時間不足/reset情報なしで無限待機にしない）・finalization
+移行・hard deadline（RUNNING中/WAITING_FOR_CAPACITY中の両方）・
+max active work超過・UNKNOWN非ゼロ扱い・SAFE_STOP到達（RUNNING経由/
+WAITING_FOR_CAPACITY直行の両方）。すべてfake-clock、AI呼び出しなし。
+
+### KNOWN LIMITATION
+
+- 実際の10時間放置runはこのセッションでは開始していない（ユーザー
+  確認後に実施）。
+- 不在時間中の実際の作業進行は、人間または外部loop/cronが
+  `agent-flow pilot run`等を定期的に呼び出す前提——agent-flow自身は
+  何もバックグラウンドで動き続けない。この「定期呼び出し」自体を
+  安全に自動化する仕組み（cron設定例等）はドキュメント上の推奨のみで、
+  agent-flow本体には含めていない。
+- WAITING_FOR_CAPACITYの再評価は「次にagent-flowコマンドが呼ばれた
+  とき」にのみ発生する（真のリアルタイム監視ではない）。外部loopの
+  呼び出し間隔が長すぎると、resetを検知してRUNNINGへ移るタイミングが
+  遅れる可能性がある。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

@@ -14,7 +14,7 @@ from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, experiment_export, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
     human_labels, model_audit, packet, pilot, preflight, provider_fallback, provider_health, reset_schedule,
-    resource_rebalance, routing, run_time, runstore, status_sync, task_bridge, task_intake, templates,
+    resource_rebalance, routing, run_time, runstore, status_sync, task_bridge, task_intake, templates, unattended,
 )
 from .logging_util import run_logged
 
@@ -485,6 +485,31 @@ def _check_session_gate(repo_root: str, config: dict, *, now: Optional[str] = No
         _print(f"session is PAUSED（{session_rt.pause_category}）: {session_rt.pause_reason}")
         _print(f"再開するには: agent-flow continue --session")
         return SESSION_PAUSED_EXIT_CODE
+
+    if session_rt.state == run_time.WAITING_FOR_CAPACITY:
+        # Deadline-Aware Unattended Run (v0.1): the hard deadline always
+        # wins, even if the session never got past waiting and did zero
+        # work (see unattended.py's module docstring).
+        if session_rt.past_hard_deadline(now):
+            session_rt.finalize(now)
+            _save_session_time_control(repo_root, session_rt)
+            _print("hard_deadline_atに到達したため、容量回復待ちのまま新規taskを開始せずFINALIZINGへ移行しました。")
+            return SESSION_DEADLINE_EXIT_CODE
+        # Re-evaluate: either the configured wait_until cutoff has passed,
+        # or a provider became usable earlier than expected -- either way
+        # this is a cheap, no-AI-call, rule-based re-check (see
+        # unattended.capacity_now_usable), safe to run on every command
+        # invocation, not just on a fixed schedule.
+        if session_rt.capacity_wait_expired(now) or unattended.capacity_now_usable(config, now=now):
+            session_rt.begin_active_work(now)
+            _save_session_time_control(repo_root, session_rt)
+            _print("容量回復待ち（WAITING_FOR_CAPACITY）を終了し、RUNNINGへ移行しました。")
+            # Fall through: session_rt is now RUNNING, continue the normal
+            # budget/deadline evaluation below using the same object.
+        else:
+            _print(f"session は容量回復待ち（WAITING_FOR_CAPACITY）です。待機予定: {session_rt.wait_until}")
+            _print("しばらくしてから同じコマンドを再実行するか、`agent-flow unattended status` で状況を確認してください。")
+            return SESSION_WAITING_EXIT_CODE
 
     if session_rt.active_budget_minutes is None and session_rt.hard_deadline_at is None:
         return None  # unbounded session -- pre-v0.13 behavior, unchanged
@@ -2533,6 +2558,7 @@ SESSION_PAUSED_EXIT_CODE = 10
 SESSION_DEADLINE_EXIT_CODE = 11
 SESSION_FINALIZING_EXIT_CODE = 12
 PILOT_BLOCKED_EXIT_CODE = 13  # Codex-only Pilot (v0.1): refused rather than falling back to Claude
+SESSION_WAITING_EXIT_CODE = 14  # Deadline-Aware Unattended Run (v0.1): session is WAITING_FOR_CAPACITY
 
 
 def _codex_health_block(repo_root: str, run_id: str, prompt_path: str) -> bool:
@@ -3725,6 +3751,151 @@ def cmd_pilot(args: argparse.Namespace) -> int:
     return handler(args)
 
 
+# ---------------------------------------------------------------------------
+# unattended (Deadline-Aware Unattended Run, v0.1)
+# ---------------------------------------------------------------------------
+
+_UNATTENDED_DEFAULT_FINALIZATION_RESERVE = "30m"
+_UNATTENDED_DEFAULT_MAX_CAPACITY_WAIT = "3h"
+
+
+def _unattended_params_from_args(args: argparse.Namespace) -> "unattended.UnattendedParams":
+    absence = unattended.parse_duration_minutes(args.absence_window)
+    max_active = unattended.parse_duration_minutes(args.max_active_work)
+    reserve = unattended.parse_duration_minutes(args.finalization_reserve or _UNATTENDED_DEFAULT_FINALIZATION_RESERVE)
+    max_wait = unattended.parse_duration_minutes(args.max_capacity_wait or _UNATTENDED_DEFAULT_MAX_CAPACITY_WAIT)
+    return unattended.UnattendedParams(
+        absence_window_minutes=absence, max_active_work_minutes=max_active,
+        finalization_reserve_minutes=reserve, max_capacity_wait_minutes=max_wait,
+    )
+
+
+def _print_unattended_preview(preview: dict) -> None:
+    decision = preview["decision"]
+    _print(f"現在時刻       : {preview['now']}")
+    _print(f"安全停止期限   : {preview['safe_stop_by']}（hard deadline）")
+    _print(f"最大実作業時間 : {preview['max_active_work_minutes']:.0f}分")
+    _print(f"finalization reserve: {preview['finalization_reserve_minutes']:.0f}分")
+    _print(f"容量回復待ち許容: {preview['max_capacity_wait_minutes']:.0f}分")
+    _print("")
+    _print(f"判定: {human_labels.label_run_state(decision['state'])}")
+    _print(f"理由: {decision['reason']}")
+    if decision["state"] == run_time.WAITING_FOR_CAPACITY:
+        _print(f"待機予定        : {decision['wait_until']}")
+    _print(f"作業開始見込み  : {preview['work_start_estimate']}")
+    _print(f"終了処理開始見込み: {preview['finalization_start_estimate']}")
+    _print("")
+    for provider, p in decision["pressures"].items():
+        _print(f"  {provider:<6}: capacity_hint={p['capacity_hint']} reset_pressure={human_labels.label_pressure(p['pressure'])} "
+               f"reset_at={p['reset_at'] or '未設定'}")
+
+
+def cmd_unattended_preview(args: argparse.Namespace) -> int:
+    """Pure what-if: never touches any file. Safe to run any number of
+    times, including with no repo state at all configured yet."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    try:
+        params = _unattended_params_from_args(args)
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+    preview = unattended.build_preview(config, params)
+    _print("UNATTENDED PREVIEW（何も書き込んでいません）")
+    _print_unattended_preview(preview)
+    return 0
+
+
+def cmd_unattended_start(args: argparse.Namespace) -> int:
+    """Actually creates .session_time_control.json (the same file
+    _check_session_gate already reads on every `agent-flow new`/`run`/
+    `pilot run`). Refuses to overwrite an existing, still-relevant
+    session (RUNNING/WAITING_FOR_CAPACITY/PAUSED/FINALIZING) unless
+    --force is given -- an unattended absence window is exactly the
+    situation where silently resetting someone's in-progress clock
+    would be most dangerous to discover after the fact."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    try:
+        params = _unattended_params_from_args(args)
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+
+    existing = runstore.load_session_time_control(repo_root)
+    if existing and existing.get("state") in (
+        run_time.RUNNING, run_time.WAITING_FOR_CAPACITY, run_time.PAUSED, run_time.FINALIZING,
+    ) and not getattr(args, "force", False):
+        _print(f"既存のsessionが{human_labels.label_run_state(existing.get('state'))}状態です。"
+               f"上書きするには --force を指定してください（既存session情報は失われます）。")
+        _print("状況確認: `agent-flow unattended status`")
+        return 1
+
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    preview = unattended.build_preview(config, params, now=now_str)
+    decision_state = preview["decision"]["state"]
+
+    if decision_state == run_time.WAITING_FOR_CAPACITY:
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            now_str, wait_until=preview["decision"]["wait_until"],
+            active_budget_minutes=params.max_active_work_minutes,
+            hard_deadline_at=preview["hard_deadline_at"],
+            finalization_reserve_minutes=params.finalization_reserve_minutes,
+        )
+    else:
+        rt = run_time.RunTimeState.start(
+            now_str, active_budget_minutes=params.max_active_work_minutes,
+            hard_deadline_at=preview["hard_deadline_at"],
+            finalization_reserve_minutes=params.finalization_reserve_minutes,
+        )
+    runstore.save_session_time_control(repo_root, rt.to_dict())
+
+    _print("Unattended sessionを開始しました。")
+    _print_unattended_preview(preview)
+    _print("")
+    _print("このコマンド自体は何も実行し続けません。実際の作業は、人間または外部のloop/cronが")
+    _print("`agent-flow pilot run \"<task>\"` 等を定期的に呼び出すことで進みます。")
+    _print("各呼び出しは既存のsession gateを通るため、容量回復待ち・finalizing・hard deadlineは自動的に尊重されます。")
+    return 0
+
+
+def cmd_unattended_status(args: argparse.Namespace) -> int:
+    """Read-only. Shows the actually-persisted session state, plus a
+    fresh capacity_now_usable() re-check for reference (never mutates
+    anything -- mutation only happens inside _check_session_gate, at
+    the moment a real task tries to start)."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    raw = runstore.load_session_time_control(repo_root)
+    if raw is None:
+        _print("Unattended sessionは開始されていません（`agent-flow unattended start` で開始できます）。")
+        return 0
+    rt = run_time.RunTimeState.from_dict(raw)
+    _print(f"状態           : {human_labels.label_run_state(rt.state)}")
+    remaining = rt.remaining_active_budget_seconds_after_reserve()
+    if remaining is not None:
+        _print(f"残りactive budget: 約{round(remaining / 60)}分")
+    if rt.hard_deadline_at:
+        _print(f"安全停止期限   : {rt.hard_deadline_at}")
+    if rt.state == run_time.WAITING_FOR_CAPACITY:
+        _print(f"待機予定       : {rt.wait_until}")
+        usable_now = unattended.capacity_now_usable(config)
+        _print(f"現在capacity再評価: {'利用可能あり（次回コマンド実行時にRUNNINGへ移行）' if usable_now else '未回復'}")
+    if rt.state == run_time.PAUSED:
+        _print(f"一時停止理由   : {rt.pause_reason}")
+    return 0
+
+
+def cmd_unattended(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "unattended_cmd", None)
+    dispatch = {"start": cmd_unattended_start, "status": cmd_unattended_status, "preview": cmd_unattended_preview}
+    handler = dispatch.get(subcmd)
+    if handler is None:
+        _print("サブコマンドを指定してください: start, status, preview")
+        return 1
+    return handler(args)
+
+
 def cmd_resource(args: argparse.Namespace) -> int:
     """Resource state management for Reset-Aware Resource Rebalance."""
     subcmd = getattr(args, "resource_cmd", None)
@@ -4409,6 +4580,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_pilot_run.add_argument("--file", default=None, help="Request Packetをファイルから読み込む")
     p_pilot_run.add_argument("--dry-run", action="store_true", help="AIを実行せずプロンプト生成のみ行う")
     p_pilot_run.set_defaults(func=cmd_pilot)
+
+    p_unattended = sub.add_parser(
+        "unattended",
+        help="Deadline-Aware Unattended Run（v0.1）: 不在時間窓の中で安全に作業し、確実に終了処理へ移行するsession管理",
+    )
+    unattended_sub = p_unattended.add_subparsers(dest="unattended_cmd", required=True)
+
+    def add_unattended_params(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--absence-window", required=True, help="不在可能時間（例: 10h）。hard deadline = 現在時刻 + この値")
+        p.add_argument("--max-active-work", required=True, help="最大実作業時間（active budget、例: 5h）")
+        p.add_argument("--finalization-reserve", default=None,
+                       help=f"終了処理のために確保する時間（例: 30m。既定: {_UNATTENDED_DEFAULT_FINALIZATION_RESERVE}）")
+        p.add_argument("--max-capacity-wait", default=None,
+                       help=f"provider容量回復待ちを許容する最大時間（例: 3h。既定: {_UNATTENDED_DEFAULT_MAX_CAPACITY_WAIT}）")
+
+    p_unattended_preview = unattended_sub.add_parser(
+        "preview", help="何も書き込まずに判定結果だけを確認する（dry-run）",
+    )
+    add_unattended_params(p_unattended_preview)
+    p_unattended_preview.set_defaults(func=cmd_unattended)
+
+    p_unattended_start = unattended_sub.add_parser(
+        "start", help="unattended sessionを実際に開始する（.session_time_control.jsonへ書き込み）",
+    )
+    add_unattended_params(p_unattended_start)
+    p_unattended_start.add_argument("--force", action="store_true", help="既存の進行中sessionを上書きする")
+    p_unattended_start.set_defaults(func=cmd_unattended)
+
+    p_unattended_status = unattended_sub.add_parser(
+        "status", help="現在のunattended session状態を表示する（read-only）",
+    )
+    p_unattended_status.set_defaults(func=cmd_unattended)
 
     p_resource = sub.add_parser(
         "resource",
