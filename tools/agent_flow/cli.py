@@ -14,7 +14,7 @@ from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
     model_audit, packet, preflight, provider_fallback, provider_health, reset_schedule, resource_rebalance,
-    routing, run_time, runstore, status_sync, templates,
+    routing, run_time, runstore, status_sync, task_intake, templates,
 )
 from .logging_util import run_logged
 
@@ -3334,6 +3334,221 @@ def cmd_preprocess_log(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# task (Conversational Task Intake, v0.1)
+# ---------------------------------------------------------------------------
+
+def _task_repo_root() -> str:
+    return find_repo_root()
+
+
+def _load_task_fields_from_args_or_file(args: argparse.Namespace) -> dict:
+    """--file (a JSON object with the same field names as TaskProposal) if
+    given, else individual CLI flags. Mirrors the existing --file/CLI-args
+    precedence pattern used elsewhere in this CLI (see _read_text_source),
+    except a Task Proposal has several structured fields rather than one
+    text blob, so this returns a dict of only the fields actually
+    supplied (unset flags/JSON keys are simply absent, never defaulted
+    here -- callers decide what "absent" means for create vs revise)."""
+    if getattr(args, "file", None):
+        with open(args.file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise SystemExit("--file の内容はJSON objectである必要があります")
+        return data
+
+    fields = {}
+    if getattr(args, "title", None) is not None:
+        fields["title"] = args.title
+    if getattr(args, "goal", None) is not None:
+        fields["goal"] = args.goal
+    if getattr(args, "requirement", None):
+        fields["requirements"] = list(args.requirement)
+    if getattr(args, "do_not_change", None):
+        fields["do_not_change"] = list(args.do_not_change)
+    if getattr(args, "acceptance", None):
+        fields["acceptance"] = list(args.acceptance)
+    if getattr(args, "risk_hint", None) is not None:
+        fields["risk_hint"] = args.risk_hint
+    if getattr(args, "open_question", None):
+        fields["open_questions"] = list(args.open_question)
+    if getattr(args, "notes", None) is not None:
+        fields["notes"] = args.notes
+    return fields
+
+
+def _print_proposal(proposal, *, header: Optional[str] = None) -> None:
+    if header:
+        _print(header)
+    _print(f"task_id  : {proposal.task_id}")
+    _print(f"state    : {proposal.state}")
+    _print(f"version  : {proposal.version}")
+    _print(f"title    : {proposal.title or '(未設定)'}")
+    _print(f"goal     : {proposal.goal or '(未設定)'}")
+    _print(f"requirements:")
+    for r in proposal.requirements:
+        _print(f"  - {r}")
+    _print(f"do_not_change:")
+    for d in proposal.do_not_change:
+        _print(f"  - {d}")
+    _print(f"acceptance:")
+    for a in proposal.acceptance:
+        _print(f"  - {a}")
+    _print(f"risk_hint: {proposal.risk_hint}")
+    _print(f"open_questions:")
+    for q in proposal.open_questions:
+        _print(f"  - {q}")
+    _print(f"notes    : {proposal.notes or '(なし)'}")
+    _print(f"created_at: {proposal.created_at}")
+    _print(f"updated_at: {proposal.updated_at}")
+
+
+def cmd_task_create(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    fields = _load_task_fields_from_args_or_file(args)
+    proposal = task_intake.create_task(repo_root, **fields)
+    _print_proposal(proposal, header=f"task作成: {proposal.task_id}")
+    if proposal.state == task_intake.DISCUSSING:
+        _print("\n(goalが未設定のためDISCUSSING状態です。`agent-flow task revise` でgoalを追加してください。)")
+    return 0
+
+
+def cmd_task_show(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    try:
+        task_id = task_intake.resolve_task(repo_root, getattr(args, "task_id", None))
+        proposal = task_intake.load_proposal(repo_root, task_id)
+    except FileNotFoundError as exc:
+        _print(str(exc))
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(proposal.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    _print_proposal(proposal)
+    spec = task_intake.load_frozen_spec(repo_root, task_id)
+    if spec:
+        _print(f"\nfrozen_spec: version={spec.version} content_hash={spec.content_hash[:12]}... approved_at={spec.approved_at}")
+    return 0
+
+
+def cmd_task_list(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    task_ids = task_intake.list_tasks(repo_root)
+    if not task_ids:
+        _print("taskはまだありません。")
+        return 0
+    for task_id in task_ids:
+        try:
+            proposal = task_intake.load_proposal(repo_root, task_id)
+            _print(f"{task_id}  [{proposal.state}]  v{proposal.version}  {proposal.title or proposal.goal[:60] or '(未設定)'}")
+        except (OSError, KeyError, json.JSONDecodeError):
+            _print(f"{task_id}  [読み込み失敗]")
+    return 0
+
+
+def cmd_task_revise(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    fields = _load_task_fields_from_args_or_file(args)
+    if not fields:
+        _print("更新するfieldを1つ以上指定してください（--goal, --requirement, --file 等）。")
+        return 1
+    try:
+        task_id = task_intake.resolve_task(repo_root, args.task_id)
+        proposal = task_intake.revise_task(repo_root, task_id, **fields)
+    except (FileNotFoundError, task_intake.TaskIntakeError) as exc:
+        _print(str(exc))
+        return 1
+    _print_proposal(proposal, header=f"task更新: {proposal.task_id} (version {proposal.version})")
+    return 0
+
+
+def cmd_task_reject(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    try:
+        task_id = task_intake.resolve_task(repo_root, args.task_id)
+        proposal = task_intake.reject_task(repo_root, task_id, reason=args.reason or "")
+    except (FileNotFoundError, task_intake.TaskIntakeError) as exc:
+        _print(str(exc))
+        return 1
+    _print(f"{proposal.task_id} を NEEDS_REVISION にしました。理由: {args.reason or '(未記載)'}")
+    return 0
+
+
+def cmd_task_approve(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    try:
+        task_id = task_intake.resolve_task(repo_root, args.task_id)
+        proposal, spec = task_intake.approve_task(repo_root, task_id)
+    except (FileNotFoundError, task_intake.TaskIntakeError) as exc:
+        _print(str(exc))
+        return 1
+    _print(f"{proposal.task_id} を承認しました（version {spec.version}）。")
+    _print(f"content_hash: {spec.content_hash}")
+    _print(f"frozen_spec_v{spec.version}.json として保存しました。")
+    _print("AI実行は開始していません。実行するには `agent-flow task to-packet` でRequest Packetへ変換し、"
+           "`agent-flow new --file <path>` を実行してください。")
+    return 0
+
+
+def cmd_task_history(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    try:
+        task_id = task_intake.resolve_task(repo_root, args.task_id)
+    except FileNotFoundError as exc:
+        _print(str(exc))
+        return 1
+    history = task_intake.load_history(repo_root, task_id)
+    if not history:
+        _print("履歴がありません。")
+        return 0
+    for entry in history:
+        changed = f" changed={entry['changed_fields']}" if entry.get("changed_fields") else ""
+        reason = f" reason={entry['reason']!r}" if entry.get("reason") else ""
+        _print(f"{entry['at']}  v{entry['version']}  {entry['from_state']} -> {entry['to_state']}  "
+               f"({entry['action']}){changed}{reason}")
+    return 0
+
+
+def cmd_task_to_packet(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    try:
+        task_id = task_intake.resolve_task(repo_root, args.task_id)
+        proposal = task_intake.load_proposal(repo_root, task_id)
+    except FileNotFoundError as exc:
+        _print(str(exc))
+        return 1
+    if proposal.state != task_intake.APPROVED:
+        _print(f"taskはAPPROVED状態ではありません（現在: {proposal.state}）。先にapproveしてください。")
+        return 1
+    spec = task_intake.load_frozen_spec(repo_root, task_id)
+    if spec is None:
+        _print("frozen specが見つかりません（内部不整合）。")
+        return 1
+    text = task_intake.render_request_packet_text(spec)
+    if getattr(args, "out", None):
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        _print(f"Request Packetを書き出しました: {args.out}")
+        _print(f"実行するには: agent-flow new --file {args.out}")
+    else:
+        print(text)
+    return 0
+
+
+def cmd_task(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "task_cmd", None)
+    dispatch = {
+        "create": cmd_task_create, "show": cmd_task_show, "list": cmd_task_list,
+        "revise": cmd_task_revise, "reject": cmd_task_reject, "approve": cmd_task_approve,
+        "history": cmd_task_history, "to-packet": cmd_task_to_packet,
+    }
+    handler = dispatch.get(subcmd)
+    if handler is None:
+        _print("サブコマンドを指定してください: create, show, list, revise, reject, approve, history, to-packet")
+        return 1
+    return handler(args)
+
+
 def cmd_resource(args: argparse.Namespace) -> int:
     """Resource state management for Reset-Aware Resource Rebalance."""
     subcmd = getattr(args, "resource_cmd", None)
@@ -3912,6 +4127,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_continue.add_argument("--run", default=None, help="対象run_id（省略時は現在のrun）")
     p_continue.add_argument("--session", action="store_true", help="run単位ではなくsession（long-run全体）のactive budget gateを再開する")
     p_continue.set_defaults(func=cmd_continue)
+
+    p_task = sub.add_parser(
+        "task",
+        help="Conversational Task Intake（v0.1）: 会話 -> Task Proposal -> Approval -> Frozen Spec -> Request Packet",
+    )
+    task_sub = p_task.add_subparsers(dest="task_cmd", required=True)
+
+    def add_task_fields(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--file", default=None, help="fieldをJSON objectとして記載したファイル（個別flagより優先）")
+        p.add_argument("--title", default=None)
+        p.add_argument("--goal", default=None)
+        p.add_argument("--requirement", action="append", default=None, help="複数指定可。指定時は既存requirementsを置き換える")
+        p.add_argument("--do-not-change", action="append", default=None, help="複数指定可。指定時は既存do_not_changeを置き換える")
+        p.add_argument("--acceptance", action="append", default=None, help="複数指定可。指定時は既存acceptanceを置き換える")
+        p.add_argument("--risk-hint", choices=list(task_intake.VALID_RISK_HINTS), default=None)
+        p.add_argument("--open-question", action="append", default=None, help="複数指定可。指定時は既存open_questionsを置き換える")
+        p.add_argument("--notes", default=None)
+
+    p_task_create = task_sub.add_parser("create", help="新しいTask Proposalを作成する（goal未指定ならDISCUSSING状態）")
+    add_task_fields(p_task_create)
+    p_task_create.set_defaults(func=cmd_task)
+
+    p_task_show = task_sub.add_parser("show", help="Task Proposalを表示する（省略時は現在のtask）")
+    p_task_show.add_argument("task_id", nargs="?", default=None)
+    p_task_show.add_argument("--json", action="store_true")
+    p_task_show.set_defaults(func=cmd_task)
+
+    p_task_list = task_sub.add_parser("list", help="全taskを一覧表示する")
+    p_task_list.set_defaults(func=cmd_task)
+
+    p_task_revise = task_sub.add_parser("revise", help="Task Proposalを更新する（version増加、変更履歴を記録）")
+    p_task_revise.add_argument("task_id", nargs="?", default=None)
+    add_task_fields(p_task_revise)
+    p_task_revise.set_defaults(func=cmd_task)
+
+    p_task_reject = task_sub.add_parser("reject", help="PROPOSED状態のtaskへ修正を要求する（NEEDS_REVISIONへ）")
+    p_task_reject.add_argument("task_id", nargs="?", default=None)
+    p_task_reject.add_argument("--reason", default=None)
+    p_task_reject.set_defaults(func=cmd_task)
+
+    p_task_approve = task_sub.add_parser(
+        "approve",
+        help="PROPOSED状態のtaskを承認してExecution Specをfreezeする（open_questions未解決なら拒否。AI実行は開始しない）",
+    )
+    p_task_approve.add_argument("task_id", nargs="?", default=None)
+    p_task_approve.set_defaults(func=cmd_task)
+
+    p_task_history = task_sub.add_parser("history", help="taskのrevision/approval履歴を表示する")
+    p_task_history.add_argument("task_id", nargs="?", default=None)
+    p_task_history.set_defaults(func=cmd_task)
+
+    p_task_to_packet = task_sub.add_parser(
+        "to-packet",
+        help="APPROVED済みtaskのFrozen SpecをRequest Packet形式へ変換する（`agent-flow new --file`へ渡せる）",
+    )
+    p_task_to_packet.add_argument("task_id", nargs="?", default=None)
+    p_task_to_packet.add_argument("--out", default=None, help="出力先ファイル（省略時は標準出力）")
+    p_task_to_packet.set_defaults(func=cmd_task)
 
     p_resource = sub.add_parser(
         "resource",

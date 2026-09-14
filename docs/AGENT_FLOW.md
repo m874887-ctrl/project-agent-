@@ -2850,6 +2850,136 @@ UNAVAILABLEは既存分岐がすでに担当しているため変更なし。UNK
 - `health`省略時はv1.2と同一挙動
 - HIGH/LOWのrouting不変、`select_executor`がhealthに影響されないこと
 
+## v0.1 Conversational Task Intake（2026-09-14）
+
+既存Request Packetの**上**に、会話からの入力を整理するための一段を追加する。
+Request Packet自体は実行系へ渡す内部IRとして今後もそのまま維持する。
+
+```
+human conversation
+  -> Task Proposal (DISCUSSING/PROPOSED/NEEDS_REVISION)
+  -> APPROVED
+  -> Frozen Execution Spec（不変スナップショット）
+  -> Request Packet（packet.RequestPacket、既存・無変更）
+  -> 既存agent-flow（cmd_new / runstore / RunTimeState、無変更）
+```
+
+ChatGPT/Claude APIの統合は今回一切行わない。将来そこを接続できる
+内部モデルとCLIを作ることが目的（詳細は最終報告の末尾を参照）。
+
+### state（既存run state machineとは別物、意図的に最小）
+
+`DISCUSSING` → `PROPOSED` → `NEEDS_REVISION` → `APPROVED` の4つのみ。
+`RUNNING`以降は既存の`run_time.RunTimeState`が担当しており、
+[task_intake.py](tools/agent_flow/task_intake.py)は一切それを再実装しない。
+
+- goal未設定で作成 → `DISCUSSING`
+- goal設定済みで作成、またはrevise後にgoalが埋まる → `PROPOSED`
+- reviewerが`reject`（PROPOSEDのみ可） → `NEEDS_REVISION`
+- APPROVED済みへ`revise` → `NEEDS_REVISION`（サイレント上書き禁止）
+- `approve`（PROPOSEDのみ可、open_questions空必須） → `APPROVED`
+
+### Task Proposal data model
+
+`title / goal / requirements / do_not_change / acceptance / risk_hint /
+open_questions / notes` を保持。前半5つ（title/goal/requirements/
+do_not_change/notes）は既存`packet.RequestPacket`と同名・同義で、
+二重schemaにならないよう意図的に揃えている。acceptance/risk_hint/
+open_questionsはTask Intakeが新たに追加する概念。
+
+### CLI
+
+```bash
+agent-flow task create --title "..." --goal "..." --requirement "..." --acceptance "..." --risk-hint medium
+agent-flow task show [task_id] [--json]
+agent-flow task list
+agent-flow task revise [task_id] --goal "..." --open-question "..."
+agent-flow task reject [task_id] --reason "..."
+agent-flow task approve [task_id]
+agent-flow task history [task_id]
+agent-flow task to-packet [task_id] --out <path>
+```
+
+`--file <JSON>`でも同じfieldを渡せる（`--open-question ""`のような
+append flagでは空文字列が1件追加されるだけで消去にならない点に注意 --
+listを完全に空にしたい場合は`--file`でJSONの`"open_questions": []`を
+渡すのが確実）。`task_id`は全コマンドで省略可能（省略時は
+`.current_task`ポインタが指す最新task、既存`--run`省略時の挙動と同じ
+慣習）。
+
+### Revision history
+
+`revise`のたびにversionを1増やし、`history.json`へ
+`{at, version, from_state, to_state, action, changed_fields}`を
+追記する（巨大なdiff engineは実装していない -- 変更されたfield名の
+listのみ）。
+
+### Approval / Freeze
+
+`approve`が成功した瞬間、その時点の内容を`FrozenExecutionSpec`として
+`frozen_spec_v{version}.json`へ書き出す。version番号は単調増加で
+再利用されないため、freezeの不変性は「書き換えない」という規約では
+なく構造的に保証される -- 一度書かれたversion Nのfrozen specを
+後から別内容で上書きする経路がそもそも存在しない。`content_hash`は
+title/goal/requirements/do_not_change/acceptance/risk_hint/notesの
+canonical JSONに対するsha256。
+
+### 承認後の変更
+
+APPROVED済みproposalへ`revise`すると、versionを増やしつつ状態を
+`NEEDS_REVISION`へ戻す（黙って上書きしない）。既に書かれた
+`frozen_spec_v{旧version}.json`はそのまま残り、再度`approve`すると
+新versionの内容で新しい`frozen_spec_v{新version}.json`が作られる。
+
+### HUMAN_REQUIREDとの関係
+
+`open_questions`が1件でも残っている状態での`approve`は常に拒否する
+（`TaskIntakeError`、bypass flagなし）。これは既存の
+`preflight.py`のR01（`design_status`が`confirmed`でなければMEDIUM
+signal）や`escalation.py`の`is_excluded`と同じ「未解決の曖昧さを
+理由なく進めない」原則を、承認前のTask Intake層でも適用したもの。
+既存のHUMAN_REQUIRED安全性を弱める変更は行っていない。
+
+### Request Packet変換
+
+`task_intake.to_request_packet(spec)`が`packet.RequestPacket`を
+直接構築する（テキストを介さない直接mapping）。
+`task_intake.render_request_packet_text(spec)`は
+`--- AGENT-FLOW REQUEST ---`ブロックを実際にレンダリングし、
+`packet.parse_request_packet()`でパースし直せることをテストで確認
+済み。`design_status`は常に`confirmed`（承認そのものが設計確定行為
+であるため）。acceptance/risk_hintはRequestPacketにネイティブな
+フィールドがないため、notesブロック内に人間可読な形で埋め込む
+（`packet.py`の`extra_fields`は空のまま保たれ、何も誤って
+トップレベルfieldとして誤パースされないことを確認済み）。
+
+Integration seam: `agent-flow task to-packet <id> --out /tmp/x.md`
+でファイルへ書き出し、`agent-flow new --file /tmp/x.md`で既存の
+Request Packet経路へそのまま渡せることを実機で確認した
+（既存`cmd_new`は無変更）。approve自体はAI実行もrunの作成も一切
+トリガーしない -- 実行開始は常に別の明示的操作のまま。
+
+### Persistence
+
+`docs/agent_tasks/<task_id>/`配下に`proposal.json`（現在の状態）・
+`history.json`（revision履歴）・`frozen_spec_v{N}.json`（承認毎の
+不変スナップショット）を保存。新しいDBは作っておらず、既存
+`docs/agent_runs/`と同じ「repo-localな平ファイル」という設計思想を
+踏襲している。`.current_task`ポインタも既存`.current_run`と同型。
+
+### テスト
+
+30テスト追加（計661、全PASS）。AI呼び出しはゼロ。
+
+- proposal create（goalあり/なし）・show・revise・version増加
+- 承認・frozen hashの決定性
+- 承認後の別taskの再編集がfrozen specへ影響しないこと
+- APPROVED済みへのrevise → NEEDS_REVISION（サイレント上書きなし）
+- open_questions未解決時のapprove拒否（bypassなし）
+- Request Packet変換（直接object + レンダリングテキストの実パーサ経由round-trip）
+- persistence/reload（複数revision後の再読み込み、list_tasks）
+- 不正な状態遷移拒否（DISCUSSING/NEEDS_REVISION/APPROVED-again からのapprove、非PROPOSEDからのreject）
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび
