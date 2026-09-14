@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unittest.mock as mock  # noqa: F401 -- used via unittest.mock.patch.object below
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -126,14 +127,29 @@ class WaitNotWorthItTests(unittest.TestCase):
 class UnknownIsNeverZeroTests(unittest.TestCase):
     """Scenario F."""
 
-    def test_f1_unknown_capacity_is_usable_not_insufficient(self):
+    def test_f1_unknown_capacity_tries_but_is_recorded_as_unknown_not_known_good(self):
+        # First Live Run Hardening: UNKNOWN still proceeds to RUNNING (it
+        # is not treated as insufficient/0), but the recorded basis must
+        # be UNKNOWN_PROBE, never KNOWN_USABLE -- "we don't know" and "we
+        # confirmed it's fine" must never be recorded identically.
         cfg = config_mod.DEFAULT_CONFIG  # both providers "unknown" by default
         d = unattended.decide_capacity_state(
             cfg, now=NOW, max_capacity_wait_minutes=6 * 60, absence_window_minutes=10 * 60,
             max_active_work_minutes=5 * 60, finalization_reserve_minutes=30,
         )
         self.assertEqual(d.state, run_time.RUNNING)
-        self.assertIn("利用可能", d.reason)
+        self.assertEqual(d.basis, unattended.UNKNOWN_PROBE)
+        self.assertNotEqual(d.basis, unattended.KNOWN_USABLE)
+        self.assertIn("情報不足", d.reason)
+
+    def test_f1b_known_usable_capacity_is_recorded_distinctly_from_unknown(self):
+        cfg = _cfg(claude={"remaining_capacity_hint": "high"})
+        d = unattended.decide_capacity_state(
+            cfg, now=NOW, max_capacity_wait_minutes=6 * 60, absence_window_minutes=10 * 60,
+            max_active_work_minutes=5 * 60, finalization_reserve_minutes=30,
+        )
+        self.assertEqual(d.state, run_time.RUNNING)
+        self.assertEqual(d.basis, unattended.KNOWN_USABLE)
 
     def test_f2_unparseable_reset_at_is_not_treated_as_imminent(self):
         cfg = _cfg(claude={"remaining_capacity_hint": "low"},
@@ -351,6 +367,169 @@ class BuildPreviewTests(unittest.TestCase):
         preview = unattended.build_preview(cfg, params, now=NOW)
         self.assertEqual(preview["decision"]["state"], run_time.WAITING_FOR_CAPACITY)
         self.assertEqual(preview["work_start_estimate"], "2026-09-15T04:00:00+0900")
+
+
+class ComputeSleepSecondsTests(unittest.TestCase):
+    """No busy polling: sleep is derived from real deadlines, clamped to
+    [MIN_SLEEP_SECONDS, MAX_SLEEP_SECONDS]."""
+
+    def test_sleeps_until_wait_until_when_soonest(self):
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            NOW, wait_until="2026-09-15T01:02:00+0900",  # 2 minutes away
+            hard_deadline_at="2026-09-15T11:00:00+0900",
+        )
+        seconds = unattended.compute_sleep_seconds(rt, now=NOW)
+        self.assertAlmostEqual(seconds, 120.0, delta=1.0)
+
+    def test_clamped_to_max_when_far_away(self):
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            NOW, wait_until="2026-09-16T01:00:00+0900",  # 24h away
+            hard_deadline_at="2026-09-20T01:00:00+0900",
+        )
+        seconds = unattended.compute_sleep_seconds(rt, now=NOW)
+        self.assertEqual(seconds, unattended.MAX_SLEEP_SECONDS)
+
+    def test_clamped_to_min_when_imminent(self):
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            NOW, wait_until="2026-09-15T01:00:01+0900",  # 1 second away
+            hard_deadline_at="2026-09-15T11:00:00+0900",
+        )
+        seconds = unattended.compute_sleep_seconds(rt, now=NOW)
+        self.assertEqual(seconds, unattended.MIN_SLEEP_SECONDS)
+
+    def test_never_exceeds_max_even_with_no_deadlines(self):
+        rt = run_time.RunTimeState.start_waiting_for_capacity(NOW, wait_until=None)
+        seconds = unattended.compute_sleep_seconds(rt, now=NOW)
+        self.assertEqual(seconds, unattended.MAX_SLEEP_SECONDS)
+
+
+class SuperviseStepTests(unittest.TestCase):
+    """Pure decision-core tests for the foreground supervisor -- no
+    sleep, no signal, no task execution anywhere in this class."""
+
+    def test_waiting_not_yet_expired_sleeps(self):
+        cfg = _cfg(claude={"remaining_capacity_hint": "low"},
+                   codex={"remaining_capacity_hint": "low", "reset_at": "2026-09-15T04:00:00+0900"})
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            NOW, wait_until="2026-09-15T04:00:00+0900", hard_deadline_at="2026-09-15T11:00:00+0900",
+        )
+        result = unattended.supervise_step(rt, cfg, now=NOW)
+        self.assertEqual(result.action, unattended.ACTION_SLEEP)
+        self.assertIsNotNone(result.sleep_seconds)
+        self.assertEqual(result.rt.state, run_time.WAITING_FOR_CAPACITY)  # unchanged
+
+    def test_waiting_expired_continues_to_running(self):
+        cfg = _cfg(claude={"remaining_capacity_hint": "low"},
+                   codex={"remaining_capacity_hint": "low", "reset_at": "2026-09-15T01:00:00+0900"})
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            "2026-09-15T00:00:00+0900", wait_until="2026-09-15T01:00:00+0900",
+            hard_deadline_at="2026-09-15T11:00:00+0900",
+        )
+        result = unattended.supervise_step(rt, cfg, now="2026-09-15T01:00:00+0900")
+        self.assertEqual(result.action, unattended.ACTION_CONTINUE)
+        self.assertEqual(result.rt.state, run_time.RUNNING)
+
+    def test_running_requests_task_execution(self):
+        rt = run_time.RunTimeState.start(NOW, hard_deadline_at="2026-09-15T11:00:00+0900")
+        result = unattended.supervise_step(rt, config_mod.DEFAULT_CONFIG, now=NOW)
+        self.assertEqual(result.action, unattended.ACTION_RUN_TASK)
+        self.assertEqual(result.rt.state, run_time.RUNNING)  # not mutated by this action
+
+    def test_running_past_hard_deadline_stops_without_running_task(self):
+        rt = run_time.RunTimeState.start("2026-09-15T00:00:00+0900", hard_deadline_at="2026-09-15T01:00:00+0900")
+        result = unattended.supervise_step(rt, config_mod.DEFAULT_CONFIG, now="2026-09-15T02:00:00+0900")
+        self.assertEqual(result.action, unattended.ACTION_STOP)
+        self.assertEqual(result.rt.state, run_time.FINALIZING)
+
+    def test_waiting_past_hard_deadline_stops_without_ever_running(self):
+        cfg = _cfg(claude={"remaining_capacity_hint": "low"}, codex={"remaining_capacity_hint": "low"})
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            "2026-09-15T00:00:00+0900", wait_until="2026-09-15T09:00:00+0900",
+            hard_deadline_at="2026-09-15T01:00:00+0900",
+        )
+        result = unattended.supervise_step(rt, cfg, now="2026-09-15T02:00:00+0900")
+        self.assertEqual(result.action, unattended.ACTION_STOP)
+        self.assertEqual(result.rt.state, run_time.FINALIZING)
+
+    def test_finalizing_stops(self):
+        rt = run_time.RunTimeState.start(NOW)
+        rt.finalize(NOW)
+        result = unattended.supervise_step(rt, config_mod.DEFAULT_CONFIG, now=NOW)
+        self.assertEqual(result.action, unattended.ACTION_STOP)
+
+    def test_step_never_calls_any_ai_or_sleeps(self):
+        # Static assertion that this module has no AI-adapter import and
+        # no time.sleep anywhere -- supervise_step must stay a pure
+        # decision function; sleeping/calling AI belongs only to
+        # cli.cmd_unattended_supervise.
+        import inspect
+        src = inspect.getsource(unattended)
+        self.assertNotIn("claude_adapter", src)
+        self.assertNotIn("codex_adapter", src)
+        self.assertNotIn("time.sleep", src)
+
+
+class SleepInterruptibleTests(unittest.TestCase):
+    """cli._sleep_interruptible: chunked sleep responsive to a stop flag."""
+
+    def test_stops_early_when_flag_already_set(self):
+        import time as time_mod
+        flag = {"stop": True}
+        start = time_mod.monotonic()
+        cli._sleep_interruptible(30.0, flag, chunk_seconds=0.05)
+        elapsed = time_mod.monotonic() - start
+        self.assertLess(elapsed, 1.0)  # returns almost immediately, not after 30s
+
+    def test_sleeps_full_duration_when_never_stopped(self):
+        import time as time_mod
+        flag = {"stop": False}
+        start = time_mod.monotonic()
+        cli._sleep_interruptible(0.2, flag, chunk_seconds=0.05)
+        elapsed = time_mod.monotonic() - start
+        self.assertGreaterEqual(elapsed, 0.15)
+
+
+class SupervisorTaskDedupTests(unittest.TestCase):
+    """Scenario: same task/run is never generated twice -- verified at
+    the runstore persistence layer cmd_unattended_supervise relies on
+    (the actual CLI function does real subprocess/AI work and real
+    sleeping, so it is exercised via the live short-duration simulation
+    documented in the final report rather than mocked line-by-line
+    here; this class locks down the on-disk contract that dedup
+    depends on)."""
+
+    def setUp(self):
+        self.repo = make_fixture_repo()
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def test_unattended_task_marker_round_trips(self):
+        self.assertIsNone(runstore.load_unattended_task(self.repo))
+        runstore.save_unattended_task(self.repo, {
+            "task_attempted": True, "run_id": "2026-01-01_000000_x", "exit_code": 0,
+        })
+        reloaded = runstore.load_unattended_task(self.repo)
+        self.assertTrue(reloaded["task_attempted"])
+        self.assertEqual(reloaded["run_id"], "2026-01-01_000000_x")
+
+    def test_cli_refuses_when_task_already_attempted(self):
+        config = config_mod.load_config(self.repo)
+        with open(os.path.join(self.repo, "README.md"), "w", encoding="utf-8") as f:
+            f.write("x\n")
+        runstore.save_unattended_task(self.repo, {
+            "task_attempted": True, "run_id": "2026-01-01_000000_already-done", "exit_code": 0,
+        })
+        import argparse
+        args = argparse.Namespace(
+            request="do something", file=None, absence_window="10h", max_active_work="5h",
+            finalization_reserve=None, max_capacity_wait=None, force=False,
+        )
+        with unittest.mock.patch.object(cli, "find_repo_root", return_value=self.repo):
+            rc = cli.cmd_unattended_supervise(args)
+        self.assertEqual(rc, 0)
+        # No new run was created as a side effect of the refused call.
+        self.assertEqual(runstore.list_runs(self.repo), [])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import time
 from datetime import datetime
@@ -3883,15 +3884,183 @@ def cmd_unattended_status(args: argparse.Namespace) -> int:
         _print(f"現在capacity再評価: {'利用可能あり（次回コマンド実行時にRUNNINGへ移行）' if usable_now else '未回復'}")
     if rt.state == run_time.PAUSED:
         _print(f"一時停止理由   : {rt.pause_reason}")
+    task = runstore.load_unattended_task(repo_root)
+    if task:
+        attempted = task.get("task_attempted")
+        detail = f" (run_id={task.get('run_id')}, exit_code={task.get('exit_code')})" if attempted else ""
+        _print(f"supervisor task: {'着手済み' if attempted else '未着手'}{detail}")
     return 0
+
+
+def _sleep_interruptible(seconds: float, stop_flag: dict, *, chunk_seconds: float = 2.0) -> None:
+    """time.sleep() broken into small chunks so a signal-set stop_flag is
+    noticed within ~chunk_seconds, not only after the full duration --
+    the "no busy polling" rule (unattended.MIN_SLEEP_SECONDS keeps the
+    caller from ever computing a near-zero sleep target in the first
+    place) is about how often the CAPACITY/deadline is re-evaluated,
+    which is unrelated to this -- this just keeps Ctrl+C/SIGTERM
+    responsive during a single long sleep call."""
+    remaining = seconds
+    while remaining > 0 and not stop_flag.get("stop"):
+        step = min(chunk_seconds, remaining)
+        time.sleep(step)
+        remaining -= step
+
+
+def cmd_unattended_supervise(args: argparse.Namespace) -> int:
+    """First Live Run Hardening: a single foreground process that owns
+    WAITING_FOR_CAPACITY -> RUNNING -> (the one configured task, exactly
+    once) -> FINALIZING -> SAFE_STOP end to end, with no external cron/
+    daemon/human re-invocation required. Every transition still goes
+    through the exact same unattended.py rule-based decisions and
+    run_time.RunTimeState methods `agent-flow unattended start` and
+    `cli._check_session_gate` already use -- this function only adds
+    the loop, the sleep, and the exactly-once task-execution guard
+    around them; see unattended.supervise_step's docstring for the pure
+    decision core this drives."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+
+    if not args.request and not args.file:
+        _print("--request または --file でtaskを指定してください（unattended supervisorは1 session = 1 taskです）。")
+        return 1
+    try:
+        params = _unattended_params_from_args(args)
+    except ValueError as exc:
+        _print(str(exc))
+        return 1
+
+    existing_task = runstore.load_unattended_task(repo_root)
+    if existing_task and existing_task.get("task_attempted") and not getattr(args, "force", False):
+        _print("このsessionは既にtaskへ着手済みです。重複実行を防ぐため再実行しません。")
+        _print(f"  対象run_id : {existing_task.get('run_id') or '(作成されず)'}")
+        _print(f"  結果exit_code: {existing_task.get('exit_code')}")
+        _print("状況確認: `agent-flow status` / `agent-flow report --run <id>`")
+        _print("別のtaskとして再度実行したい場合は --force を指定してください（新しいsessionとして開始します）。")
+        return 0
+
+    existing_session = runstore.load_session_time_control(repo_root)
+    if existing_session and existing_session.get("state") in (
+        run_time.RUNNING, run_time.WAITING_FOR_CAPACITY, run_time.PAUSED, run_time.FINALIZING,
+    ) and not getattr(args, "force", False):
+        _print(f"既存のsessionが{human_labels.label_run_state(existing_session.get('state'))}状態です。"
+               f"上書きするには --force を指定してください。")
+        _print("状況確認: `agent-flow unattended status`")
+        return 1
+
+    now_str = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    preview = unattended.build_preview(config, params, now=now_str)
+    decision_state = preview["decision"]["state"]
+    if decision_state == run_time.WAITING_FOR_CAPACITY:
+        rt = run_time.RunTimeState.start_waiting_for_capacity(
+            now_str, wait_until=preview["decision"]["wait_until"],
+            active_budget_minutes=params.max_active_work_minutes,
+            hard_deadline_at=preview["hard_deadline_at"],
+            finalization_reserve_minutes=params.finalization_reserve_minutes,
+        )
+    else:
+        rt = run_time.RunTimeState.start(
+            now_str, active_budget_minutes=params.max_active_work_minutes,
+            hard_deadline_at=preview["hard_deadline_at"],
+            finalization_reserve_minutes=params.finalization_reserve_minutes,
+        )
+    runstore.save_session_time_control(repo_root, rt.to_dict())
+    runstore.save_unattended_task(repo_root, {
+        "task_attempted": False, "run_id": None, "exit_code": None,
+        "request_preview": (args.request or f"--file {args.file}" or "")[:80],
+        "started_at": now_str, "completed_at": None,
+    })
+
+    _print("Unattended supervisorを開始しました（foreground process。Ctrl+Cで安全に停止できます）。")
+    _print_unattended_preview(preview)
+    _print("")
+
+    stop_flag = {"stop": False}
+
+    def _handle_signal(signum, frame):  # noqa: ANN001 -- stdlib signal handler signature
+        stop_flag["stop"] = True
+
+    installed_handlers = {}
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            installed_handlers[sig] = signal.signal(sig, _handle_signal)
+        except (ValueError, OSError):
+            pass  # not the main thread, or unsupported on this platform -- best-effort only
+
+    exit_code = 0
+    try:
+        while True:
+            if stop_flag["stop"]:
+                _print("signalを受信しました。現在のsession状態を保持したまま安全に停止します。")
+                exit_code = 130
+                break
+
+            raw = runstore.load_session_time_control(repo_root)
+            if raw is None:
+                _print("session情報が見つかりません（想定外）。停止します。")
+                exit_code = 1
+                break
+            step_rt = run_time.RunTimeState.from_dict(raw)
+            result = unattended.supervise_step(step_rt, config)
+            runstore.save_session_time_control(repo_root, result.rt.to_dict())
+            _print(result.message)
+
+            if result.action == unattended.ACTION_CONTINUE:
+                continue
+            if result.action == unattended.ACTION_SLEEP:
+                _print(f"次回再評価まで約{int(result.sleep_seconds)}秒sleepします（busy pollingしません）。")
+                _sleep_interruptible(result.sleep_seconds, stop_flag)
+                continue
+            if result.action == unattended.ACTION_RUN_TASK:
+                before_run_id = runstore.get_current(repo_root)
+                pilot_args = argparse.Namespace(request=args.request, file=args.file, dry_run=False)
+                task_exit_code = cmd_pilot_run(pilot_args)
+                after_run_id = runstore.get_current(repo_root)
+                created_run_id = after_run_id if after_run_id != before_run_id else None
+                runstore.save_unattended_task(repo_root, {
+                    "task_attempted": True, "run_id": created_run_id, "exit_code": task_exit_code,
+                    "request_preview": (args.request or f"--file {args.file}" or "")[:80],
+                    "started_at": now_str, "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                })
+                _print(f"taskの実行が完了しました（exit_code={task_exit_code}, "
+                       f"run_id={created_run_id or '(作成されず)'}）。")
+                _print("1 session = 1 taskのため、これ以上のtaskは開始しません。終了処理へ移行します。")
+                raw2 = runstore.load_session_time_control(repo_root)
+                rt2 = run_time.RunTimeState.from_dict(raw2)
+                if rt2.state not in (run_time.FINALIZING, run_time.DONE, run_time.FAILED):
+                    rt2.finalize()
+                    runstore.save_session_time_control(repo_root, rt2.to_dict())
+                exit_code = 0
+                break
+            # ACTION_STOP
+            break
+    finally:
+        for sig, handler in installed_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+    final_raw = runstore.load_session_time_control(repo_root)
+    final_rt = run_time.RunTimeState.from_dict(final_raw) if final_raw else None
+    _print("")
+    if final_rt is not None:
+        _print(f"SAFE STOP: 最終状態 = {human_labels.label_run_state(final_rt.state)}")
+    return exit_code
 
 
 def cmd_unattended(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "unattended_cmd", None)
-    dispatch = {"start": cmd_unattended_start, "status": cmd_unattended_status, "preview": cmd_unattended_preview}
+    dispatch = {
+        "start": cmd_unattended_start, "status": cmd_unattended_status, "preview": cmd_unattended_preview,
+        "supervise": cmd_unattended_supervise,
+    }
     handler = dispatch.get(subcmd)
     if handler is None:
-        _print("サブコマンドを指定してください: start, status, preview")
+        _print("サブコマンドを指定してください: start, status, preview, supervise")
         return 1
     return handler(args)
 
@@ -4612,6 +4781,17 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="現在のunattended session状態を表示する（read-only）",
     )
     p_unattended_status.set_defaults(func=cmd_unattended)
+
+    p_unattended_supervise = unattended_sub.add_parser(
+        "supervise",
+        help="foreground supervisor: 1回の起動でWAITING_FOR_CAPACITY→RUNNING→FINALIZING→SAFE_STOPまで管理する"
+             "（cron/daemon不要。Ctrl+Cで安全に停止可能。1 session = 1 task）",
+    )
+    add_unattended_params(p_unattended_supervise)
+    p_unattended_supervise.add_argument("request", nargs="?", default=None, help="実行するtask（省略時は--file必須）")
+    p_unattended_supervise.add_argument("--file", default=None, help="taskをRequest Packetファイルから読み込む")
+    p_unattended_supervise.add_argument("--force", action="store_true", help="既存の未完了session/着手済みtaskを上書きする")
+    p_unattended_supervise.set_defaults(func=cmd_unattended)
 
     p_resource = sub.add_parser(
         "resource",

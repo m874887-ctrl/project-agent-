@@ -93,6 +93,36 @@ def save_session_time_control(repo_root: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
+# v0.1 First Live Run Hardening: the foreground unattended supervisor's own
+# "has the one configured task already been attempted" marker -- a small
+# sibling file to SESSION_TIME_CONTROL_FILENAME, same atomic-write pattern,
+# deliberately NOT folded into run_time.RunTimeState (that dataclass stays
+# a pure time/state machine with no notion of "which task", matching the
+# same separation of concerns config.py/resource_rebalance.py already keep).
+UNATTENDED_TASK_FILENAME = ".unattended_task.json"
+
+
+def unattended_task_path(repo_root: str) -> str:
+    return os.path.join(runs_root(repo_root), UNATTENDED_TASK_FILENAME)
+
+
+def load_unattended_task(repo_root: str) -> Optional[dict]:
+    path = unattended_task_path(repo_root)
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_unattended_task(repo_root: str, data: dict) -> None:
+    os.makedirs(runs_root(repo_root), exist_ok=True)
+    path = unattended_task_path(repo_root)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
 def resolve_run(repo_root: str, run_id: Optional[str]) -> str:
     """Resolve an explicit --run value, or fall back to the current pointer."""
     if run_id:

@@ -107,11 +107,24 @@ def _parse_now(now: Optional[str]) -> datetime:
     return datetime.strptime(now, ISO_FMT)
 
 
+KNOWN_USABLE = "known_usable"
+KNOWN_LOW = "known_low"
+UNKNOWN_PROBE = "unknown"
+
+
 @dataclass(frozen=True)
 class CapacityDecision:
     state: str  # run_time.RUNNING | run_time.WAITING_FOR_CAPACITY
     wait_until: Optional[str]
     reason: str
+    # KNOWN_USABLE / UNKNOWN_PROBE / KNOWN_LOW -- WHY state==RUNNING was
+    # chosen (meaningless when state==WAITING_FOR_CAPACITY, always
+    # KNOWN_LOW there since neither provider was usable). Kept distinct
+    # from `reason` (prose) so a test/caller can assert on this without
+    # string-matching Japanese text -- see classify_provider()'s
+    # docstring for why UNKNOWN_PROBE must never collapse into
+    # KNOWN_USABLE here.
+    basis: str = KNOWN_LOW
     # Both providers' reset_pressure, for visibility (status/preview) --
     # never used to justify anything beyond what `reason` already says.
     pressures: dict = field(default_factory=dict)
@@ -119,14 +132,34 @@ class CapacityDecision:
     def to_dict(self) -> dict:
         return {
             "state": self.state, "wait_until": self.wait_until, "reason": self.reason,
-            "pressures": {k: v.to_dict() for k, v in self.pressures.items()},
+            "basis": self.basis, "pressures": {k: v.to_dict() for k, v in self.pressures.items()},
         }
 
 
-def _is_usable(pressure, health) -> bool:
+def classify_provider(pressure, health) -> str:
+    """One of KNOWN_USABLE / KNOWN_LOW / UNKNOWN_PROBE -- the tri-state
+    distinction v0.1's original binary "usable or not" collapsed
+    (First Live Run Hardening, see module docstring). A provider with
+    capacity_hint "unknown" is never reported the same way as one
+    confirmed "medium"/"high": both may currently let a session
+    proceed to RUNNING, but the recorded *reason* for doing so must
+    say which happened -- "a provider is known to have room" is a
+    different, stronger claim than "nothing is known to be wrong, so
+    we are trying" (see UNKNOWN_PROBE's use in decide_capacity_state).
+    UNKNOWN is still never treated as failure/insufficient (capacity 0)
+    either -- it is its own third value, not silently coerced to
+    either KNOWN_USABLE or KNOWN_LOW."""
     if health is not None and health.blocks_opportunistic_routing:
-        return False
-    return pressure.capacity_hint != "low"
+        return KNOWN_LOW
+    if pressure.capacity_hint == "low":
+        return KNOWN_LOW
+    if pressure.capacity_hint in ("medium", "high"):
+        return KNOWN_USABLE
+    return UNKNOWN_PROBE
+
+
+def _is_usable(pressure, health) -> bool:
+    return classify_provider(pressure, health) != KNOWN_LOW
 
 
 def _hours_until_reset(config: dict, provider: str, *, now: Optional[str]) -> Optional[float]:
@@ -181,10 +214,23 @@ def decide_capacity_state(
     pressures = {"claude": claude_p, "codex": codex_p}
     healths = provider_health.health_map()
 
-    if _is_usable(claude_p, healths.get("claude")) or _is_usable(codex_p, healths.get("codex")):
+    claude_class = classify_provider(claude_p, healths.get("claude"))
+    codex_class = classify_provider(codex_p, healths.get("codex"))
+
+    if KNOWN_USABLE in (claude_class, codex_class):
+        usable_names = [p for p, c in (("claude", claude_class), ("codex", codex_class)) if c == KNOWN_USABLE]
         return CapacityDecision(
-            state=run_time.RUNNING, wait_until=None,
-            reason="少なくとも1つのproviderが現在利用可能（capacity_hintがlowではない）なため、すぐ開始します",
+            state=run_time.RUNNING, wait_until=None, basis=KNOWN_USABLE,
+            reason=f"少なくとも1つのprovider（{', '.join(usable_names)}）が既知のusable capacity"
+                   f"（capacity_hintがmedium/high）を持つため、開始します",
+            pressures=pressures,
+        )
+
+    if UNKNOWN_PROBE in (claude_class, codex_class):
+        return CapacityDecision(
+            state=run_time.RUNNING, wait_until=None, basis=UNKNOWN_PROBE,
+            reason="known usableなproviderはありませんが、capacity_hintがunknownのproviderがあり、"
+                   "情報不足のため試行します（0や十分とはみなしていません）",
             pressures=pressures,
         )
 
@@ -231,6 +277,101 @@ def decide_capacity_state(
         reason=f"両providerとも現在capacity不足ですが、約{soonest_hours:.1f}時間後にresetが見込まれ、"
                f"待った後も十分な作業時間が残るため、resetまで待機します",
         pressures=pressures,
+    )
+
+
+MIN_SLEEP_SECONDS = 5.0
+MAX_SLEEP_SECONDS = 600.0  # 10 minutes -- an upper bound on how stale the
+                            # supervisor's view of the world is allowed to
+                            # get, not a target interval; see
+                            # compute_sleep_seconds()'s docstring.
+
+
+def compute_sleep_seconds(rt: "run_time.RunTimeState", *, now: Optional[str] = None) -> float:
+    """First Live Run Hardening: how long the foreground supervisor
+    should sleep before its next re-check while WAITING_FOR_CAPACITY --
+    never busy-polling. Derived from real deadlines (wait_until,
+    hard_deadline_at), not a fixed short interval: sleeps until
+    whichever is soonest, clamped to [MIN_SLEEP_SECONDS,
+    MAX_SLEEP_SECONDS] so a single sleep call is never longer than 10
+    minutes (keeping the process responsive to a signal, and to a
+    provider recovering earlier than wait_until predicted -- see
+    unattended.capacity_now_usable, re-checked by the caller on every
+    wake) and never shorter than 5 seconds (no tight loop even if a
+    deadline is only moments away)."""
+    now_dt = _parse_now(now)
+    candidates = []
+    if rt.wait_until:
+        try:
+            candidates.append((datetime.strptime(rt.wait_until, ISO_FMT) - now_dt).total_seconds())
+        except (ValueError, TypeError):
+            pass
+    if rt.hard_deadline_at:
+        try:
+            candidates.append((datetime.strptime(rt.hard_deadline_at, ISO_FMT) - now_dt).total_seconds())
+        except (ValueError, TypeError):
+            pass
+    if not candidates:
+        return MAX_SLEEP_SECONDS
+    soonest = min(c for c in candidates if c > 0) if any(c > 0 for c in candidates) else MIN_SLEEP_SECONDS
+    return max(MIN_SLEEP_SECONDS, min(soonest, MAX_SLEEP_SECONDS))
+
+
+# Foreground supervisor step outcomes (First Live Run Hardening, see
+# module docstring). Deliberately a *pure* function (supervise_step,
+# below) separate from any actual sleeping/signal-handling/task
+# execution -- those side effects live only in cli.cmd_unattended_supervise,
+# so the decision logic itself stays exactly as fake-clock-testable as
+# everything else in this module, with no wall-clock sleep required to
+# test it.
+ACTION_CONTINUE = "continue"  # state changed; loop again immediately, no sleep
+ACTION_SLEEP = "sleep"        # still WAITING_FOR_CAPACITY; sleep sleep_seconds, then re-check
+ACTION_RUN_TASK = "run_task"  # state is RUNNING; caller should execute the one configured task now
+ACTION_STOP = "stop"          # a terminal/no-further-action state (FINALIZING, or anything unexpected)
+
+
+@dataclass(frozen=True)
+class SuperviseStepResult:
+    action: str
+    rt: "run_time.RunTimeState"
+    message: str
+    sleep_seconds: Optional[float] = None
+
+
+def supervise_step(rt: "run_time.RunTimeState", config: dict, *, now: Optional[str] = None) -> SuperviseStepResult:
+    """One state-machine step for the foreground supervisor, given the
+    session's current RunTimeState. Mutates and returns the same `rt`
+    object in place (matching RunTimeState's own transition methods'
+    convention) -- the caller is responsible for persisting it via
+    runstore.save_session_time_control after every call, exactly like
+    cli._check_session_gate already does for the non-supervisor path.
+
+    This function never sleeps, never touches a signal, and never
+    executes any task -- see ACTION_* above for what it asks the caller
+    to do instead."""
+    if rt.state == run_time.WAITING_FOR_CAPACITY:
+        if rt.past_hard_deadline(now):
+            rt.finalize(now)
+            return SuperviseStepResult(
+                ACTION_STOP, rt, "hard deadlineに到達したため、容量回復待ちのままFINALIZINGへ移行しました。",
+            )
+        if rt.capacity_wait_expired(now) or capacity_now_usable(config, now=now):
+            rt.begin_active_work(now)
+            return SuperviseStepResult(ACTION_CONTINUE, rt, "容量回復待ちを終了し、RUNNINGへ移行しました。")
+        sleep_for = compute_sleep_seconds(rt, now=now)
+        return SuperviseStepResult(
+            ACTION_SLEEP, rt, f"容量回復待ち中です（待機予定: {rt.wait_until}）。",
+            sleep_seconds=sleep_for,
+        )
+
+    if rt.state == run_time.RUNNING:
+        if rt.past_hard_deadline(now):
+            rt.finalize(now)
+            return SuperviseStepResult(ACTION_STOP, rt, "hard deadlineに到達したため、FINALIZINGへ移行しました。")
+        return SuperviseStepResult(ACTION_RUN_TASK, rt, "RUNNINGです。設定されたtaskを1回だけ実行します。")
+
+    return SuperviseStepResult(
+        ACTION_STOP, rt, f"session状態は{rt.state}です。これ以上supervisorが行うことはありません。",
     )
 
 

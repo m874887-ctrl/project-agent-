@@ -3432,7 +3432,173 @@ WAITING_FOR_CAPACITY直行の両方）。すべてfake-clock、AI呼び出しな
 - WAITING_FOR_CAPACITYの再評価は「次にagent-flowコマンドが呼ばれた
   とき」にのみ発生する（真のリアルタイム監視ではない）。外部loopの
   呼び出し間隔が長すぎると、resetを検知してRUNNINGへ移るタイミングが
-  遅れる可能性がある。
+  遅れる可能性がある。**v0.1.1のforeground supervisorはこの制限を
+  解消した**（下記参照）。
+
+## v0.1.1 First Live Run Hardening（2026-09-15）
+
+初回10時間無人実走の前に、v0.1の残課題を解消する。
+
+### Foreground Supervisor（新規CLI: `agent-flow unattended supervise`）
+
+「寝る前に1回起動すれば、そのforeground process自身が待機・実行・
+finalization・safe stopまで管理する」という要求を満たす、新しい
+foreground supervisorコマンド。**daemon化はしていない**——1つの
+foreground processが、内部で
+
+```
+WAITING_FOR_CAPACITY → （sleep→再評価を繰り返す） → RUNNING
+  → 設定された1つのtaskを1回だけ実行 → FINALIZING → SAFE_STOP → 終了
+```
+
+を自分でループしながら管理する。実行方法：
+```bash
+agent-flow unattended supervise "<task>" \
+  --absence-window 10h --max-active-work 5h \
+  --finalization-reserve 30m --max-capacity-wait 3h
+```
+既存の`unattended start`/`preview`/`status`はそのまま維持。
+`supervise`は「実際に1つのforeground processが最後まで面倒を見る」
+新モードとして追加した。
+
+内部実装は、v0.1の`_check_session_gate`と全く同じ決定ロジックを
+[unattended.py](tools/agent_flow/unattended.py)の`supervise_step()`
+という**純粋関数**（AI呼び出し・sleep・signal処理を一切含まない）
+へ切り出し、それをcli.py側のloopが実際のsleep/signal/task実行で
+薄く包む構成にした。これにより判定ロジック自体はfake-clockで
+完全にテスト可能なまま、実際のforeground loop機構だけを分離して
+実機検証できる。
+
+### WAITING中のwake/recheck方式（busy polling禁止）
+
+`unattended.compute_sleep_seconds()`が、wait_until/hard_deadline_at
+までの実時間から次回sleep時間を算出する（`[5秒, 600秒]`にclamp）。
+固定の短い間隔でpollingすることはない。AI tokenはWAITING監視だけでは
+一切消費しない（`supervise_step()`はAI呼び出しを含まないことを
+テストでも静的に確認済み: モジュールソース中に`claude_adapter`/
+`codex_adapter`/`time.sleep`が存在しないことを確認するテストを追加）。
+
+### 同一task/run重複防止
+
+新規ファイル`.unattended_task.json`（`.session_time_control.json`と
+同じatomic write方式）に、「このsessionのtaskへ着手したか」
+「どのrun_idが作られたか」「exit_codeは何だったか」を記録する。
+supervisorは設定された1つのtaskを**1 session内で1回だけ**実行し、
+実行後は成功・失敗を問わず即座にFINALIZINGへ移行して終了する
+（既存architecture上、同一runを非対話的に安全に"resume"する明確な
+方法がないため、リトライは行わない——不明瞭な再実行方式を勝手に
+作らないという方針どおり）。supervisorが再度起動された場合
+（例えば誤って2回起動した場合）、`.unattended_task.json`の
+`task_attempted`が既にtrueなら**何も実行せず**結果を表示して終了する
+（`--force`で明示的に上書きしない限り）。実機E2Eで、同じcommandを
+再度実行しても新しいrun/taskが作られないことを確認済み。
+
+### UNKNOWN semanticsの修正
+
+v0.1の「lowでなければ即開始」という二値判定を、三値
+（`known_usable` / `known_low` / `unknown`）へ拡張した
+（`unattended.classify_provider()`）。UNKNOWNのproviderが存在する
+だけで開始する場合、判断理由（`CapacityDecision.basis`）は
+必ず`unknown`として記録され、`known_usable`と混同されない。
+実際に「capacity十分だから開始」ではなく「情報不足のため試行します
+（0や十分とはみなしていません）」という文言で人間向けにも明示する。
+UNKNOWNを0や「十分」に変換する既存禁止原則は維持。
+
+### In-flight provider callのdeadline保証範囲（調査結果）
+
+既存`logging_util.run_logged()`は`subprocess.run(..., timeout=...)`を
+直接使用しており、Pythonの標準ライブラリ仕様上、timeout到達時は
+子プロセスへ自動的にkillが送られ、`TimeoutExpired`として制御が
+戻る（**無期限にhangする経路はない**）。既定timeoutは
+`codex_adapter.invoke`が3600秒（60分）、`claude_adapter.invoke`が
+1800秒（30分）。
+
+**保証される範囲**: 1回のprovider呼び出しが無期限にぶら下がることは
+ない。最悪でも上記timeout秒数以内に強制終了され、`CommandResult.
+timed_out=True`として呼び出し元へ制御が戻る。
+
+**保証されない範囲**: finalization境界やhard deadlineの直前に開始
+されたcallは、その境界を最大で上記timeout秒数分オーバーランしうる
+（例: finalization reserve突入の1分前にCodex callが始まった場合、
+最悪60分オーバーランしうる）。呼び出し単位のtimeoutをhard
+deadlineまでの残り時間に応じて動的に縮小する仕組みは、今回は
+実装していない（"大規模な強制終了機構をいきなり作らない"という
+方針のため）。
+
+**初回実走での安全な上限設定**: 既存session gate
+（`_check_session_gate`/`_run_fast_path`）は、budget-minus-reserve
+到達後は新規taskを一切開始しないため、新規に長時間callが発生する
+窓は「finalization reserveへ入る直前」に限られる。今回のsupervisorは
+1 session = 1 taskであり、そのtask実行は`RUNNING`直後の1回のみ
+（新規taskの繰り返し開始が無いため、複数callが積み重なってhard
+deadlineを大きく超過するリスクはない）。**`--finalization-reserve`
+を、使用providerの既定timeout（Codexなら60分）より十分大きく
+設定することを強く推奨する**（例: `--finalization-reserve 90m`）。
+これにより、1回のtask実行がfinalization reserve中に食い込んでも、
+hard deadline到達前に安全側の余裕を確保できる。
+
+**BLOCKER判定**: 「10時間無人runで永続的にぶら下がる可能性」は
+確認されなかった（subprocess timeoutにより必ず制御が戻るため）。
+BLOCKERとしては報告しない。ただし上記の「境界を最大60分
+オーバーランしうる」制約は、finalization reserve設定で吸収する
+運用が前提となる。
+
+### Signal時の安全停止
+
+foreground supervisorはSIGINT/SIGTERMを捕捉し、現在のloop iteration
+の区切り（sleepの合間、または1回のtask実行完了直後）で安全に
+終了する。複雑なsignal frameworkは作らず、フラグを立てて次の
+チェックポイントで停止するだけの最小実装。sleep中は最大2秒間隔で
+flagを確認するため、シグナル受信からおよそ数秒以内に停止する。
+
+**task実行中（RUNNING、Codex呼び出し中）にsignalを受けた場合**:
+現在の実装は、そのcall自体を強制終了しない（進行中のsubprocessへは
+影響しない——`subprocess.run`はPython側のsignal到達で即座に中断
+される保証がなく、複雑な割り込み機構を今回は作っていないため）。
+ただしこれは1 session = 1 taskの設計上、そのcallはどのみち
+"最後で唯一の"callであるため、signal受信後もそのまま完了を待つのは
+安全側の挙動（signal到達直後にAI callを新規に開始することは絶対に
+ない）。
+
+**session破壊の防止**: `.session_time_control.json`/
+`.unattended_task.json`はいずれも既存の atomic write（一時ファイル
+への書き込み後`os.replace`）を使用しており、これはsignal handlerの
+実装とは独立してSIGKILL等の非捕捉シグナルでも保証される——
+プロセスが即座に終了しても、直前に正常完了した書き込みの内容が
+破損することはない。
+
+### テスト
+
+16テスト追加（計760、全PASS）: WAITINGから時間経過後の再評価
+（compute_sleep_seconds）・reset待ち後のRUNNING移行
+（supervise_step）・busy loopしないこと（sleep秒数のclamp確認、
+及びsupervise_step自体がAI呼び出し/sleepを一切含まないことの
+静的確認）・deadlineでの終了（RUNNING中/WAITING中の両方）・
+max active work超過時の非継続・同一task/run重複生成防止
+（`.unattended_task.json`の永続化と再起動時の拒否を実CLI経由で
+確認）・UNKNOWNがknown_usableとして記録されないこと・
+signal安全停止（`_sleep_interruptible`のchunk化sleep挙動）。
+
+### 短時間E2E simulation結果（実機、実Codex呼び出しを含む）
+
+disposable repoで、reset_atを実時刻の約18秒後に設定し、実際に
+`agent-flow unattended supervise`をforeground processとして起動：
+
+1. WAITING_FOR_CAPACITY開始（両provider capacity_hint=low）。
+2. busy pollingせず、5秒sleepしてから自動的に再評価。
+3. reset時刻経過を検知し、RUNNINGへ自動遷移。
+4. 実際に`codex exec -m gpt-5.6-sol -c model_reasoning_effort="low"`
+   を1回呼び出し（実測: 20.3秒で完了、exit_code=1——このfixture環境
+   固有の失敗で、supervisor自体の不具合ではない）。
+5. 失敗を検知し、**リトライせず**、`.unattended_task.json`へ
+   `task_attempted=true, exit_code=1`を記録。
+6. 即座にFINALIZINGへ移行し、SAFE STOPとして正常終了（exit=0）。
+7. 同じcommandを再実行 → 重複実行防止が働き、新しいrun/taskを
+   作成せず終了。
+
+これにより「外部cronや人間による再呼び出しなしで、1回のforeground
+起動からWAITING→RUNNING→FINALIZING→SAFE_STOPまで安全に到達できる」
+という今回の成功条件を実機で確認した（失敗系の安全停止も含む）。
 
 ## 既知の制限事項（release前に把握しておくべきこと）
 
