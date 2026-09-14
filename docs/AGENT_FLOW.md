@@ -3208,6 +3208,106 @@ approve可能 / frozen spec生成 / Request Packet変換 /
 round-tripでの意味内容不変 / persistence/reload / 既存Task Intake
 regression（`test_task_intake.py`が無修正でPASS）。
 
+## v0.1 Codex-only External Pilot（2026-09-15）
+
+### 目的
+
+agent-flowを知らない外部協力者（Codex CLIは普段使う、Claudeは使わなくて
+よい）が、agent-flowの計測・context削減機能を最小の負担で自分の開発へ
+導入できる構成。友人の実検証を待たず、「いつ渡しても5〜10分で開始
+できる状態」を今回の完了条件とした。
+
+### Pilotの仕組み（新しいrouting/state machineは作っていない）
+
+Pilotは既存の仕組みを組み合わせるだけの薄い層：
+
+- `config["pilot"]`（新規、既定は全てOFF）: `enabled` / `claude_disabled`
+  / `codex_model` / `codex_reasoning_effort`。[pilot.py](tools/agent_flow/pilot.py)
+  の純粋なaccessor関数群のみで、副作用のある処理は持たない。
+- `agent-flow pilot init`が書き込むのは`.agent-flow.json`の`pilot.*`と
+  `workflow.fast_path = "force"`（**既存v0.11 fast pathをそのまま
+  常時有効化するだけ**、新しいfast path実装は作っていない）。
+- **Claude呼び出し0件の保証は2箇所の独立したguard**で構成される：
+  1. `cmd_pilot_run`は`cmd_run`と違い、`cmd_plan`（Claude planner呼び出し）
+     を一切呼ばない構造になっている。`_resolve_run_mode()`の判定結果が
+     `"fast"`でなければ、実装を一切開始せず`PILOT_BLOCKED_EXIT_CODE`
+     (13)で停止する。
+  2. 既存の`_fast_fallback_to_baseline()`（fast pathが継続不能になった
+     唯一の合流点、既存のCodex-first routing実装から流用）に
+     `pilot.is_claude_disabled(config)`チェックを追加。trueならClaudeへ
+     fallbackせず同じく停止する。これがdefense-in-depthの2段目。
+- `agents.codex_adapter.invoke()`の既存`reasoning_effort`引数
+  （`-c model_reasoning_effort="..."`、v1.4で追加済み）を、Pilot設定が
+  ある場合のみ`cmd_implement`のCodex分岐へ渡す。`~/.codex/config.toml`
+  は一切書き換えない。
+
+### CLI
+
+```bash
+agent-flow pilot init --codex-model gpt-5.6-sol --codex-effort low
+agent-flow pilot doctor
+agent-flow pilot run "READMEへ短い説明を追加する"
+agent-flow experiment export --all --out share.json
+```
+`pilot init`は`.agent-flow.json`のみを書き込み、git操作は一切行わない
+（dirty worktreeでも安全に実行可能なことを実機確認済み）。`--allow-claude`
+を明示しない限り`claude_disabled=true`が既定。
+
+### doctor/preflight
+
+`agent-flow pilot doctor`は既存の`provider_health.py`（Codex CLI
+存在・version・設定不整合検出）を再利用したread-only確認。書き込み
+権限・設定ファイル読み込み可否・指定したmodel/effortの妥当性も確認。
+不足項目には日本語で対処方法（`fix_hint`）を明示し、自動修復は一切
+行わない。
+
+### Experiment Export（privacy-safe）
+
+[experiment_export.py](tools/agent_flow/experiment_export.py)が
+固定allowlistのみをexportする: timestamp/run_id/task_category
+(risk)/provider/requested_model/requested_effort/
+actual_model_confirmed（実際に確認できた場合のみtrue）/
+actual_effort_confirmed（常にfalse -- codex-cliにeffortを返す
+fieldが存在しないため）/calls/tokens（provider別）/
+elapsed_seconds/test_result/failure_class/routing情報/
+`human_feedback`（常にnull、人間が後から手で追記するための
+optional hookのみ、アンケート機能は作っていない）。
+
+**ソースコード本文・prompt本文・git diff本文・secrets・repo path・
+changed fileの名前はexportに一切含めない**（`dict(meta)`のような
+丸ごとcopyはせず、既知の安全なfieldのみを個別に転記）。取得不能な
+値は`null`または`"UNKNOWN"`のまま（0への丸め込み・推測は行わない）。
+
+### 実機確認（disposable/unrelated repoで実施）
+
+1. `pilot doctor`（init前）→ 合格。
+2. dirty worktree（未commitファイルあり）で`pilot init`実行 →
+   成功し、既存の未commitファイルの内容・git statusの該当行が
+   一切変化しないことを確認。
+3. `pilot run --file <request>`で実際に`codex exec -m gpt-5.6-sol
+   -c model_reasoning_effort="low"`が実行され、`src/math.js`へ
+   `subtract`関数が実際に追加されたことを確認（invoke logに
+   実際のコマンドライン全体を記録、実測token: input=143728
+   cached_input=120960 output=1466、elapsed=41秒）。
+4. metadata上でClaude呼び出しが0件（`calls.claude: 0`）であることを
+   確認。
+5. `experiment export --all --out`で実際にJSONを書き出し、
+   ソースコード本文（"subtract"のような関数本体文字列）・repo絶対
+   パス・prompt本文がいずれも出力に含まれないことをgrepで確認
+   （run_idに含まれるtitleスラグ自体は仕様どおり含まれる -- これは
+   コード内容ではない）。
+
+### テスト
+
+18テスト追加（計720、全PASS）: `test_pilot.py`（Pilot既定OFF・
+init永続化・invalid effort拒否・Codex CLI欠如検出・LOW risk taskの
+Claude呼び出し0件・init未実行時の拒否・HIGH risk taskの即時block・
+dirty worktree安全性・fast_fallback guard）、
+`test_experiment_export.py`（実測token export・legacy runでの
+UNKNOWN保持・privacy marker/repo pathの非流出・failure_class・
+CLI引数解析・round-trip）。全てAI呼び出しなし（`codex_adapter.invoke`/
+`claude_adapter.invoke`を明示的にmonkeypatch）。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

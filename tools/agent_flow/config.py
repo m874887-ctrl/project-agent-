@@ -165,6 +165,24 @@ DEFAULT_CONFIG = {
         # into any AI prompt).
         "auto_run_on_qa_failure": False,
     },
+    # Codex-only External Pilot (v0.1, see pilot.py). Disabled by default --
+    # a project that never runs `agent-flow pilot init` sees zero behavior
+    # change anywhere (every existing routing/execution path is untouched
+    # unless pilot.claude_disabled is explicitly True). claude_disabled is
+    # the one field with real teeth: cli.py's single fast-path-to-baseline
+    # fallback choke point (_fast_fallback_to_baseline) refuses instead of
+    # calling Claude whenever it is True, and cmd_pilot_run never calls the
+    # Claude planner at all. codex_model/codex_reasoning_effort are the
+    # per-invocation Codex profile (see agents.codex_adapter.invoke's
+    # model/reasoning_effort parameters) applied only when set -- None
+    # means "let codex-cli use its own configured/default model", the same
+    # pre-v0.1-pilot behavior everywhere else in this project.
+    "pilot": {
+        "enabled": False,
+        "claude_disabled": False,
+        "codex_model": None,
+        "codex_reasoning_effort": None,
+    },
 }
 
 VALID_PROFILES = ("safe", "manual", "auto")
@@ -534,6 +552,18 @@ def clear_reset_schedule(repo_root: str, provider: str) -> None:
     if not raw.get("providers"):
         raw.pop("providers", None)
     _save_raw_config(repo_root, raw)
+
+
+def update_pilot_config(repo_root: str, patch: dict) -> dict:
+    """Merge `patch` (see pilot.build_pilot_config_patch()) into
+    .agent-flow.json. Only ever touches the project-local config file --
+    same read-raw/merge/write-raw pattern update_reset_schedule() above
+    already uses, never a second config system. Never touches git state,
+    global git config, or ~/.codex/config.toml."""
+    raw = _load_raw_config(repo_root)
+    merged = _deep_merge(raw, patch)
+    _save_raw_config(repo_root, merged)
+    return merged
 
 
 def resolve_profile(explicit_profile: str | None, config: dict) -> str:

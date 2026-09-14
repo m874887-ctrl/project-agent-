@@ -870,7 +870,7 @@ class ExternalChangeDetectionTests(unittest.TestCase):
         runstore.write_run_file(self.repo, run_id, "claude_plan.md", "# plan\n## 推奨executor\nCODEX\n")
         runstore.mark_step(self.repo, run_id, "plan", "completed", executor="CODEX")
 
-        def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write", model=None, timeout=None):
+        def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write", model=None, reasoning_effort=None, timeout=None):
             fake_result = type("R", (), {"ok": False, "exit_code": 1})()
             return type("Inv", (), {"result": fake_result, "last_message": None})()
 
@@ -2705,7 +2705,7 @@ class CodexFirstRoutingTests(unittest.TestCase):
         calls = self.codex_calls
 
         def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write",
-                        approval="never", model=None, timeout=None):
+                        approval="never", model=None, reasoning_effort=None, timeout=None):
             calls.append("implement")
             if ok:
                 with open(os.path.join(repo_root, "app.py"), "a", encoding="utf-8") as f:
@@ -4249,7 +4249,7 @@ class ProviderQuotaPauseResumeTests(unittest.TestCase):
         calls = self.codex_calls
 
         def fake_invoke(*, prompt, repo_root, log_path, last_message_path, sandbox="workspace-write",
-                        approval="never", model=None, timeout=None):
+                        approval="never", model=None, reasoning_effort=None, timeout=None):
             calls.append("implement")
             result = type("R", (), {
                 "ok": False, "exit_code": 1, "stdout": "",

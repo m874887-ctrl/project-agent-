@@ -12,8 +12,8 @@ from typing import Optional
 
 from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
-    doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
-    human_labels, model_audit, packet, preflight, provider_fallback, provider_health, reset_schedule,
+    doctor, escalation, experiment_export, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
+    human_labels, model_audit, packet, pilot, preflight, provider_fallback, provider_health, reset_schedule,
     resource_rebalance, routing, run_time, runstore, status_sync, task_bridge, task_intake, templates,
 )
 from .logging_util import run_logged
@@ -1360,9 +1360,15 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 # equivalent policy of its own yet, so the correct thing
                 # is to let codex-cli use its own configured/default model
                 # rather than forward a Claude-flavored value it cannot use.
+                # Codex-only Pilot (v0.1): a project-local pilot.codex_model/
+                # codex_reasoning_effort override, applied only when Pilot
+                # actually set one -- None/None here reproduces the exact
+                # pre-Pilot behavior described above (let codex-cli decide).
+                pilot_codex = pilot.codex_profile(config)
                 invocation = codex_adapter.invoke(
                     prompt=codex_prompt, repo_root=repo_root, log_path=log_path,
-                    last_message_path=last_msg_path, model=None,
+                    last_message_path=last_msg_path, model=pilot_codex["model"],
+                    reasoning_effort=pilot_codex["reasoning_effort"],
                 )
                 codex_used = True
                 runstore.bump_metric(repo_root, run_id, "ai_invocation_count")
@@ -1976,6 +1982,8 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 
 
 def cmd_experiment(args: argparse.Namespace) -> int:
+    if getattr(args, "experiment_cmd", None) == "export":
+        return cmd_experiment_export(args)
     from . import ab_compare
     cooldown = args.cooldown_seconds
     if cooldown is None:
@@ -1991,6 +1999,25 @@ def cmd_experiment(args: argparse.Namespace) -> int:
     _print(f"結果: {session}")
     if args.dry_run:
         _print("（--dry-run のため実際のAI呼び出しは行っていません）")
+    return 0
+
+
+def cmd_experiment_export(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root()
+    if args.run:
+        records = experiment_export.export_runs(repo_root, args.run)
+    elif args.all:
+        records = experiment_export.export_runs(repo_root)
+    else:
+        _print("--run または --all を指定してください。")
+        return 1
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(records, f, ensure_ascii=False, indent=2, sort_keys=True)
+        _print(f"privacy-safeな実験結果を書き出しました: {args.out}（{len(records)}件）")
+    else:
+        print(json.dumps(records, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
 
 
@@ -2505,6 +2532,7 @@ PROVIDER_FALLBACK_EXIT_CODE = 9
 SESSION_PAUSED_EXIT_CODE = 10
 SESSION_DEADLINE_EXIT_CODE = 11
 SESSION_FINALIZING_EXIT_CODE = 12
+PILOT_BLOCKED_EXIT_CODE = 13  # Codex-only Pilot (v0.1): refused rather than falling back to Claude
 
 
 def _codex_health_block(repo_root: str, run_id: str, prompt_path: str) -> bool:
@@ -2776,7 +2804,28 @@ def _fast_fallback_to_baseline(
     selection_reason/risk_level/budget_hint_*/escalation_reason) -- kept
     as an intentional alias rather than a rename so nothing that already
     reads fast_path_fallback_reason needs to change.
+
+    Codex-only Pilot (v0.1): this is the ONE place every "fast path
+    cannot continue" case (HIGH risk on re-evaluation, MEDIUM routed to
+    Claude, a spec question raised mid-implement) already funnels
+    through, and it is exactly the place that would otherwise call
+    Claude (cmd_plan, then cmd_implement(claude_only=True) below). When
+    pilot.claude_disabled is set, refuse here instead -- never fall
+    back to Claude, never silently downgrade the task. This is the
+    structural half of Pilot's "Claude calls = 0" guarantee; the other
+    half is cmd_pilot_run never calling cmd_plan at all.
     """
+    if pilot.is_claude_disabled(config):
+        runstore.update_metadata(
+            repo_root, run_id, fast_path_fallback=True, fast_path_fallback_reason=reason,
+            pilot_blocked=True, pilot_blocked_reason=reason, mode="pilot_blocked",
+        )
+        runstore.mark_step(repo_root, run_id, "fast_path", "pilot_blocked", reason=reason)
+        _print(f"Pilotモード（Claude無効）のため、Claudeへのfallbackを行わず停止します（理由: {reason}）。")
+        _print("このtaskはCodex-only Pilotでは自動実行できません。Claudeを利用できる環境で人間が確認・"
+               "対応してください（`agent-flow implement --claude-only` 等）。")
+        return PILOT_BLOCKED_EXIT_CODE
+
     runstore.update_metadata(
         repo_root, run_id, fast_path_fallback=True, fast_path_fallback_reason=reason,
         escalation_reason=reason, mode="fast_fallback",
@@ -3570,6 +3619,112 @@ def cmd_task(args: argparse.Namespace) -> int:
     return handler(args)
 
 
+# ---------------------------------------------------------------------------
+# pilot (Codex-only External Pilot, v0.1)
+# ---------------------------------------------------------------------------
+
+def cmd_pilot_init(args: argparse.Namespace) -> int:
+    """Writes pilot.*/workflow.fast_path into the project-local
+    .agent-flow.json only -- never touches git state, global git config,
+    or ~/.codex/config.toml (see pilot.py's module docstring). Safe to
+    run in a dirty worktree: this command performs no git operation of
+    any kind."""
+    repo_root = find_repo_root()
+    codex_model = getattr(args, "codex_model", None)
+    codex_effort = getattr(args, "codex_effort", None)
+    if codex_effort is not None and codex_effort not in pilot.VALID_REASONING_EFFORTS:
+        _print(f"不正な--codex-effort: {codex_effort!r}（{', '.join(pilot.VALID_REASONING_EFFORTS)}のいずれか）")
+        return 1
+    patch = pilot.build_pilot_config_patch(
+        claude_disabled=not getattr(args, "allow_claude", False),
+        codex_model=codex_model, codex_reasoning_effort=codex_effort,
+    )
+    config_mod.update_pilot_config(repo_root, patch)
+    _print("Pilotを初期化しました（.agent-flow.json のみを更新、git操作は行っていません）。")
+    _print(f"  claude_disabled : {human_labels.label_bool(patch['pilot']['claude_disabled'])}")
+    _print(f"  codex_model     : {codex_model or '(未指定、codex-cli既定値を使用)'}")
+    _print(f"  codex_effort    : {codex_effort or '(未指定、codex-cli既定値を使用)'}")
+    _print(f"  workflow.fast_path: force（既存v0.11 fast pathを常時有効化）")
+    _print("\n次は `agent-flow pilot doctor` で環境を確認し、"
+           "`agent-flow pilot run \"<やりたいこと>\"` でtaskを実行してください。")
+    return 0
+
+
+def cmd_pilot_doctor(args: argparse.Namespace) -> int:
+    """Read-only. Reuses provider_health.py/doctor.py -- does not
+    re-probe anything itself beyond a writable-path check and a config
+    load, and never installs/repairs anything (every failing item
+    carries a human-actionable fix_hint instead)."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    report = pilot.check_pilot_preflight(repo_root, config)
+    _print("PILOT PREFLIGHT")
+    for item in report.items:
+        mark = "OK" if item.ok else "--"
+        _print(f"[{mark}] {item.label}: {item.detail}")
+        if not item.ok and item.fix_hint:
+            _print(f"      対処: {item.fix_hint}")
+    _print("")
+    if report.all_ok:
+        _print("Pilotを開始できる状態です（合格 (PASS)）。")
+    else:
+        _print("上記の未解決項目があります（一部合格 (PARTIAL)）。対処後に再実行してください。")
+    return 0 if report.all_ok else 1
+
+
+def cmd_pilot_run(args: argparse.Namespace) -> int:
+    """The Codex-only task runner. Structurally never calls the Claude
+    planner (cmd_plan) under any circumstance -- unlike cmd_run, which
+    always calls cmd_plan for anything other than "fast" mode (see
+    cmd_run's own code: cmd_plan runs before mode=="high_gate" is even
+    checked). This function instead computes the mode itself and
+    refuses outright, before starting cmd_implement, whenever the fast
+    path is not available for this task -- see PILOT_BLOCKED_EXIT_CODE.
+    The second, independent guarantee (_fast_fallback_to_baseline's own
+    pilot check) covers the case where risk is re-evaluated differently
+    once inside _run_fast_path."""
+    repo_root = find_repo_root()
+    config = _load_config(repo_root)
+    if not pilot.is_claude_disabled(config):
+        _print("pilot.claude_disabled が有効ではありません。先に `agent-flow pilot init` を実行してください。")
+        return 1
+
+    gate = _check_session_gate(repo_root, config)
+    if gate is not None:
+        return gate
+
+    new_ns = argparse.Namespace(request=args.request, file=args.file, clipboard=False, model=None)
+    if cmd_new(new_ns) != 0:
+        return 1
+    run_id = runstore.get_current(repo_root)
+
+    mode = _resolve_run_mode(repo_root, run_id, argparse.Namespace(mode=None), config)
+    if mode != "fast":
+        _print(f"このtaskはCodex-only Pilotのfast pathで実行できません（判定: {mode}）。")
+        _print("Claudeが必要な可能性のあるtaskのため、Pilotでは自動実行しません。"
+               "内容を人間が確認し、Claudeを利用できる環境で対応してください。")
+        runstore.update_metadata(repo_root, run_id, pilot_blocked=True, pilot_blocked_reason=f"initial_mode={mode}")
+        runstore.mark_step(repo_root, run_id, "pilot", "blocked", reason=f"initial_mode={mode}")
+        return PILOT_BLOCKED_EXIT_CODE
+
+    profile = _resolve_profile(argparse.Namespace(profile=None), config)
+    fast_ns = argparse.Namespace(
+        dry_run=getattr(args, "dry_run", False), model=None,
+        claude_only=False, claude=False, no_codex=False,
+    )
+    return _run_fast_path(repo_root, run_id, fast_ns, config, profile)
+
+
+def cmd_pilot(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "pilot_cmd", None)
+    dispatch = {"init": cmd_pilot_init, "doctor": cmd_pilot_doctor, "run": cmd_pilot_run}
+    handler = dispatch.get(subcmd)
+    if handler is None:
+        _print("サブコマンドを指定してください: init, doctor, run")
+        return 1
+    return handler(args)
+
+
 def cmd_resource(args: argparse.Namespace) -> int:
     """Resource state management for Reset-Aware Resource Rebalance."""
     subcmd = getattr(args, "resource_cmd", None)
@@ -4128,6 +4283,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--dry-run", action="store_true", help="AIを呼ばず、実行計画とコマンドのみ表示")
     p_ab.set_defaults(func=cmd_experiment)
 
+    p_export = exp_sub.add_parser(
+        "export", help="run計測結果をprivacy-safeなJSONとしてexportする（ソースコード・prompt本文・secretsは含めない）",
+    )
+    p_export.add_argument("--run", action="append", default=None, help="対象run_id（複数指定可）")
+    p_export.add_argument("--all", action="store_true", help="全runを対象にする")
+    p_export.add_argument("--out", default=None, help="出力先ファイル（省略時は標準出力）")
+    p_export.set_defaults(func=cmd_experiment)
+
     p_deadline = sub.add_parser("deadline", help="実時計ベースの長時間run締切チェック（AI自身の時間感覚に依存しない）")
     p_deadline.add_argument("--started-at", required=True, help="run開始時刻（ISO8601、例: 2026-09-13T20:00:00+0900）")
     p_deadline.add_argument("--hours", type=float, required=True, help="run全体の予定時間（時間単位）")
@@ -4213,6 +4376,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_task_import.add_argument("--file", default=None, help="Exchange EnvelopeをJSONファイルから読み込む（省略時は標準入力）")
     p_task_import.set_defaults(func=cmd_task_import)
+
+    p_pilot = sub.add_parser(
+        "pilot",
+        help="Codex-only External Pilot（v0.1）: Claude非依存でagent-flowの計測/context削減機能を使う最小構成",
+    )
+    pilot_sub = p_pilot.add_subparsers(dest="pilot_cmd", required=True)
+
+    p_pilot_init = pilot_sub.add_parser(
+        "init", help="project-localな.agent-flow.jsonへPilot設定を書き込む（git操作なし）",
+    )
+    p_pilot_init.add_argument("--codex-model", default=None, help="Codex呼び出しへ適用するmodel（例: gpt-5.6-sol）")
+    p_pilot_init.add_argument(
+        "--codex-effort", default=None, choices=list(pilot.VALID_REASONING_EFFORTS),
+        help="Codex呼び出しへ適用するreasoning effort",
+    )
+    p_pilot_init.add_argument(
+        "--allow-claude", action="store_true",
+        help="Claudeへのfallbackを許可する（既定はclaude_disabled=trueでClaude呼び出し0件を維持）",
+    )
+    p_pilot_init.set_defaults(func=cmd_pilot)
+
+    p_pilot_doctor = pilot_sub.add_parser(
+        "doctor", help="Pilot開始前のread-only preflight確認（Codex CLI/書き込み権限/設定を確認）",
+    )
+    p_pilot_doctor.set_defaults(func=cmd_pilot)
+
+    p_pilot_run = pilot_sub.add_parser(
+        "run", help="Codex-onlyでtaskを実行する（Claudeが必要と判定された場合は自動実行せず停止する）",
+    )
+    p_pilot_run.add_argument("request", nargs="?", default=None, help="要求文またはRequest Packet（省略時はstdin）")
+    p_pilot_run.add_argument("--file", default=None, help="Request Packetをファイルから読み込む")
+    p_pilot_run.add_argument("--dry-run", action="store_true", help="AIを実行せずプロンプト生成のみ行う")
+    p_pilot_run.set_defaults(func=cmd_pilot)
 
     p_resource = sub.add_parser(
         "resource",
