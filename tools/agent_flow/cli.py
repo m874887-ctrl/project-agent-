@@ -13,8 +13,8 @@ from typing import Optional
 from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
-    model_audit, packet, preflight, provider_fallback, provider_health, reset_schedule, resource_rebalance,
-    routing, run_time, runstore, status_sync, task_intake, templates,
+    human_labels, model_audit, packet, preflight, provider_fallback, provider_health, reset_schedule,
+    resource_rebalance, routing, run_time, runstore, status_sync, task_intake, templates,
 )
 from .logging_util import run_logged
 
@@ -902,7 +902,7 @@ def _print_resource_state(repo_root: str, config: dict) -> None:
         remaining = session_rt.remaining_active_budget_seconds_after_reserve()
         remaining_note = f" / 残りactive budget: 約{round(remaining / 60)}分" if remaining is not None else ""
         deadline_note = f" / hard_deadline_at: {session_rt.hard_deadline_at}" if session_rt.hard_deadline_at else ""
-        _print(f"session state : {session_rt.state}{remaining_note}{deadline_note}")
+        _print(f"session state : {human_labels.label_run_state(session_rt.state)}{remaining_note}{deadline_note}")
     else:
         _print("session state : (未開始、unbounded)")
 
@@ -914,11 +914,12 @@ def _print_resource_state(repo_root: str, config: dict) -> None:
             # Schedule-managed: no 12h staleness nag (see
             # reset_schedule.effective_resource_state) -- the schedule
             # itself accounts for freshness relative to the last reset.
-            extra = f" source={pressure.source or 'unknown'} [schedule]"
+            extra = f" source={human_labels.label_resource_source(pressure.source)} [schedule]"
         else:
             stale = config_mod.is_resource_state_stale(config, provider)
             extra = " [STALE]" if stale is True else ""
-        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} reset_pressure={pressure.pressure}{extra}")
+        _print(f"  {provider:<6}: capacity_hint={pressure.capacity_hint} reset_at={reset_note} "
+               f"reset_pressure={human_labels.label_pressure(pressure.pressure)}{extra}")
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -938,7 +939,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     _print(f"claude CLI: {'あり' if claude_adapter.is_available() else 'なし'}")
     codex_health = provider_health.health_map().get("codex")
     _print(f"codex CLI : {'あり' if codex_adapter.is_available() else 'なし'}"
-           f"{f' / health={codex_health.status}' if codex_health else ''}")
+           f"{f' / health={human_labels.label_provider_health(codex_health.status)}' if codex_health else ''}")
     _print(f"clipboard : read={clipboard.available_read_backend() or 'なし'} write={clipboard.available_write_backend() or 'なし'}")
     _print_resource_state(repo_root, config)
     if current:
@@ -963,7 +964,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 remaining = rt.remaining_active_budget_seconds_after_reserve()
                 remaining_note = f" / 残りactive budget: 約{round(remaining / 60)}分" if remaining is not None else ""
                 deadline_note = f" / hard_deadline_at: {rt.hard_deadline_at}" if rt.hard_deadline_at else ""
-                _print(f"  run_state     : {rt.state}{remaining_note}{deadline_note}")
+                _print(f"  run_state     : {human_labels.label_run_state(rt.state)}{remaining_note}{deadline_note}")
                 if rt.state == run_time.PAUSED:
                     _print(f"    pause理由   : {rt.pause_reason}")
                     _print(f"    paused_at   : {rt.paused_at}")
@@ -3596,10 +3597,10 @@ def _cmd_resource_status(args: argparse.Namespace) -> int:
             _print(f"    latest reset : {pressure.latest_reset or '未計算'}")
         _print(f"    capacity     : {pressure.capacity_hint}")
         _print(f"    reset (next) : {reset_display}")
-        _print(f"    pressure     : {pressure.pressure}")
-        _print(f"    source       : {pressure.source or '未設定'}")
+        _print(f"    pressure     : {human_labels.label_pressure(pressure.pressure)}")
+        _print(f"    source       : {human_labels.label_resource_source(pressure.source)}")
         if health:
-            _print(f"    health       : {health.status} -- {health.reason}")
+            _print(f"    health       : {human_labels.label_provider_health(health.status)} -- {health.reason}")
             for advisory in health.advisories:
                 _print(f"      ! {advisory}")
         if schedule:
@@ -3663,7 +3664,7 @@ def _cmd_resource_set(args: argparse.Namespace) -> int:
 
     config = _load_config(repo_root)
     pressure = resource_rebalance.reset_pressure(config, provider)
-    _print(f"  reset_pressure: {pressure.pressure} ({pressure.reason})")
+    _print(f"  reset_pressure: {human_labels.label_pressure(pressure.pressure)} ({pressure.reason})")
     return 0
 
 
@@ -3749,7 +3750,7 @@ def _cmd_resource_schedule_status(args: argparse.Namespace) -> int:
         _print(f"    latest reset: {latest.strftime(reset_schedule.ISO_FMT)}")
         _print(f"    next reset  : {next_.strftime(reset_schedule.ISO_FMT)} (残り{h}h{m:02d}m)")
         state = reset_schedule.effective_resource_state(config, provider)
-        _print(f"    現在のcapacity: {state['capacity']} (source: {state['source'] or '未設定'})")
+        _print(f"    現在のcapacity: {state['capacity']} (source: {human_labels.label_resource_source(state['source'])})")
     _print("")
     return 0
 

@@ -33,7 +33,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import config as config_mod, provider_health, resource_rebalance, run_time, runstore, runtime_adapter
+from . import config as config_mod, human_labels, provider_health, resource_rebalance, run_time, runstore, runtime_adapter
 
 UNKNOWN = "unknown"
 CHECK_TIMEOUT_SECONDS = 3.0
@@ -206,7 +206,7 @@ def check_resource_state(repo_root: str, config: dict) -> list:
             results.append(CheckResult(
                 category="resource", name=f"health.{provider}",
                 found=not health.blocks_opportunistic_routing,
-                detail=f"{health.status} ({health.reason})",
+                detail=f"{human_labels.label_provider_health(health.status)} ({health.reason})",
                 notes=([f"CLI: {health.cli_path or '未検出'} version={health.cli_version or '不明'}"]
                        + ([f"configured model: {health.configured_model} ({health.config_path})"]
                           if health.configured_model else [])
@@ -220,14 +220,14 @@ def check_resource_state(repo_root: str, config: dict) -> list:
                 f"reset_schedule: weekly {schedule.get('weekday')} {schedule.get('time')} {schedule.get('timezone')}"
                 f" (latest_reset: {pressure.latest_reset or '不明'})"
             )
-            notes.append(f"capacity source: {pressure.source or 'unknown'} (updated_at: {pressure.updated_at or '未設定'})")
-            detail = f"capacity_hint={pressure.capacity_hint} reset_pressure={pressure.pressure} [schedule]"
+            notes.append(f"capacity source: {human_labels.label_resource_source(pressure.source)} (updated_at: {pressure.updated_at or '未設定'})")
+            detail = f"capacity_hint={pressure.capacity_hint} reset_pressure={human_labels.label_pressure(pressure.pressure)} [schedule]"
         else:
             updated_at = config_mod.provider_resource_updated_at(config, provider)
             source = config_mod.provider_resource_source(config, provider)
             stale = config_mod.is_resource_state_stale(config, provider)
             if updated_at:
-                notes.append(f"updated_at: {updated_at} (source: {source or '不明'})")
+                notes.append(f"updated_at: {updated_at} (source: {human_labels.label_resource_source(source)})")
             if stale is True:
                 notes.append(
                     "⚠ resource stateが古くなっています（12時間以上未更新）。agent-flow resource set で更新するか、"
@@ -235,7 +235,7 @@ def check_resource_state(repo_root: str, config: dict) -> list:
                 )
             elif stale is None and pressure.capacity_hint not in ("unknown",):
                 notes.append("updated_atが記録されていません。agent-flow resource set コマンドで設定すると鮮度が追跡されます。")
-            detail = f"capacity_hint={pressure.capacity_hint} reset_pressure={pressure.pressure}"
+            detail = f"capacity_hint={pressure.capacity_hint} reset_pressure={human_labels.label_pressure(pressure.pressure)}"
             if stale is True:
                 detail += " [STALE]"
         results.append(CheckResult(
@@ -246,7 +246,7 @@ def check_resource_state(repo_root: str, config: dict) -> list:
     if session_raw:
         rt = run_time.RunTimeState.from_dict(session_raw)
         remaining = rt.remaining_active_budget_seconds_after_reserve()
-        detail = rt.state
+        detail = human_labels.label_run_state(rt.state)
         if remaining is not None:
             detail += f" (残りactive budget 約{round(remaining / 60)}分)"
         if rt.hard_deadline_at:

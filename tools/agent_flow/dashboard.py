@@ -48,7 +48,10 @@ import re
 import urllib.parse
 from typing import Optional
 
-from . import doctor, metrics as metrics_mod, runstore
+from . import (
+    config as config_mod, doctor, human_labels, metrics as metrics_mod, provider_health,
+    resource_rebalance, run_time, runstore, task_intake,
+)
 
 HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 8765
@@ -348,11 +351,243 @@ def _page(title: str, body: str) -> str:
     )
 
 
+def aggregate_provider_usage(repo_root: str) -> dict:
+    metric_names = (
+        "calls", "input_tokens", "output_tokens", "cache_read_input_tokens",
+        "cache_creation_input_tokens", "cost_usd",
+    )
+    records = [row.values for row in metrics_mod.collect_runs(repo_root)]
+    usage = {}
+    for provider in ("claude", "codex", "local"):
+        provider_usage = {}
+        for name in metric_names:
+            values = [
+                record.get(f"{provider}_{name}") for record in records
+                if isinstance(record.get(f"{provider}_{name}"), (int, float))
+                and not isinstance(record.get(f"{provider}_{name}"), bool)
+            ]
+            provider_usage[name] = sum(values) if values else UNKNOWN
+        usage[provider] = provider_usage
+    return usage
+
+
+def current_task_and_run_view(repo_root: str) -> dict:
+    task = None
+    try:
+        task_id = task_intake.get_current_task(repo_root)
+        if task_id:
+            proposal = task_intake.load_proposal(repo_root, task_id)
+            task = {
+                "task_id": proposal.task_id, "title": proposal.title,
+                "state": proposal.state, "risk_hint": proposal.risk_hint,
+            }
+    except (OSError, FileNotFoundError, json.JSONDecodeError):
+        task = None
+
+    run = None
+    try:
+        run_id = runstore.get_current(repo_root)
+        if run_id:
+            meta = runstore.load_metadata(repo_root, run_id)
+            row_metrics = metrics_mod.collect_run(repo_root, run_id, allow_log_scan=False)
+            observed = row_metrics.values.get("observed_models")
+            model = row_metrics.values.get("requested_models") if _is_unknown(observed) else observed
+            run = {
+                "run_id": run_id,
+                "title": meta.get("request_title") or meta.get("request") or run_id,
+                "status": row_metrics.values.get("task_result"),
+                "risk": meta.get("preflight_risk", UNKNOWN),
+                "selected_provider": meta.get("selected_provider") or meta.get("executor") or UNKNOWN,
+                "model": model,
+                "elapsed_seconds": row_metrics.values.get("elapsed_seconds"),
+            }
+    except (OSError, FileNotFoundError, json.JSONDecodeError):
+        run = None
+    return {"task": task, "run": run}
+
+
+def pipeline_responsibility_view(repo_root: str, run_id: Optional[str]) -> list:
+    if run_id is None:
+        return []
+    try:
+        meta = runstore.load_metadata(repo_root, run_id)
+    except (OSError, FileNotFoundError, json.JSONDecodeError):
+        return []
+    intake = "Static"
+    try:
+        task_id = task_intake.get_current_task(repo_root)
+        if task_id:
+            task_intake.load_proposal(repo_root, task_id)
+            intake = "Task Intake"
+    except (OSError, FileNotFoundError, json.JSONDecodeError):
+        pass
+    executor = str(meta.get("executor") or "").lower()
+    implementer = {"codex": "Codex", "claude": "Claude"}.get(executor, "なし")
+    test_count = (meta.get("metrics", {}) or {}).get("test_invocation_count")
+    return [
+        {"label": "要求整理", "assignee": intake},
+        {"label": "Context", "assignee": "Static" if runstore.read_run_file(
+            repo_root, run_id, "context_candidates.json") is not None else "なし"},
+        {"label": "実装", "assignee": implementer},
+        {"label": "レビュー", "assignee": "Claude" if (meta.get("steps", {}) or {}).get("qa") else "なし"},
+        {"label": "テスト", "assignee": "Static" if isinstance(test_count, int)
+         and not isinstance(test_count, bool) and test_count > 0 else "なし"},
+    ]
+
+
+def resource_state_view(config: dict) -> list:
+    healths = provider_health.health_map()
+    rows = []
+    for provider in ("claude", "codex"):
+        pressure = resource_rebalance.reset_pressure(config, provider)
+        health = healths.get(provider)
+        rows.append({
+            "provider": provider, "capacity_hint": pressure.capacity_hint,
+            "source": pressure.source, "latest_reset": pressure.latest_reset,
+            "next_reset": pressure.reset_at, "hours_until_reset": pressure.hours_until_reset,
+            "pressure": pressure.pressure,
+            "health_status": health.status if health else UNKNOWN,
+            "health_reason": health.reason if health else "",
+        })
+    return rows
+
+
+def _render_current_task_run(view: dict) -> str:
+    rows = []
+    task = view["task"]
+    if task is None:
+        rows.append("<tr><th>task</th><td>現在のtaskはありません</td></tr>")
+    else:
+        rows.extend([
+            f"<tr><th>task_id</th><td>{fmt_value(task['task_id'])}</td></tr>",
+            f"<tr><th>task title</th><td>{fmt_value(task['title'])}</td></tr>",
+            f"<tr><th>task state</th><td>{fmt_value(human_labels.label_task_state(task['state']))}</td></tr>",
+            f"<tr><th>task risk</th><td>{fmt_value(human_labels.label_risk(task['risk_hint']))}</td></tr>",
+        ])
+    run = view["run"]
+    if run is None:
+        rows.append("<tr><th>run</th><td>現在のrunはありません</td></tr>")
+    else:
+        rows.extend([
+            f"<tr><th>run_id</th><td>{fmt_value(run['run_id'])}</td></tr>",
+            f"<tr><th>run title</th><td>{fmt_value(run['title'])}</td></tr>",
+            f"<tr><th>run status</th><td>{fmt_value(run['status'])}</td></tr>",
+            f"<tr><th>run risk</th><td>{fmt_value(human_labels.label_risk(run['risk']))}</td></tr>",
+            f"<tr><th>selected provider</th><td>{fmt_value(run['selected_provider'])}</td></tr>",
+            f"<tr><th>model</th><td>{fmt_value(run['model'])}</td></tr>",
+            f"<tr><th>elapsed (seconds)</th><td>{fmt_value(run['elapsed_seconds'])}</td></tr>",
+        ])
+    return f"<section><h2>現在のTask / Run</h2><table>{''.join(rows)}</table></section>"
+
+
+def _render_pipeline_responsibility(rows: list) -> str:
+    if not rows:
+        return "<section><h2>Pipeline担当</h2><p>現在のrunがないため表示できません。</p></section>"
+    body = "".join(
+        f"<tr><td>{fmt_value(row['label'])}</td><td>{fmt_value(row['assignee'])}</td></tr>" for row in rows
+    )
+    return f"<section><h2>Pipeline担当</h2><table>{body}</table></section>"
+
+
+def _render_provider_usage(usage: dict) -> str:
+    rows = []
+    for provider in ("claude", "codex", "local"):
+        values = usage[provider]
+        rows.append(
+            f"<tr><td>{fmt_value(provider)}</td><td>{fmt_value(values['calls'])}</td>"
+            f"<td>{fmt_value(values['input_tokens'])}</td><td>{fmt_value(values['output_tokens'])}</td>"
+            f"<td>{fmt_value(values['cache_read_input_tokens'])}</td>"
+            f"<td>{fmt_value(values['cache_creation_input_tokens'])}</td>"
+            f"<td>{fmt_value(values['cost_usd'])}</td></tr>"
+        )
+    return (
+        "<section><h2>Provider Usage（全run合計）</h2><table>"
+        "<tr><th>provider</th><th>calls</th><th>input</th><th>output</th>"
+        "<th>cache read</th><th>cache creation</th><th>cost (USD)</th></tr>"
+        f"{''.join(rows)}</table></section>"
+    )
+
+
+def _render_resource_state(rows: list) -> str:
+    body = []
+    for row in rows:
+        hours = row["hours_until_reset"]
+        until = "不明" if hours is None else f"{int(hours)}h{int((hours - int(hours)) * 60):02d}m"
+        health = fmt_value(human_labels.label_provider_health(row["health_status"]))
+        if row["health_reason"]:
+            health += f" <small>{fmt_value(row['health_reason'])}</small>"
+        body.extend([
+            f"<tr><th>provider</th><td>{fmt_value(row['provider'])}</td></tr>",
+            f"<tr><th>capacity_hint</th><td>{fmt_value(row['capacity_hint'])}</td></tr>",
+            f"<tr><th>source</th><td>{fmt_value(human_labels.label_resource_source(row['source']))}</td></tr>",
+            f"<tr><th>latest_reset</th><td>{fmt_value(row['latest_reset'])}</td></tr>",
+            f"<tr><th>reset (next)</th><td>{fmt_value(row['next_reset'])}</td></tr>",
+            f"<tr><th>reset まで</th><td>{fmt_value(until)}</td></tr>",
+            f"<tr><th>pressure</th><td>{fmt_value(human_labels.label_pressure(row['pressure']))}</td></tr>",
+            f"<tr><th>health</th><td>{health}</td></tr>",
+        ])
+    return f"<section><h2>Resource State</h2><table>{''.join(body)}</table></section>"
+
+
+def _render_routing_decision(meta: Optional[dict]) -> str:
+    if meta is None:
+        return "<section><h2>Routing Decision</h2><p>現在のrunがないため表示できません。</p></section>"
+    rebalance = (fmt_value(human_labels.label_bool(meta.get("rebalance_applied")))
+                 if "rebalance_applied" in meta else fmt_value(None))
+    return (
+        "<section><h2>Routing Decision</h2><table>"
+        f"<tr><th>通常担当</th><td>{fmt_value(meta.get('normal_provider'))}</td></tr>"
+        f"<tr><th>実際の担当</th><td>{fmt_value(meta.get('selected_provider'))}</td></tr>"
+        f"<tr><th>再配分</th><td>{rebalance}</td></tr>"
+        f"<tr><th>理由</th><td>{fmt_value(meta.get('rebalance_reason'))}</td></tr>"
+        f"<tr><th>risk</th><td>{fmt_value(human_labels.label_risk(meta.get('risk_level') or meta.get('preflight_risk')))}</td></tr>"
+        "</table></section>"
+    )
+
+
+def _render_session_state(repo_root: str) -> str:
+    session_raw = runstore.load_session_time_control(repo_root)
+    if session_raw is None:
+        return "<section><h2>Session / Long-run State</h2><p>長時間runセッションは開始されていません。</p></section>"
+    rt = run_time.RunTimeState.from_dict(session_raw)
+    remaining = rt.remaining_active_budget_seconds_after_reserve()
+    rows = [
+        ("state", human_labels.label_run_state(rt.state)),
+        ("active budget残り", "無制限" if remaining is None else f"{remaining / 60:.1f}分"),
+        ("hard_deadline_at", rt.hard_deadline_at or "未設定"),
+        ("finalization_reserve_minutes", rt.finalization_reserve_minutes),
+    ]
+    if rt.state == "PAUSED":
+        rows.extend([
+            ("pause_reason", rt.pause_reason), ("paused_at", rt.paused_at),
+            ("pause_provider_state", rt.pause_provider_state),
+        ])
+    body = "".join(f"<tr><th>{esc(label)}</th><td>{fmt_value(value)}</td></tr>" for label, value in rows)
+    return f"<section><h2>Session / Long-run State</h2><table>{body}</table></section>"
+
+
 def render_run_list(repo_root: str) -> str:
+    config = config_mod.load_config(repo_root)
+    task_run_view = current_task_and_run_view(repo_root)
+    current_run_id = task_run_view["run"]["run_id"] if task_run_view["run"] else None
+    current_meta = None
+    if current_run_id:
+        try:
+            current_meta = runstore.load_metadata(repo_root, current_run_id)
+        except (OSError, json.JSONDecodeError):
+            current_meta = None
+    overview_html = (
+        _render_current_task_run(task_run_view)
+        + _render_pipeline_responsibility(pipeline_responsibility_view(repo_root, current_run_id))
+        + _render_provider_usage(aggregate_provider_usage(repo_root))
+        + _render_resource_state(resource_state_view(config))
+        + _render_routing_decision(current_meta)
+        + _render_session_state(repo_root)
+    )
     rows = list_run_summaries(repo_root)
     if not rows:
-        return _page("agent-flow dashboard", "<p>No agent-flow runs found.</p>")
-    body = ["<h1>Runs</h1><table><tr><th>run id</th><th>title</th><th>timestamp</th>"
+        return _page("agent-flow dashboard", overview_html + "<p>No agent-flow runs found.</p>")
+    body = [overview_html, "<h1>Runs</h1><table><tr><th>run id</th><th>title</th><th>timestamp</th>"
             "<th>final status</th><th>executor/model</th><th>task class</th></tr>"]
     for r in rows:
         if r["corrupt"]:

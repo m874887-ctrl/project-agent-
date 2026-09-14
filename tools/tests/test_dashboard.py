@@ -21,10 +21,13 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from agent_flow import cli, config as config_mod, dashboard, runstore  # noqa: E402
+from agent_flow import cli, config as config_mod, dashboard, run_time, runstore, task_intake  # noqa: E402
 from agents import claude_adapter  # noqa: E402
 
-from test_agent_flow import make_fixture_repo  # noqa: E402
+try:
+    from test_agent_flow import make_fixture_repo  # noqa: E402
+except ModuleNotFoundError:
+    from tools.tests.test_agent_flow import make_fixture_repo  # noqa: E402
 
 
 class AiAdapterAndGitMutationNeverImportedTests(unittest.TestCase):
@@ -269,6 +272,77 @@ class MeasuredEstimatedDerivedTests(_LiveServerTestCase):
         status, body = self.get(f"/run/{run_id}")
         self.assertEqual(status, 200)
         self.assertIn("total cost (USD)</th><td>0</td>", body)
+
+
+class CurrentStatusDashboardTests(_LiveServerTestCase):
+    def test_zero_runs_renders_status_sections_and_original_message(self):
+        status, body = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("No agent-flow runs found.", body)
+        self.assertIn("現在のTask / Run", body)
+        self.assertIn("Provider Usage（全run合計）", body)
+
+    def test_zero_run_usage_is_unknown_for_every_field(self):
+        usage = dashboard.aggregate_provider_usage(self.repo)
+        for provider in ("claude", "codex", "local"):
+            for value in usage[provider].values():
+                self.assertEqual(value, dashboard.UNKNOWN)
+
+    def test_known_provider_usage_is_summed(self):
+        run_id = runstore.create_run(self.repo, "provider usage")
+        meta = runstore.load_metadata(self.repo, run_id)
+        meta.setdefault("metrics", {})["token_usage_by_call"] = [{
+            "role": "codex", "input_tokens": 12, "output_tokens": 3,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "cost_usd": 0.1,
+        }]
+        runstore.save_metadata(self.repo, run_id, meta)
+        usage = dashboard.aggregate_provider_usage(self.repo)
+        self.assertEqual(usage["codex"]["calls"], 1)
+        self.assertEqual(usage["codex"]["input_tokens"], 12)
+
+    def test_empty_current_view_and_pipeline(self):
+        self.assertEqual(dashboard.current_task_and_run_view(self.repo), {"task": None, "run": None})
+        self.assertEqual(dashboard.pipeline_responsibility_view(self.repo, None), [])
+
+    def test_paused_and_finalizing_session_labels_are_japanese(self):
+        paused = run_time.RunTimeState.start(
+            "2026-01-01T00:00:00+0000", active_budget_minutes=60,
+        ).pause("2026-01-01T00:10:00+0000", reason="quota")
+        runstore.save_session_time_control(self.repo, paused.to_dict())
+        status, body = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("一時停止 (PAUSED)", body)
+
+        finalizing = run_time.RunTimeState.start("2026-01-01T00:00:00+0000").finalize()
+        runstore.save_session_time_control(self.repo, finalizing.to_dict())
+        status, body = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertIn("終了処理中 (FINALIZING)", body)
+
+    def test_default_resource_state_and_japanese_health(self):
+        rows = dashboard.resource_state_view(config_mod.DEFAULT_CONFIG)
+        self.assertEqual([row["pressure"] for row in rows], ["NORMAL", "NORMAL"])
+        self.assertEqual([row["capacity_hint"] for row in rows], ["unknown", "unknown"])
+        rendered = dashboard._render_resource_state(rows)
+        self.assertIn("claude", rendered)
+        self.assertIn("codex", rendered)
+        self.assertTrue(any(word in rendered for word in ("不明", "利用可能", "設定不整合", "利用不可")))
+
+    def test_corrupt_current_run_does_not_crash_view_or_home(self):
+        run_id = runstore.create_run(self.repo, "corrupt current")
+        with open(runstore.metadata_path(self.repo, run_id), "w", encoding="utf-8") as f:
+            f.write("{ bad json")
+        self.assertIsNone(dashboard.current_task_and_run_view(self.repo)["run"])
+        status, _ = self.get("/")
+        self.assertEqual(status, 200)
+
+    def test_current_task_title_is_html_escaped(self):
+        task_intake.create_task(self.repo, title="<script>alert(1)</script>", goal="x")
+        status, body = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertNotIn("<script>alert(1)</script>", body)
+        self.assertIn("&lt;script&gt;", body)
 
 
 class FailedAndReconciledRunTests(_LiveServerTestCase):

@@ -2980,6 +2980,89 @@ Request Packet経路へそのまま渡せることを実機で確認した
 - persistence/reload（複数revision後の再読み込み、list_tasks）
 - 不正な状態遷移拒否（DISCUSSING/NEEDS_REVISION/APPROVED-again からのapprove、非PROPOSEDからのreject）
 
+## v1.4 Dashboard分散状況可視化 + 日本語人間向け表示（2026-09-14）
+
+### 目的
+
+「今、誰が何をしているか」「どのAIへどれだけ負荷が掛かっているか」
+「なぜそのproviderが選ばれたか」を人間が数秒で把握できるようにする。
+既存の`ThreadingHTTPServer`構成・read-only原則・security modelは維持し、
+新しいWeb frameworkは導入していない。
+
+### Dashboardに追加した6セクション
+
+`agent-flow dashboard`のトップページ（run一覧の上部）に、既存の
+`_page()`/`<section>`パターンをそのまま踏襲した6セクションを追加：
+
+1. **現在のTask / Run** -- `task_intake`のcurrent task（title/state/
+   risk_hint）と、`runstore`のcurrent run（status/risk/selected
+   provider/model/elapsed）。どちらも未着手なら「現在のtaskはありません」
+   /「現在のrunはありません」と表示（クラッシュしない）。
+2. **Pipeline担当** -- 要求整理/Context/実装/レビュー/テストの各stageが
+   Static/Claude/Codex/Task Intake/なし、のいずれかを既存metadataから
+   判定して表示。
+3. **Provider Usage（全run合計）** -- `metrics.collect_runs()`を全run分
+   集計。calls/input/output/cache read/cache creation/cost。
+   **UNKNOWNを0扱いしない**（全runでUNKNOWNならUNKNOWN、1件でも実測が
+   あればその実測分のみ合算）。
+4. **Resource State** -- providerごとにcapacity_hint/source/latest
+   reset/next reset/reset までの残り時間/pressure/provider health。
+5. **Routing Decision** -- 現在runのmetadataから通常担当/実際の担当/
+   再配分あり・なし/理由/riskを表示。
+6. **Session / Long-run State** -- `RunTimeState`からstate/active budget
+   残り/hard_deadline_at/finalization_reserve、PAUSED時はpause理由等。
+
+いずれも既存の`esc()`/`fmt_value()`のみを経由してHTMLへ出力しており、
+新しいHTTPルート・POST/PUT/DELETE・ファイル書き込みは一切追加していない
+（read-only原則・loopback既定・no-auth警告・path検証を弱める変更は
+含まれていない）。
+
+### 日本語人間向け表示（human_labels.py）
+
+新モジュール[human_labels.py](tools/agent_flow/human_labels.py)が、
+`LOW/MEDIUM/HIGH/UNKNOWN`・`RUNNING/PAUSED/FINALIZING/DONE/FAILED/
+HUMAN_REQUIRED`・`NORMAL/ELEVATED/HIGH`（reset pressure）・
+`manual/scheduled_reset`・`AVAILABLE/MISCONFIGURED/UNAVAILABLE/UNKNOWN`
+（provider health）・`DISCUSSING/PROPOSED/NEEDS_REVISION/APPROVED`
+（task state）を日本語ラベルへ変換する。**生の値は常に併記**
+（例: `"不明 (UNKNOWN)"`）し、置き換えない -- 既存automation・JSON出力・
+metadata.json・configの内部値には一切影響しない（`--json`出力は無変更）。
+未知の値は例外を投げず`"value (value)"`にfallbackする。
+
+`agent-flow status`・`agent-flow resource status`・
+`agent-flow resource schedule status`・`doctor`・Dashboardの該当箇所へ
+この`human_labels`を適用した。
+
+### Codex実行 profile の per-invocation制御
+
+[codex_adapter.py](tools/agents/codex_adapter.py)の`invoke()`に
+`reasoning_effort`引数を追加。`codex exec`には専用の
+`--reasoning-effort`フラグが存在しない（`codex exec --help`で確認済み）
+ため、汎用の`-c model_reasoning_effort="<value>"`オーバーライドを使って
+invocation単位で指定する。`~/.codex/config.toml`は一切書き換えない
+（既存のglobal defaultはそのまま）。
+
+### 実Codex呼び出しによる開発分担の実証
+
+今回の主目的の一つ「Claude週間枠を温存し通常実装をCodexへ寄せる」を
+実際に実行して検証した：
+
+- `agent-flow resource set claude --capacity low` /
+  `agent-flow resource set codex --capacity high` で運用上のcapacity
+  hintを更新（既存reset scheduleは変更していない）。
+- Dashboard実装（`dashboard.py`の6セクション追加 + `test_dashboard.py`
+  への21テスト追加）を、実際に`codex exec -m gpt-5.6-sol -c
+  model_reasoning_effort="low"`で1回invocationし、Codexに実装させた。
+  実測usage: input_tokens=692894 (うちcached_input_tokens=620416)、
+  output_tokens=8658、reasoning_output_tokens=1136。
+- `human_labels.py`本体とCLI/doctor.pyへの日本語ラベル配線はClaude自身
+  が直接実装した（既存の多数の人間向け出力箇所へ横断的に触れる
+  設計判断のため）。
+- Codexの出力は実際に`./tools/agent-flow selftest`・
+  `python3 -m unittest tools.tests.test_dashboard`・実HTTPリクエストで
+  検証し、未使用import 2件（`routing`/`reset_schedule`）をClaude側で
+  除去した以外は無修正でPASSした。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

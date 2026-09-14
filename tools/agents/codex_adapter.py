@@ -115,6 +115,7 @@ def invoke(
     sandbox: str = "workspace-write",
     approval: str = "never",
     model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
     timeout: Optional[float] = 3600,
 ) -> CodexInvocation:
     if not is_available():
@@ -129,6 +130,15 @@ def invoke(
     ]
     if model:
         args += ["-m", model]
+    if reasoning_effort:
+        # No dedicated --reasoning-effort flag exists on `codex exec`
+        # (confirmed via `codex exec --help` on codex-cli 0.147.0); the
+        # documented way to set it per-invocation is the generic -c
+        # override onto the same dotted config key the CLI reads from
+        # config.toml (`model_reasoning_effort`). This is deliberately
+        # per-invocation only -- it never writes to config.toml itself,
+        # so it cannot silently change the host's own default profile.
+        args += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
 
     result = run_logged(args, cwd=repo_root, log_path=log_path, stdin_text=prompt, timeout=timeout)
 
