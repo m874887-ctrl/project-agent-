@@ -79,6 +79,17 @@ let spectatorFocus=null;
 // (each unit's own accumulated intel). This module only decides *when*
 // to call spectatorStep() and how to display what it reports back.
 let spectatorMode=false,spectatorPaused=true,spectatorSpeed=1,spectatorTimerId=null,spectatorLast=null,spectatorEvents=[];
+// Stalemate note (display-only): tracks the last TU any side actually
+// exchanged fire or forced a capture/surrender/disarm, purely from the
+// already-public spectatorLast.cmd stream -- never reads engine state that
+// isn't already surfaced, and changes nothing about Game.ai()'s decisions.
+// On the narrow prototype map a side can run out of contact entirely (last
+// survivors hidden, or infantry with no AT support left facing an armored
+// holdout) and simply scan forever; this only tells the human watching why
+// the map looks idle instead of leaving 8x/16x looking frozen or broken.
+const COMBAT_CMDS=new Set(['fire','suppress','at','assault','capture','disarm','surrender','snipe']);
+let lastCombatTU=0;
+const STALEMATE_TU=300;
 function unitLabel(id){const u=g.units.find(x=>x.id===id);return u?`${shortLabel(u)} ${U[u.type].name}（${u.side===0?'西方':'東方'}）`:id}
 // Captures level AND current (actively observed vs last-known-but-not-
 // currently-confirmed) per contact, plus q/r, so diffIntel() can report
@@ -131,6 +142,7 @@ function doSpectatorStep(steps=1){
     // what actually happened to the clock.
     result.delay=pre&&actor?actor.next-pre.next:result.cost;
     result.from=pre?{q:pre.q,r:pre.r}:null;
+    if(COMBAT_CMDS.has(result.cmd))lastCombatTU=g.time;
     spectatorLast=result;
     for(const c of changes)spectatorEvents.unshift(`[${g.time} TU] ${c}`);
   }
@@ -236,7 +248,9 @@ function renderSpectatorStatus(){
     const ready=g.ready();
     const nextText=ready.length?ready.map(u=>`${unitLabel(u.id)}（${u.next} TU）`).join('、'):'（なし）';
     const actionName={...names,move:'移動'}[r.cmd]||r.cmd;
-    $('spectator-status').innerHTML=`<div><b>${unitLabel(r.unit)}</b> が <b>${actionName}</b>${detail} を実行（消費 ${r.delay} TU・次回行動 ${actor?actor.next:'?'} TU）</div><div>現在 ${g.time} TU ／ 次に行動可能：${nextText}</div>`;
+    const idle=g.time-lastCombatTU;
+    const stalemateNote=g.winner===null&&idle>=STALEMATE_TU?`<div class="stalemate-note">⚠ 膠着状態：直近 ${idle} TUで交戦がありません。残存部隊が発見し合えない、または対戦車手段が尽きている可能性があります（狭いmapでの既知の制約）。</div>`:'';
+    $('spectator-status').innerHTML=`<div><b>${unitLabel(r.unit)}</b> が <b>${actionName}</b>${detail} を実行（消費 ${r.delay} TU・次回行動 ${actor?actor.next:'?'} TU）</div><div>現在 ${g.time} TU ／ 次に行動可能：${nextText}</div>${stalemateNote}`;
   }
   $('spectator-events').innerHTML=spectatorEvents.length?spectatorEvents.map(s=>`<div>${s}</div>`).join(''):'<div>まだdetection状態の変化はありません。</div>';
 }
@@ -318,10 +332,10 @@ $('mapmode').onchange=()=>{hover=null;target=null;render();message($('mapmode').
 $('attackmode').onchange=()=>{plan.setKind($('attackmode').value);hover=null;aiming=false;render()};
 $('help').onclick=()=>$('guide').showModal();
 $('save').onclick=()=>{try{localStorage.setItem('hex-front-v1',g.serialize());message('戦況を保存しました。予定は保存に含まれません。')}catch{message('保存できません。')}};
-$('load').onclick=()=>{try{const s=localStorage.getItem('hex-front-v1');if(!s)throw Error('保存がありません');g=new Game().restore(s);choose(g.live(0)[0].id);message('戦況を読み込みました。')}catch(e){message(e.message)}};
-$('reset').onclick=()=>{if(confirm('現在の戦況を破棄して再開始しますか？')){g=new Game();choose(g.ready()[0].id);message('作戦を再開始しました。')}};
+$('load').onclick=()=>{try{const s=localStorage.getItem('hex-front-v1');if(!s)throw Error('保存がありません');g=new Game().restore(s);lastCombatTU=g.time;choose(g.live(0)[0].id);message('戦況を読み込みました。')}catch(e){message(e.message)}};
+$('reset').onclick=()=>{if(confirm('現在の戦況を破棄して再開始しますか？')){g=new Game();lastCombatTU=0;choose(g.ready()[0].id);message('作戦を再開始しました。')}};
 $('spectator-toggle').onclick=()=>{
-  spectatorMode=!spectatorMode;spectatorPaused=true;stopSpectatorTimer();spectatorLast=null;spectatorEvents=[];spectatorFocus=null;
+  spectatorMode=!spectatorMode;spectatorPaused=true;stopSpectatorTimer();spectatorLast=null;spectatorEvents=[];spectatorFocus=null;lastCombatTU=g.time;
   document.body.classList.toggle('spectator-active',spectatorMode);
   $('spectator-toggle').setAttribute('aria-pressed',spectatorMode?'true':'false');
   $('spectator-bar').hidden=!spectatorMode;
