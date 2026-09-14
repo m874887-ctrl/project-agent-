@@ -1,13 +1,17 @@
 import {Game} from './engine.mjs';
 import {T,U,E,P,SHORT,dist,key,DIR} from './data.mjs';
 import {MovePlan,moveOptions,attackOptions,projectMove} from './preview.mjs';
+// Experimental Medium Map opt-in (?map=medium), for comparing against the
+// default small map without replacing it. Game.ai()/engine.mjs are
+// unchanged either way -- only the battlefield/scenario module differs.
+const SCENARIO=new URLSearchParams(location.search).get('map')==='medium'?await import('./scenario_medium.mjs'):undefined;
 
 const $=id=>document.getElementById(id);
 const facingNames=['東','南東','南西','西','北西','北東'];
 const modes={fire:'通常射撃',suppress:'制圧射撃',at:'対戦車射撃'};
 const stateNames={ready:'準備完了',transport:'輸送状態',deploying:'展開中',reloading:'再装填中',packing:'撤収中'};
 const names={ambush:'待ち伏せ',wait:'待機',scan:'索敵',hide:'隠匿',move:'移動先を指定',fire:'通常射撃',suppress:'制圧射撃',at:'対戦車射撃',assault:'肉薄攻撃',split:'6人分割',merge:'再統合',dig:'塹壕構築',clear:'地雷除去',breach:'爆破突破',bridge:'橋設置／破壊',repair:'応急修理',deploy:'展開',pack:'撤収',resupply:'弾薬補給',recruit:'補充人員生成',load:'人員搭載',replace:'人員交代',heal:'治療',capture:'占領',surrender:'降伏勧告',disarm:'武装破壊',wire:'通信線接続',smoke:'煙幕',snipe:'通信要員狙撃'};
-let g=new Game(),selected=g.ready()[0].id,target=null,plan=new MovePlan(g,selected),aiming=false,hover=null;
+let g=new Game(1947,SCENARIO),selected=g.ready()[0].id,target=null,plan=new MovePlan(g,selected),aiming=false,hover=null;
 let movement=new Map(),attacks=new Set(),projection=null,cacheKey='';
 // Human-readable unit labels (display only -- internal unit.id/type/save
 // format are untouched). typeIndex() is derived purely from the stable
@@ -206,6 +210,22 @@ function renderSpectator(){
   renderSpectatorStatus();
   $('log').innerHTML=g.log.map(s=>`<div>${humanize(s)}</div>`).join('');
 }
+// Spectator-only HP/status tag: HP scaled to a /10 bar plus short flags for
+// the same four conditions Game.ai()'s own "degraded" check already reads
+// (severe, suppressedUntil, all pp exhausted, mobility===2) -- no new state
+// concept is invented, this only formats existing engine fields for a quick
+// glance. Called exclusively from renderSpectatorMap(); renderMap() (normal
+// play) never calls this and never draws enemy units at all, so normal
+// play's FOW is untouched by construction, not by a runtime check here.
+function spectatorTag(v){
+  const bar=Math.max(0,Math.min(10,Math.round(v.hp/g.maxHP(v)*10)));
+  const flags=[];
+  if(v.severe)flags.push('重');
+  if(v.suppressedUntil>g.time)flags.push('制');
+  if(U[v.type].weapon&&v.pp.fire===0&&v.pp.suppress===0&&v.pp.at===0)flags.push('弾切');
+  if(v.mobility===2)flags.push('停');
+  return {text:`${bar}/10${flags.length?' '+flags.join(''):''}`,low:bar<=3};
+}
 function renderSpectatorMap(){
   let svg='';
   for(const c of Object.values(g.map)){
@@ -222,8 +242,8 @@ function renderSpectatorMap(){
   // .intel (see engine.mjs). Showing both sides here does not give either
   // side's AI any information it would not otherwise have.
   for(const v of g.live()){
-    const p=pos(v),isActor=spectatorLast&&spectatorLast.unit===v.id,isFocus=spectatorFocus===v.id;
-    svg+=`<g data-current-unit="${v.id}" class="${isActor?'spectator-actor':''}">${isFocus?`<circle cx="${p.x}" cy="${p.y}" r="21" fill="none" stroke="#6fb3ff" stroke-width="2" stroke-dasharray="3 3"/>`:''}<circle cx="${p.x}" cy="${p.y}" r="16" fill="${v.side===0?'#173e37':'#3e2321'}" stroke="${v.side===0?'#91b6a0':'#e0958a'}" stroke-width="2"/><text x="${p.x}" y="${p.y+5}" text-anchor="middle" fill="#e3eee4" font-size="13" font-weight="bold">${SHORT[v.type]||U[v.type].symbol}</text>${arrow(v,v.facing,v.side===0?'#f6e2ae':'#f2b79a')}</g>`;
+    const p=pos(v),isActor=spectatorLast&&spectatorLast.unit===v.id,isFocus=spectatorFocus===v.id,tag=spectatorTag(v);
+    svg+=`<g data-current-unit="${v.id}" class="${isActor?'spectator-actor':''}">${isFocus?`<circle cx="${p.x}" cy="${p.y}" r="21" fill="none" stroke="#6fb3ff" stroke-width="2" stroke-dasharray="3 3"/>`:''}<circle cx="${p.x}" cy="${p.y}" r="16" fill="${v.side===0?'#173e37':'#3e2321'}" stroke="${v.side===0?'#91b6a0':'#e0958a'}" stroke-width="2"/><text x="${p.x}" y="${p.y+5}" text-anchor="middle" fill="#e3eee4" font-size="13" font-weight="bold">${SHORT[v.type]||U[v.type].symbol}</text>${arrow(v,v.facing,v.side===0?'#f6e2ae':'#f2b79a')}<text x="${p.x}" y="${p.y+27}" text-anchor="middle" fill="${tag.low?'#f1ac70':'#c8d1c0'}" font-size="9">${tag.text}</text></g>`;
   }
   if(spectatorLast&&spectatorLast.cmd==='fire'&&spectatorLast.params?.q!==undefined){
     const t=pos(spectatorLast.params);
@@ -332,8 +352,8 @@ $('mapmode').onchange=()=>{hover=null;target=null;render();message($('mapmode').
 $('attackmode').onchange=()=>{plan.setKind($('attackmode').value);hover=null;aiming=false;render()};
 $('help').onclick=()=>$('guide').showModal();
 $('save').onclick=()=>{try{localStorage.setItem('hex-front-v1',g.serialize());message('戦況を保存しました。予定は保存に含まれません。')}catch{message('保存できません。')}};
-$('load').onclick=()=>{try{const s=localStorage.getItem('hex-front-v1');if(!s)throw Error('保存がありません');g=new Game().restore(s);lastCombatTU=g.time;choose(g.live(0)[0].id);message('戦況を読み込みました。')}catch(e){message(e.message)}};
-$('reset').onclick=()=>{if(confirm('現在の戦況を破棄して再開始しますか？')){g=new Game();lastCombatTU=0;choose(g.ready()[0].id);message('作戦を再開始しました。')}};
+$('load').onclick=()=>{try{const s=localStorage.getItem('hex-front-v1');if(!s)throw Error('保存がありません');g=new Game(1947,SCENARIO).restore(s);lastCombatTU=g.time;choose(g.live(0)[0].id);message('戦況を読み込みました。')}catch(e){message(e.message)}};
+$('reset').onclick=()=>{if(confirm('現在の戦況を破棄して再開始しますか？')){g=new Game(1947,SCENARIO);lastCombatTU=0;choose(g.ready()[0].id);message('作戦を再開始しました。')}};
 $('spectator-toggle').onclick=()=>{
   spectatorMode=!spectatorMode;spectatorPaused=true;stopSpectatorTimer();spectatorLast=null;spectatorEvents=[];spectatorFocus=null;lastCombatTU=g.time;
   document.body.classList.toggle('spectator-active',spectatorMode);
