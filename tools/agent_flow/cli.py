@@ -13,8 +13,8 @@ from typing import Optional
 from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
-    model_audit, packet, preflight, provider_fallback, reset_schedule, resource_rebalance, routing, run_time,
-    runstore, status_sync, templates,
+    model_audit, packet, preflight, provider_fallback, provider_health, reset_schedule, resource_rebalance,
+    routing, run_time, runstore, status_sync, templates,
 )
 from .logging_util import run_logged
 
@@ -936,7 +936,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     _print(f"git status:\n{status_short or '  (クリーン)'}")
     _print(f"lock      : {lock_status}")
     _print(f"claude CLI: {'あり' if claude_adapter.is_available() else 'なし'}")
-    _print(f"codex CLI : {'あり' if codex_adapter.is_available() else 'なし'}")
+    codex_health = provider_health.health_map().get("codex")
+    _print(f"codex CLI : {'あり' if codex_adapter.is_available() else 'なし'}"
+           f"{f' / health={codex_health.status}' if codex_health else ''}")
     _print(f"clipboard : read={clipboard.available_read_backend() or 'なし'} write={clipboard.available_write_backend() or 'なし'}")
     _print_resource_state(repo_root, config)
     if current:
@@ -1334,6 +1336,17 @@ def cmd_implement(args: argparse.Namespace) -> int:
                     f"このファイルをCodexへ渡してください: `{prompt_path}`\n"
                 )
                 runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
+            elif _codex_health_block(repo_root, run_id, prompt_path):
+                # v1.3 Provider Health preflight: the CLI exists but is
+                # demonstrably broken locally, so the call would fail
+                # anyway (the original incident burned a whole task on an
+                # HTTP 400 from a pinned model). Stop explicitly instead:
+                # never silently fall back to Claude (that would break the
+                # LOW-risk "Claude calls = 0" invariant this project's
+                # routing exists to hold), and never auto-repair the
+                # provider's config -- _codex_health_block has already
+                # recorded the reason and the suggested human actions.
+                pass
             else:
                 log_path = runstore.run_path(repo_root, run_id, "codex_output.log")
                 last_msg_path = runstore.run_path(repo_root, run_id, "codex_last_message.md")
@@ -2493,6 +2506,42 @@ SESSION_DEADLINE_EXIT_CODE = 11
 SESSION_FINALIZING_EXIT_CODE = 12
 
 
+def _codex_health_block(repo_root: str, run_id: str, prompt_path: str) -> bool:
+    """v1.3: returns True (and records why) when Codex is present on PATH
+    but definitively broken locally, so the caller must not invoke it.
+
+    Only MISCONFIGURED blocks here -- a missing CLI is already handled by
+    the caller's own is_available() branch, and UNKNOWN (the normal state
+    for a healthy-looking install) never blocks: an unproven provider is
+    not a failed one. Deliberately does not fall back to Claude and does
+    not touch the provider's configuration; it reports and stops."""
+    health = provider_health.health_map().get("codex")
+    if health is None or health.status != provider_health.MISCONFIGURED:
+        return False
+
+    advisory_lines = "\n".join(f"- {a}" for a in health.advisories) or "- （具体的な対処提案はありません）"
+    post = (
+        f"# Post-implement\n\n実行者: CODEX（未実行）\n\n"
+        f"## PROVIDER_HEALTH: {health.status}\n\n"
+        f"{health.reason}\n\n"
+        f"`codex` CLIは存在しますが、この状態では呼び出しても失敗するため実行していません。\n"
+        f"AI呼び出しは行っていません（コストは発生していません）。\n\n"
+        f"### 人間による対処が必要です\n\n{advisory_lines}\n\n"
+        f"agent-flowは設定の自動書き換え・model変更・CLIのアップグレードを行いません。\n"
+        f"Claudeへの自動fallbackも行いません（LOW riskタスクのClaude呼び出し0件方針を維持するため）。\n\n"
+        f"手動で実行する場合はこのファイルをCodexへ渡してください: `{prompt_path}`\n"
+    )
+    runstore.write_run_file(repo_root, run_id, "post_codex.md", post)
+    runstore.update_metadata(
+        repo_root, run_id,
+        codex_provider_health=health.status,
+        codex_provider_health_reason=health.reason,
+    )
+    _print(f"[PROVIDER_HEALTH] codex: {health.status} -- {health.reason}")
+    _print("codexを呼び出さずに停止しました。自動修復・自動fallbackは行いません。")
+    return True
+
+
 def _resolve_provider_with_rebalance(risk: str, config: dict):
     """v1 Reset-Aware Resource Rebalance: the single place both mode
     selection (_resolve_run_mode) and provider selection (_run_fast_path)
@@ -2504,9 +2553,16 @@ def _resolve_provider_with_rebalance(risk: str, config: dict):
     alternate has HIGH reset pressure (see resource_rebalance.py for why
     LOW/HIGH risk are never touched). Returns (decision, rebalance_result);
     the effective provider to use is rebalance_result.selected_provider.
+
+    v1.3: the real provider-health map is passed in, so a reset-pressure
+    reroute can never send work to a definitively broken provider. Health
+    only ever suppresses a reroute here -- the risk-based routing decision
+    itself (LOW->codex, HIGH->claude) is untouched by it.
     """
     decision = routing.select_executor(risk, config)
-    rebalance_result = resource_rebalance.rebalance(decision, config)
+    rebalance_result = resource_rebalance.rebalance(
+        decision, config, health=provider_health.health_map(),
+    )
     return decision, rebalance_result
 
 
@@ -3307,9 +3363,11 @@ def _cmd_resource_status(args: argparse.Namespace) -> int:
     repo_root = find_repo_root()
     config = _load_config(repo_root)
     _print("RESOURCE STATE")
+    healths = provider_health.health_map()
     for provider in (routing.PROVIDER_CLAUDE, routing.PROVIDER_CODEX):
         pressure = resource_rebalance.reset_pressure(config, provider)
         schedule = config_mod.reset_schedule_config(config, provider)
+        health = healths.get(provider)
         reset_display = pressure.reset_at or "未設定"
         if pressure.hours_until_reset is not None and pressure.hours_until_reset > 0:
             h = int(pressure.hours_until_reset)
@@ -3325,6 +3383,10 @@ def _cmd_resource_status(args: argparse.Namespace) -> int:
         _print(f"    reset (next) : {reset_display}")
         _print(f"    pressure     : {pressure.pressure}")
         _print(f"    source       : {pressure.source or '未設定'}")
+        if health:
+            _print(f"    health       : {health.status} -- {health.reason}")
+            for advisory in health.advisories:
+                _print(f"      ! {advisory}")
         if schedule:
             _print(f"    updated      : {pressure.updated_at or '未設定'}")
         else:

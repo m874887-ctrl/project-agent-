@@ -33,7 +33,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import config as config_mod, resource_rebalance, run_time, runstore, runtime_adapter
+from . import config as config_mod, provider_health, resource_rebalance, run_time, runstore, runtime_adapter
 
 UNKNOWN = "unknown"
 CHECK_TIMEOUT_SECONDS = 3.0
@@ -194,7 +194,24 @@ def check_resource_state(repo_root: str, config: dict) -> list:
     is in progress. `found=True` here means "informational, nothing
     missing" -- these checks never fail doctor, they only report state."""
     results = []
+    healths = provider_health.health_map()
     for provider in ("claude", "codex"):
+        health = healths.get(provider)
+        if health is not None:
+            # v1.3 Provider Health preflight: "the CLI exists" is not the
+            # same question as "a call would work". found=False marks a
+            # definitively broken provider so it stands out in the report;
+            # UNKNOWN (nothing visibly wrong, unprovable without a real
+            # call) is reported as found -- see provider_health.py.
+            results.append(CheckResult(
+                category="resource", name=f"health.{provider}",
+                found=not health.blocks_opportunistic_routing,
+                detail=f"{health.status} ({health.reason})",
+                notes=([f"CLI: {health.cli_path or '未検出'} version={health.cli_version or '不明'}"]
+                       + ([f"configured model: {health.configured_model} ({health.config_path})"]
+                          if health.configured_model else [])
+                       + list(health.advisories)),
+            ))
         pressure = resource_rebalance.reset_pressure(config, provider)
         schedule = config_mod.reset_schedule_config(config, provider)
         notes = [f"reset_at: {pressure.reset_at or '未設定'}", pressure.reason]

@@ -173,12 +173,24 @@ class RebalanceResult:
         }
 
 
-def rebalance(decision: "routing.RoutingDecision", config: dict, *, now: Optional[str] = None) -> RebalanceResult:
+def rebalance(
+    decision: "routing.RoutingDecision", config: dict, *, now: Optional[str] = None,
+    health: Optional[dict] = None,
+) -> RebalanceResult:
     """Takes routing.select_executor()'s normal decision and applies
     reset-aware reallocation on top of it, or leaves it untouched.
     Always computes and returns both providers' reset pressure (for
     status/doctor visibility and decision-metadata recording) even when
-    it does not change anything."""
+    it does not change anything.
+
+    `health` (v1.3, optional) is a {provider: provider_health.ProviderHealth}
+    map. It can only ever *suppress* a reroute toward a definitively
+    broken provider (UNAVAILABLE/MISCONFIGURED) -- spare capacity on a
+    provider that cannot run anything is not a reason to send work there.
+    It never creates a reroute, never overrides the risk-based decision,
+    and UNKNOWN is never treated as broken. Omitting it (the default)
+    disables health gating entirely, which is exactly the pre-v1.3
+    behavior."""
     claude_pressure = reset_pressure(config, "claude", now=now)
     codex_pressure = reset_pressure(config, "codex", now=now)
     pressures = {"claude": claude_pressure, "codex": codex_pressure}
@@ -198,6 +210,15 @@ def rebalance(decision: "routing.RoutingDecision", config: dict, *, now: Optiona
         return RebalanceResult(
             selected_provider=normal, normal_provider=normal, applied=False,
             reason=f"{other} reset pressure is {other_pressure.pressure} (not HIGH) -- keeping normal routing",
+            risk=decision.risk, pressures=pressures,
+        )
+
+    other_health = (health or {}).get(other)
+    if other_health is not None and other_health.blocks_opportunistic_routing:
+        return RebalanceResult(
+            selected_provider=normal, normal_provider=normal, applied=False,
+            reason=f"{other} reset pressure is HIGH but its provider health is {other_health.status} "
+                   f"({other_health.reason}) -- 余っている枠を理由にした振り替えは行いません",
             risk=decision.risk, pressures=pressures,
         )
 

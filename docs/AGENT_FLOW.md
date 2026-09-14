@@ -2756,6 +2756,100 @@ v1.1と同様、Claude Code CLI / Codex CLIのいずれにも、実際のquota
 schedule *時刻* から次回resetを計算するのみで、実際のquota消費量
 そのものの自動取得は引き続き範囲外。
 
+## v1.3 Provider Health preflight（2026-09-14）
+
+「CLIが存在する」ことと「実際に呼び出せる」ことは別問題である、という
+一点だけを扱う。過去のdogfoodで、`codex`はPATH上にあり`codex --version`
+も通るのに、ホストの`~/.codex/config.toml`が当時のcodex-cliで使えない
+modelをpinしていたため、実際の呼び出しが全てHTTP 400で失敗し、task
+1件分を失った。既存のcheck（PATH有無）はこれを一切検出できなかった。
+
+### 4状態の分類（[provider_health.py](tools/agent_flow/provider_health.py)）
+
+| status | 意味 |
+| --- | --- |
+| `UNAVAILABLE` | CLIがPATH上に存在しない |
+| `MISCONFIGURED` | CLIは存在するが現に壊れている（`--version`が失敗する、config.tomlが構文エラー） |
+| `UNKNOWN` | ローカルの確認は全て通ったが、実際の呼び出し成功は証明できない（正常時の既定状態） |
+| `AVAILABLE` | 実呼び出しの成功という証拠専用。**static checkからは決して返さない** |
+
+### なぜAVAILABLEにならないのか
+
+あるmodelが使えるかを決めるのはprovider側のserverであって、この
+マシン上の何かではない。pinされたmodelは、存在しないかもしれないし、
+別のtier限定かもしれないし、CLI出荷後に廃止されたかもしれない。
+ローカルの設定ファイルにある`model = "x"`は*意図*の表明であって
+*能力*の証明ではない。そこからAVAILABLEを主張することは、元の事故を
+引き起こしたのと全く同じ推測になる。よってstatic preflightが正直に
+言える最良の状態はUNKNOWN（「目に見える異常はない」）であり、
+AVAILABLEの証明には実model呼び出しが必要だが、このmoduleはそれを
+明示的に禁じられている（`codex exec`禁止、probe prompt禁止）。
+
+pinされたmodel名は**報告はする**（呼び出しが失敗し始めたとき最初に
+確認すべき場所として）。検証はできないが、提示する価値はあるため。
+
+### 自動修復は一切しない
+
+config.tomlの書き換え、model変更、CLIのupgradeはいずれも行わない。
+判明した対処法はすべて人間向けのadvisoryとして表示するのみ。
+
+### routingとの接続（安全側のみ）
+
+`resource_rebalance.rebalance()`に optional な`health`引数を追加した。
+用途は一つだけ：**明確に壊れているprovider（UNAVAILABLE/MISCONFIGURED）
+へのreset-pressure由来のrerouteを抑止する**こと。「枠が余っている」は
+「何も実行できないproviderへ仕事を振る」理由にはならない。
+
+- rerouteを新たに*作る*ことはない
+- risk基準のrouting判断（LOW→codex、HIGH→claude）には一切干渉しない
+- UNKNOWNは故障扱いしない（「未証明」を「失敗」と同じ扱いにしない）
+- `health`引数を省略すると健全性gateは完全に無効 = v1.2までと同一挙動
+  （既存テストは全て無変更でPASS）
+
+### LOW → Codex zero-Claude-call方針との関係（要件6の調査結果）
+
+v0.11以来、LOW riskは無条件にCodexへ振られる。これは「LOW riskタスクの
+Claude呼び出し0件」というacceptance criterionそのものであり、
+`routing.select_executor()`にはこれを覆す分岐が意図的に存在しない。
+
+Providerが明確に壊れている場合の選択肢を検討した：
+
+1. **Claudeへ自動fallback** — 却下。zero-Claude-call不変条件を、ユーザーの
+   知らないうちに破る。コスト面でも方針面でも黙って変えてよいものではない。
+2. **そのまま呼び出して失敗させる** — 却下。元の事故の再現そのもの。
+3. **明示的に停止して人間へ報告** — 採用。
+
+実装は最小限で、既存の「codex CLIが見つからない」分岐と同じ形にした
+（`cli._codex_health_block`）。MISCONFIGUREDのときのみ、codexを呼ばずに
+`post_codex.md`へ理由・対処案・手動実行用promptのパスを書き出して停止する。
+UNAVAILABLEは既存分岐がすでに担当しているため変更なし。UNKNOWNは
+一切blockしない。AI呼び出しを行わないためコストも発生しない。
+
+### Visibility
+
+- `agent-flow doctor` — `health.claude` / `health.codex` として status・
+  理由・CLI path・version・pinされたmodel・advisoryを表示。明確に壊れて
+  いる場合のみ`[--]`で目立たせる（doctorをfailさせはしない）。
+- `agent-flow status` — `codex CLI : あり / health=UNKNOWN` の形で1行。
+- `agent-flow resource status` — provider毎にhealthとadvisoryを表示。
+- Dashboardは改修していない。
+
+### テスト
+
+20テスト追加（計631、全PASS）。PATH検索・`--version` probe・config位置は
+すべて注入可能な seam にしてあるため、実ホストのCLI状態に依存せず
+決定論的に全分岐を検証できる。AI呼び出しはゼロ。
+
+- CLIなし → UNAVAILABLE
+- version取得成功 → UNKNOWN（AVAILABLEにならないことを明示的に検証）
+- version非ゼロ終了／例外 → MISCONFIGURED
+- config.toml構文エラー → MISCONFIGURED
+- pinされたmodelがadvisoryとして出るが検証はされない（事故の再現形）
+- health不良時のReset-Aware reroute抑止（MISCONFIGURED/UNAVAILABLE）
+- UNKNOWNではreroute抑止されない
+- `health`省略時はv1.2と同一挙動
+- HIGH/LOWのrouting不変、`select_executor`がhealthに影響されないこと
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび
