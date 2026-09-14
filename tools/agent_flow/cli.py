@@ -14,7 +14,7 @@ from . import (
     benchmark, classify, clipboard, codex_activity, config as config_mod, context_reducer, dashboard, deadline,
     doctor, escalation, failure_classify, fingerprint, gitutil, local_preprocessor, lock, metrics as metrics_mod,
     human_labels, model_audit, packet, preflight, provider_fallback, provider_health, reset_schedule,
-    resource_rebalance, routing, run_time, runstore, status_sync, task_intake, templates,
+    resource_rebalance, routing, run_time, runstore, status_sync, task_bridge, task_intake, templates,
 )
 from .logging_util import run_logged
 
@@ -3382,7 +3382,7 @@ def _print_proposal(proposal, *, header: Optional[str] = None) -> None:
     if header:
         _print(header)
     _print(f"task_id  : {proposal.task_id}")
-    _print(f"state    : {proposal.state}")
+    _print(f"状態     : {human_labels.label_task_state(proposal.state)}")
     _print(f"version  : {proposal.version}")
     _print(f"title    : {proposal.title or '(未設定)'}")
     _print(f"goal     : {proposal.goal or '(未設定)'}")
@@ -3395,7 +3395,7 @@ def _print_proposal(proposal, *, header: Optional[str] = None) -> None:
     _print(f"acceptance:")
     for a in proposal.acceptance:
         _print(f"  - {a}")
-    _print(f"risk_hint: {proposal.risk_hint}")
+    _print(f"risk_hint: {human_labels.label_risk(proposal.risk_hint)}")
     _print(f"open_questions:")
     for q in proposal.open_questions:
         _print(f"  - {q}")
@@ -3411,6 +3411,26 @@ def cmd_task_create(args: argparse.Namespace) -> int:
     _print_proposal(proposal, header=f"task作成: {proposal.task_id}")
     if proposal.state == task_intake.DISCUSSING:
         _print("\n(goalが未設定のためDISCUSSING状態です。`agent-flow task revise` でgoalを追加してください。)")
+    return 0
+
+
+def cmd_task_import(args: argparse.Namespace) -> int:
+    repo_root = _task_repo_root()
+    raw_text = _read_text_source(
+        inline=None, file_path=args.file, use_clipboard=False,
+        label="Task Proposal (exchange envelope)",
+    )
+    if not raw_text.strip():
+        _print("importする内容が空です。--file または標準入力で渡してください。")
+        return 1
+    try:
+        proposal = task_bridge.import_proposal(repo_root, raw_text)
+    except task_bridge.BridgeValidationError as exc:
+        _print(f"importを拒否しました: {exc}")
+        return 1
+    _print_proposal(proposal, header=f"外部proposalをimportしました: {proposal.task_id}")
+    _print("\nこの時点では承認・実行はされていません。内容を確認し、必要なら"
+           "`agent-flow task revise` で修正した上で `agent-flow task approve` を実行してください。")
     return 0
 
 
@@ -3541,11 +3561,11 @@ def cmd_task(args: argparse.Namespace) -> int:
     dispatch = {
         "create": cmd_task_create, "show": cmd_task_show, "list": cmd_task_list,
         "revise": cmd_task_revise, "reject": cmd_task_reject, "approve": cmd_task_approve,
-        "history": cmd_task_history, "to-packet": cmd_task_to_packet,
+        "history": cmd_task_history, "to-packet": cmd_task_to_packet, "import": cmd_task_import,
     }
     handler = dispatch.get(subcmd)
     if handler is None:
-        _print("サブコマンドを指定してください: create, show, list, revise, reject, approve, history, to-packet")
+        _print("サブコマンドを指定してください: create, show, list, revise, reject, approve, history, to-packet, import")
         return 1
     return handler(args)
 
@@ -4186,6 +4206,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_task_to_packet.add_argument("task_id", nargs="?", default=None)
     p_task_to_packet.add_argument("--out", default=None, help="出力先ファイル（省略時は標準出力）")
     p_task_to_packet.set_defaults(func=cmd_task)
+
+    p_task_import = task_sub.add_parser(
+        "import",
+        help="外部フロントエンド（ChatGPT等）が生成したExchange Envelope（schema_version付きJSON）からTask Proposalを作成する（--fileまたは標準入力）",
+    )
+    p_task_import.add_argument("--file", default=None, help="Exchange EnvelopeをJSONファイルから読み込む（省略時は標準入力）")
+    p_task_import.set_defaults(func=cmd_task_import)
 
     p_resource = sub.add_parser(
         "resource",

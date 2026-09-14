@@ -3063,6 +3063,151 @@ invocation単位で指定する。`~/.codex/config.toml`は一切書き換えな
   検証し、未使用import 2件（`routing`/`reset_schedule`）をClaude側で
   除去した以外は無修正でPASSした。
 
+## v0.1 ChatGPT → Task Intake Bridge（2026-09-14）
+
+### 目的
+
+ChatGPT等の外部会話フロントエンドで仕様を整理したあと、人間が長い
+Claude Code向けプロンプトを手でコピーする手間をなくす、最小の境界を
+追加する。ChatGPT APIは組み込まない -- ChatGPTが生成した構造化JSONを
+人間が1回コピー（またはファイル保存）してagent-flowへ渡せれば十分、
+というのが今回のスコープ。
+
+```
+ChatGPTで会話
+  ↓
+Task Proposal形式のJSON（Exchange Envelope）
+  ↓
+agent-flow task import（新規、今回追加）
+  ↓
+既存Task Intake（v0.1、無変更）: show / revise / reject / approve
+  ↓
+Frozen Execution Spec（既存、無変更）
+  ↓
+Request Packet（既存、無変更）
+  ↓
+既存実行系（agent-flow new、無変更）
+```
+
+既存のTaskProposal / DISCUSSING・PROPOSED・NEEDS_REVISION・APPROVED /
+revision history / approval freeze / Request Packet変換 /
+repo-local persistenceは**一切再実装していない**。今回作ったのは
+「外部フロントエンドが既存Task Intakeへ入るための境界」だけ。
+
+### Exchange Envelope（schema_version付き薄いラッパー）
+
+[task_bridge.py](tools/agent_flow/task_bridge.py)が定義する形式：
+
+```json
+{
+  "schema_version": "1",
+  "proposal": {
+    "title": "...",
+    "goal": "...",
+    "requirements": ["...", "..."],
+    "do_not_change": ["...", "..."],
+    "acceptance": ["...", "..."],
+    "risk_hint": "low|medium|high|unknown",
+    "open_questions": ["...", "..."],
+    "notes": "..."
+  }
+}
+```
+
+`proposal`内のfield名・意味は既存`TaskProposal`とそのまま一致（第三の
+schemaを作っていない）。`schema_version`をトップレベルに置くことで、
+将来versionを追加してもこのBridgeの公開関数のシグネチャを変えずに
+拡張できる。v0.1が対応するのは`"1"`のみ。
+
+### Semantic Preservation（将来拡張の余地のみ、今回は未実装）
+
+将来VERBATIM / SEMANTIC_LOCK / COMPRESSIBLE / MACHINE_ONLYのような
+per-field分類を追加できるよう、envelopeの形（トップレベルに
+`schema_version`、ネストした`proposal`）は拡張を阻害しない構造にして
+ある。**ただし今回はこれらの分類・自動翻訳・自動圧縮のいずれも実装
+していない**（意図的に研究対象として保留）。
+
+### CLI
+
+```bash
+agent-flow task import --file proposal.json
+cat proposal.json | agent-flow task import
+```
+既存の`_read_text_source`（`--file` > inline > stdin、ただし
+importには`--clipboard`もinline引数もない）をそのまま再利用。
+新しいstdin読み込み経路は作っていない。Linux/macOS/Windowsいずれでも
+動作するパイプ/ファイルのみを使用し、環境依存のクリップボード連携は
+必須要件から除外した（既存portable helperの追加利用は今回不要だった）。
+
+### Validation（意味補完なし）
+
+[task_bridge.py](tools/agent_flow/task_bridge.py)の`parse_envelope()`
+がshapeのみを検証する: 不正なJSON、schema_versionの欠落・未対応、
+proposalの欠落・非object、goalの欠落・空文字列・非文字列、list
+fieldの型不一致（文字列以外の要素を含む）、`proposal`内の未知の
+field、`risk_hint`の不正な値、をすべて明示的に拒否する。
+
+goal欠落をAIで推測して埋める、未知のfieldを黙って捨てる、
+risk_hintの不正値を黙って`unknown`へ丸める、といった「勝手な意味
+補完」は一切行わない（内部のtask_intake.revise_taskがすでに未知
+fieldを拒否する設計と一貫させた）。失敗時は`BridgeValidationError`
+を送出し、taskは一切作成されない（部分importは存在しない）。
+
+### 日本語表現保持
+
+Bridgeはどの文字列値も翻訳・要約・言い換えしない。実際に
+「初心者に寄り添うように見せかけて疑問を増やす」という日本語の
+goalと、「不安を煽って離脱を防ぐ」という括弧付き引用を含むnotesを
+importし、その後 approve → to-packet → `agent-flow new --file`まで
+実行し、**Request Packetの本文中で1文字も変化していないこと**を
+実際のCLI出力で目視確認した（後述の実動作確認を参照）。
+
+### Preview優先・承認安全性
+
+`agent-flow task import`は成功しても**PROPOSED状態のTaskProposalを
+作成するだけ**で、承認もAI実行も一切行わない。既存の
+`agent-flow task show` / `revise` / `approve`がそのまま使える状態で
+止まる。コマンド出力にも「この時点では承認・実行はされていません」
+という明示的な注記を毎回表示する。open_questionsが残っている場合の
+`approve`拒否（bypassなし）は既存`task_intake.approve_task()`の挙動
+をそのまま継承しており、Bridge側で別途弱めても強めてもいない。
+
+### Request Packetへの引き渡し
+
+importされたtaskは、既存の`agent-flow task approve` →
+`agent-flow task to-packet --out <path>` → `agent-flow new --file
+<path>`という既存の経路をそのまま使って実行系へ渡せる。Bridge自体は
+Request Packet生成に一切関与しない（`task_intake.render_request_packet_text`
+を無変更のまま呼ぶだけ）。
+
+### 実動作確認
+
+disposableなrepoで実際に確認した：
+1. ChatGPT風の日本語JSON（title/goal/requirements/do_not_change/
+   acceptance/notesすべて日本語）を`--file`でimport → PROPOSED状態で
+   作成、goal等が完全一致することを確認。
+2. 同じJSONをstdin経由（`cat ... | agent-flow task import`）でも
+   import成功を確認。
+3. `agent-flow task approve` → `agent-flow task to-packet --out` →
+   実際にRequest Packetファイルを目視し、日本語文字列が一切変化して
+   いないことを確認。
+4. `agent-flow new --file <packet>`で既存実行系（無変更）が
+   Request Packetを正しく認識することを確認。
+5. `schema_version: "99"`（未対応バージョン）を実CLIでimportし、
+   exit code 1・taskが1件も作成されないこと（import前後で
+   `agent-flow task list`の件数が変化しない）を確認。
+
+### テスト
+
+20テスト追加（計702、全PASS）: valid JSON import / stdin import /
+file import / malformed JSON拒否 / schema_version拒否 / 必須field
+欠落 / 型不正 / 未知field拒否 / 日本語文字列完全保持 /
+open_questions保持 / importだけではapproveされない / importだけでは
+AI実行されない（`runstore.get_current`が変化しない） / revise可能 /
+approve可能 / frozen spec生成 / Request Packet変換 /
+round-tripでの意味内容不変 / persistence/reload / 既存Task Intake
+regression（`test_task_intake.py`が無修正でPASS）。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび
