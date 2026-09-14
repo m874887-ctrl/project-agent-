@@ -1,9 +1,16 @@
-import {createBattlefield, createBases, FRIENDLY_DEPLOYMENT, ENEMY_DEPLOYMENT} from './scenario.mjs';
+import * as STANDARD_SCENARIO from './scenario.mjs';
 import {C,T,W,E,U,P,DIR,key,dist,adjacent,direction,arc} from './data.mjs';
 export class Game{
- constructor(seed=1947){this.seed=seed;this.time=0;this.priority=0;this.units=[];this.map={};this.mines=[];this.wires=[new Set(),new Set()];this.resources=[80,80];this.cp=[10,10];this.log=[];this.serial=0;this.winner=null;this.map=createBattlefield();this.bases=createBases();
- FRIENDLY_DEPLOYMENT.forEach(([t,q,r])=>this.add(t,0,q,r));
- ENEMY_DEPLOYMENT.forEach(([t,q,r])=>this.add(t,1,q,r));this.mines.push({q:14,r:4,type:'at',strength:3,side:1,manager:this.units.find(u=>u.side===1&&u.type==='engineer').id});this.note('灰色の電波 / 1947年。東岸陣地を歩兵で占領せよ。');this.detect(1);}
+ // scenario defaults to the original small map (scenario.mjs) so every
+ // existing call site (new Game(), new Game(seed)) is unaffected; passing a
+ // second argument (e.g. scenario_medium.mjs's exports) selects an
+ // alternate map/deployment/initial-mines set through the same shape,
+ // without engine.mjs hardcoding any one scenario's coordinates.
+ constructor(seed=1947,scenario=STANDARD_SCENARIO){this.seed=seed;this.time=0;this.priority=0;this.units=[];this.map={};this.mines=[];this.wires=[new Set(),new Set()];this.resources=[80,80];this.cp=[10,10];this.log=[];this.serial=0;this.winner=null;this.map=scenario.createBattlefield();this.bases=scenario.createBases();
+ scenario.FRIENDLY_DEPLOYMENT.forEach(([t,q,r])=>this.add(t,0,q,r));
+ scenario.ENEMY_DEPLOYMENT.forEach(([t,q,r])=>this.add(t,1,q,r));
+ for(const m of scenario.INITIAL_MINES||[]){const manager=this.units.find(u=>u.side===m.side&&u.type==='engineer');if(manager)this.mines.push({q:m.q,r:m.r,type:m.type,strength:3,side:m.side,manager:manager.id});}
+ this.note('灰色の電波 / 1947年。東岸陣地を歩兵で占領せよ。');this.detect(1);}
  // Shared read-only legality and cost queries. Execution calls the same methods.
  validateMove(u,p){
   if(U[u.type].fixed&&u.state!=='transport')throw Error('火器を撤収してください');

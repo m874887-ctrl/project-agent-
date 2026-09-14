@@ -43,3 +43,12 @@ export function createBases() {
     {q: 23, r: 4, side: 1, hp: 150, maxHp: 150, recruits: 0},
   ];
 }
+
+// Initial minefields, seeded the same way Game's constructor always has
+// (engine.mjs resolves `manager` to that side's own engineer once units
+// exist). Kept here, per scenario, so an alternate scenario (see
+// scenario_medium.mjs) can place its own without engine.mjs hardcoding
+// small-map coordinates.
+export const INITIAL_MINES = [
+  {q: 14, r: 4, type: 'at', side: 1},
+];
