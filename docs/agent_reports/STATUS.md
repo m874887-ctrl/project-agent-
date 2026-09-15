@@ -9,20 +9,20 @@
 |---|---|---|
 | ゲーム仕様の正本 | `GAME_RULES.md` | **2026-09-10時点で未作成**。存在しない間は`DESIGN.md`（固定仕様・仮仕様・簡略化記録）が最も近い代替。`GAME_RULES.md`が作られたら以後はそちらを正本として扱うこと |
 | 環境・起動・技術構成の引き継ぎ | `docs/AI_HANDOFF.md` | pwd・git情報・依存関係・起動コマンド・テストコマンド・既知の問題を実環境確認済みの値でまとめたもの |
-| Codexの最新実装報告 | `docs/agent_reports/codex/latest.md` | 2026-09-11の移動・攻撃プレビューUI実装ラウンド。詳細記録・Claude QAに基づき報告を整合済み |
+| Codexの最新実装報告 | `docs/agent_reports/codex/latest.md` | 2026-09-16: Ammo Recovery AI v0.1。134/134 PASS、弾切→補給→通常復帰をSpectator確認済み |
 | Claudeの最新QA報告 | `docs/agent_reports/claude/latest.md` | Claudeが直前に何を検証し、何を発見したか |
 
-## 最新報告の整合状態（2026-09-11）
+## 最新報告の整合状態（2026-09-16）
 
-- [Codex最新実装報告](codex/latest.md)を、[UI実装の詳細記録](../UI_PREVIEW_QA.md)と[Claude最新QA](claude/latest.md)に基づいて更新した。latest未更新というプロセス上の指摘に対する文書修正。今回の作業でゲーム・UI・テストコードは変更していない。
-- 実装・Claude QAの記録はともに`npm test` 81/81 PASS、主要ブラウザ操作正常。今回の報告更新ではテスト・ブラウザ操作を再実行していない。
-- Claude報告はQA当時の記録として維持。衛生兵の仕様確認、300ケース比較の独立再検証、全画面幅・タッチ端末確認は完了扱いにしない。
+- [Codex最新実装報告](codex/latest.md): Ammo Recovery AI v0.1。134/134 PASS。完全弾切れ時のみ既存補給源へ戻り、補給後は通常AIへ復帰。
+- [前回Medium配置報告](codex/2026-09-16_medium-contact-gap.md)はアーカイブとして保持。前回配置変更も未コミットのまま保持。
+- Claude最新報告は2026-09-13の過去QA。今回のAmmo Recoveryは未QA。
 
 ## 現在のプロジェクト状態
 
 - Current branch: `experiment/managed-escalation-v0.6`
-- Current HEAD: `191004292e46a256249a2cf46adca0d850d60d0f`
-- 上記は本ファイル整備時点（2026-09-10）の値。**必ず以下のコマンドで最新値を再確認すること**（このファイルの値は更新が追いつかず古くなる可能性がある）:
+- Current HEAD: `3b83e104fcff2522c4a3b39f9b559857833c2aef`
+- 上記は今回確認時点（2026-09-16）の値。**必ず以下のコマンドで最新値を再確認すること**（このファイルの値は更新が追いつかず古くなる可能性がある）:
   ```bash
   git rev-parse --show-toplevel
   git branch --show-current

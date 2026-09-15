@@ -56,7 +56,8 @@ export class Game{
  // the acting unit's decision (see ai()) or null when there is nothing
  // left to do (nothing ready, or the game has already been won).
  spectatorStep(){if(this.winner!==null||!this.tick())return null;if(this.winner!==null||!this.ready().length)return null;return this.ai(this.ready()[0]);}
- path(u,to){const budget=U[u.type].move*(U[u.type].infantry?P[u.posture].move:1)*(u.mobility===1?.5:u.mobility===2?0:1),costs={[key(u)]:0},paths={[key(u)]:[]},queue=[u];while(queue.length){queue.sort((a,b)=>costs[key(a)]-costs[key(b)]);const a=queue.shift();for(const p of adjacent(a)){const cell=this.map[key(p)];if(!cell||this.live().some(v=>v.id!==u.id&&key(v)===key(p)&&(v.side===u.side||(u.intel[v.id]?.current&&u.intel[v.id].level>=2))))continue;let c=T[cell.terrain].move;if(cell.terrain==='trench'&&cell.side!==u.side&&U[u.type].infantry)c=2;const n=costs[key(a)]+c;if(n<=budget&&(costs[key(p)]===undefined||n<costs[key(p)])){costs[key(p)]=n;paths[key(p)]=[...paths[key(a)],p];queue.push(p)}}}return to?{path:paths[key(to)],cost:costs[key(to)]}:{costs,paths}}
+ movementBudget(u){return U[u.type].move*(U[u.type].infantry?P[u.posture].move:1)*(u.mobility===1?.5:u.mobility===2?0:1)}
+ path(u,to,budget=this.movementBudget(u),edgeLimit=Infinity){const costs={[key(u)]:0},paths={[key(u)]:[]},queue=[u];while(queue.length){queue.sort((a,b)=>costs[key(a)]-costs[key(b)]);const a=queue.shift();for(const p of adjacent(a)){const cell=this.map[key(p)];if(!cell||this.live().some(v=>v.id!==u.id&&key(v)===key(p)&&(v.side===u.side||(u.intel[v.id]?.current&&u.intel[v.id].level>=2))))continue;let c=T[cell.terrain].move;if(cell.terrain==='trench'&&cell.side!==u.side&&U[u.type].infantry)c=2;const n=costs[key(a)]+c;if(c<=edgeLimit&&n<=budget&&(costs[key(p)]===undefined||n<costs[key(p)])){costs[key(p)]=n;paths[key(p)]=[...paths[key(a)],p];queue.push(p)}}}return to?{path:paths[key(to)],cost:costs[key(to)]}:{costs,paths}}
  safe(u){return this.time-u.lastShot>=20&&!this.live(1-u.side).some(e=>e.intel[u.id]?.current&&e.intel[u.id].level>=2)}
  damage(u,n){u.hp=Math.max(0,u.hp-n);if(!u.hp){const med=this.live(u.side).find(v=>v.type==='medic'&&!v.emergency&&dist(v,u)<=1);if(U[u.type].infantry&&med){med.emergency=true;u.severe=true;u.hp=this.maxHP(u);this.note(`${u.id} 緊急処置・重症`)}else {u.alive=false;this.note(`${u.id} 戦闘不能`)}}}
  validateShot(u,p,kind='fire'){const d=U[u.type],w=kind==='at'?(d.weapon==='cannon'?W.cannon:d.weapon==='at'?W.at:W.lightAT):W[d.weapon];if(!w)throw Error('武器を装備していません');if(kind==='at'&&u.equipment!=='lightAT'&&d.weapon!=='at'&&d.weapon!=='cannon')throw Error('対戦車装備が必要');if(kind==='suppress'&&d.weapon==='sniper')throw Error('制圧可能な火器が必要');if(u.disarmed)throw Error('武装が破壊されています');if(d.fixed&&u.state!=='ready')throw Error('展開・再装填完了が必要');if(d.fixed&&arc(u,p)>1)throw Error('固定火器の射界外です');if(dist(u,p)>w.range)throw Error('射程外です');if(u.pp[kind]<(kind==='suppress'?2:1))throw Error('弾薬不足');const target=this.live(1-u.side).find(t=>key(t)===key(p));if(kind!=='suppress'&&d.weapon!=='howitzer'&&(!target||!u.intel[target.id]?.current||u.intel[target.id].level<2))throw Error('接触以上の現在位置情報が必要');return {d,w,target};}
@@ -84,7 +85,7 @@ export class Game{
  case 'repair':need(!d.infantry&&u.mobility>0,'機動損傷した車両のみ');u.mobilityUntil=Math.max(this.time,u.mobilityUntil-45);return C.repair;
  case 'deploy':need(d.fixed&&u.state==='transport','輸送状態の固定火器のみ');u.state='deploying';u.stateUntil=this.time+C.deploy;return C.deploy;
  case 'pack':need(d.fixed&&u.state==='ready','準備完了の固定火器のみ');u.state='packing';u.stateUntil=this.time+C.pack;return C.pack;
- case 'resupply':{const source=base||this.live(u.side).find(v=>v.type.startsWith('truck')&&dist(v,u)<=1);need(source,'味方陣地または補給車に隣接してください');need(!base||base.hp>0,'陣地が機能停止しています');let cost=0;for(const [k,max] of Object.entries({fire:6,suppress:4,at:2,smoke:1}))cost+=(max-u.pp[k])*(k==='fire'?1:k==='suppress'?2:3);need(this.resources[u.side]>=cost,'補給物資不足');this.resources[u.side]-=cost;u.pp={fire:6,suppress:4,at:2,smoke:1};return C.resupply+(base?Math.ceil(10*(1-base.hp/base.maxHp)):0);}
+ case 'resupply':{const source=base||this.live(u.side).find(v=>v.type.startsWith('truck')&&dist(v,u)<=1);need(source,'味方陣地または補給車に隣接してください');need(!base||base.hp>0,'陣地が機能停止しています');const info=this.resupplyInfo(u);need(info,'補給物資不足');this.resources[u.side]-=info.cost;u.pp={fire:6,suppress:4,at:2,smoke:1};return C.resupply+(base?Math.ceil(10*(1-base.hp/base.maxHp)):0);}
  case 'recruit':need(base&&base.hp>0&&this.cp[u.side]>=2,'稼働陣地と指揮ポイント2が必要');this.cp[u.side]-=2;base.recruits+=6;return C.reinforce;
  case 'load':need(u.type.startsWith('truck')&&base&&base.recruits>=6&&u.cargo+6<=d.capacity,'陣地に補充人員6人と空き積載が必要');base.recruits-=6;u.cargo+=6;return C.reinforce;
  case 'replace':{const truck=this.live(u.side).find(v=>v.type.startsWith('truck')&&dist(v,u)<=1&&v.cargo>=6);need(d.infantry&&truck&&this.safe(u),'安全な歩兵と補充人員搭載の補給車が必要');truck.cargo-=6;truck.evac+=6;u.severe=false;u.hp=Math.max(u.hp,Math.min(this.maxHP(u)*.8,u.hp+24));return C.reinforce;}
@@ -97,6 +98,30 @@ export class Game{
  case 'equipment':need(base&&E[p.equipment],'陣地で装備を変更できます');u.equipment=p.equipment;return 15;
  case 'smoke':need(u.pp.smoke>0,'煙幕不足');u.pp.smoke--;u.exposure=Math.max(0,u.exposure-30);return 10;
  default:throw Error('未実装の行動です');}}
+ // Read-only resupply eligibility, shared by execution and recovery planning.
+ resupplyInfo(u){
+  const base=this.bases.find(b=>dist(u,b)<=1&&b.side===u.side);
+  const source=base||this.live(u.side).find(v=>v.type.startsWith('truck')&&dist(v,u)<=1);
+  if(!source||base&&base.hp<=0)return null;
+  let cost=0;for(const [k,max] of Object.entries({fire:6,suppress:4,at:2,smoke:1}))cost+=(max-u.pp[k])*(k==='fire'?1:k==='suppress'?2:3);
+  return this.resources[u.side]>=cost?{source,cost}:null;
+ }
+ ammoRecovery(u){
+  if(this.resupplyInfo(u))return {cmd:'resupply',params:{}};
+  const budget=this.movementBudget(u);
+  if(budget<=0)return null;
+  // Same weighted movement graph and known occupancy; only the planning
+  // horizon is extended. Each actual move still uses validateMove()/act().
+  const routes=this.path(u,undefined,Infinity,budget);
+  const destinations=Object.values(this.map).filter(p=>routes.paths[key(p)]?.length&&this.resupplyInfo({...u,q:p.q,r:p.r}));
+  destinations.sort((a,b)=>routes.costs[key(a)]-routes.costs[key(b)]);
+  if(!destinations.length)return null;
+  if(U[u.type].fixed&&u.state!=='transport')return u.state==='ready'?{cmd:'pack',params:{}}:{cmd:'wait',params:{}};
+  const route=routes.paths[key(destinations[0])];
+  const reachable=this.path(u).costs;
+  let end=null;for(const p of route){if(reachable[key(p)]===undefined)break;end=p;}
+  return end?{cmd:'move',params:{...end,facing:direction(u,end)}}:null;
+ }
  ai(u){ // Tactical decisions read only this unit's acquired intelligence; no hidden player coordinate lookup.
  // Returns {unit,cmd,params,cost,error?} describing the action actually
  // taken (via the same act()/perform() legality path below), so a caller
@@ -112,9 +137,11 @@ export class Game{
  const allies=this.live(u.side).filter(v=>v.id!==u.id);
  const attackersOn=m=>allies.filter(v=>{const w=W[U[v.type].weapon];return w&&v.intel[m.id]?.current&&v.intel[m.id].level>=2&&dist(v,v.intel[m.id])<=w.range}).length;
  const congestion=hex=>allies.filter(v=>dist(v,hex)<=1).length;
+ const ammoEmpty=!!U[u.type].weapon&&u.pp.fire===0&&u.pp.suppress===0&&u.pp.at===0;
  try{
-  if(U[u.type].infantry&&this.bases.some(b=>key(b)===key(u)&&b.side!==u.side)&&!contacts.some(v=>v.current&&dist(v,u)<=1))return run('capture');
-  if(U[u.type].fixed&&u.state==='transport')return run('deploy');
+  if(ammoEmpty){const recovery=this.ammoRecovery(u);if(recovery)return run(recovery.cmd,recovery.params);}
+  if(!ammoEmpty&&U[u.type].infantry&&this.bases.some(b=>key(b)===key(u)&&b.side!==u.side)&&!contacts.some(v=>v.current&&dist(v,u)<=1))return run('capture');
+  if(!ammoEmpty&&U[u.type].fixed&&u.state==='transport')return run('deploy');
   if(target&&target.current&&U[u.type].weapon&&dist(u,target)<=W[U[u.type].weapon].range&&u.pp.fire)return run('fire',target);
   // Minimal relief/rotation: a degraded unit (severe casualties, pinned by
   // suppression, out of ammunition, or mobility-killed) that isn't forced
@@ -122,8 +149,8 @@ export class Game{
   // a front-line jam -- existing move legality only, no new occupancy or
   // swap rules.
   const ownBase=this.bases.find(b=>b.side===u.side);
-  const degraded=(u.severe||u.suppressedUntil>this.time||u.mobility===2||(U[u.type].weapon&&u.pp.fire===0&&u.pp.suppress===0&&u.pp.at===0))&&!contacts.some(v=>v.current&&dist(v,u)<=1);
-  const objective=degraded&&ownBase?ownBase:(contacts.length?[...contacts].sort((a,b)=>(dist(u,a)+attackersOn(a)*1.5)-(dist(u,b)+attackersOn(b)*1.5))[0]:this.bases.find(b=>b.side!==u.side));
+  const degraded=(u.severe||u.suppressedUntil>this.time||u.mobility===2||ammoEmpty)&&!contacts.some(v=>v.current&&dist(v,u)<=1);
+  const objective=ammoEmpty?ownBase:degraded&&ownBase?ownBase:(contacts.length?[...contacts].sort((a,b)=>(dist(u,a)+attackersOn(a)*1.5)-(dist(u,b)+attackersOn(b)*1.5))[0]:this.bases.find(b=>b.side!==u.side));
   if(objective&&!U[u.type].fixed){const choices=Object.values(this.path(u).paths).filter(p=>p.length).map(p=>p.at(-1)).sort((a,b)=>(dist(a,objective)+congestion(a)*.5)-(dist(b,objective)+congestion(b)*.5));if(choices.length&&dist(choices[0],objective)<dist(u,objective))return run('move',{...choices[0],facing:direction(u,objective)});}
   return run('scan');
  }catch(e){this.act(u.id,'wait');return {unit:u.id,cmd:'wait',params:{},cost:C.wait,error:e.message};}
