@@ -86,3 +86,36 @@ test('medium map: a short seeded AI vs AI run advances without stalling or inval
   assert.ok(g.live().every(u => u.next >= 0 && Number.isFinite(u.next)));
   assert.ok(g.live().every(u => u.hp > 0));
 });
+
+
+test('medium vanguards start 9–11 hex apart with role-ordered depth and rear space', () => {
+  const g = new Game(1, MEDIUM);
+  const fronts = [0, 1].map(side => g.live(side).filter(u => ['scout', 'assault'].includes(u.type)));
+  const gap = Math.min(...fronts[0].flatMap(a => fronts[1].map(b => dist(a, b))));
+  assert.ok(gap >= 9 && gap <= 11, `vanguard gap: ${gap}`);
+  assert.ok(g.live().every(u => g.live(1 - u.side).every(v => !g.visible(u, v))), 'no initial enemy in detection range');
+  for (const side of [0, 1]) {
+    const depth = u => side === 0 ? u.q : MEDIUM.MAP_WIDTH - 1 - u.q;
+    const second = g.live(side).filter(u => ['infantry', 'tank', 'sniper'].includes(u.type));
+    const rear = g.live(side).filter(u => ['engineer', 'artillery', 'command', 'medic', 'truck'].includes(u.type));
+    assert.ok(Math.min(...fronts[side].map(depth)) - Math.max(...second.map(depth)) >= 3);
+    assert.ok(Math.min(...second.map(depth)) - Math.max(...rear.map(depth)) >= 3);
+    assert.ok(rear.every(u => depth(u) >= 4), 'retain at least four columns of rear space');
+  }
+});
+
+test('medium deployment is valid, non-overlapping and connected to both bases', () => {
+  const g = new Game(1, MEDIUM);
+  assert.equal(new Set(g.live().map(key)).size, g.live().length);
+  const seen = new Set([key(g.bases[0])]), queue = [g.bases[0]];
+  while (queue.length) for (const p of adjacent(queue.shift())) {
+    const tile = g.map[key(p)];
+    if (tile && Number.isFinite(T[tile.terrain].move) && !seen.has(key(p))) {
+      seen.add(key(p)); queue.push(p);
+    }
+  }
+  for (const p of [...g.live(), ...g.bases]) {
+    assert.ok(g.map[key(p)] && Number.isFinite(T[g.map[key(p)].terrain].move));
+    assert.ok(seen.has(key(p)), `${key(p)} disconnected from bases`);
+  }
+});

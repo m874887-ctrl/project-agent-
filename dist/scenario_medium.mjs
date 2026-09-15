@@ -19,7 +19,7 @@ export function createBattlefield() {
     for (let r = 0; r < MAP_HEIGHT; r++) {
       let terrain = 'plain';
       // No-man's-land forest patch, strictly between the two front lines
-      // (q16 west / q21 east -- see deployment below), so it breaks
+      // (q14 west / q24 east -- see deployment below), so it breaks
       // sightlines in the contested middle ground without sitting on top
       // of anyone's deployment column.
       if ([17, 18, 20].includes(q) && r <= 3) terrain = 'forest';
@@ -48,7 +48,7 @@ export function createBattlefield() {
 // the same order, just placed with depth instead of packed forward.
 export const FRIENDLY_DEPLOYMENT = [
   // front line (fastest / most expendable at contact)
-  ['scout', 16, 3], ['assault', 16, 9],
+  ['scout', 14, 3], ['assault', 14, 9],
   // second line (main line of battle)
   ['infantry', 10, 2], ['tank', 10, 6], ['sniper', 10, 10],
   // reserve / rear support, closest to own base, with back space behind
@@ -59,9 +59,8 @@ export const FRIENDLY_DEPLOYMENT = [
 export const ENEMY_DEPLOYMENT = [
   // second line
   ['infantry', 27, 6], ['tank', 27, 9],
-  // forward engineer (mirrors the small map's forward-deployed engineer
-  // near the crossing it mines) and front line
-  ['engineer', 22, 6], ['scout', 21, 3], ['assault', 21, 9],
+  // rear engineer and front line (roster order unchanged)
+  ['engineer', 30, 3], ['scout', 24, 3], ['assault', 24, 9],
   // reserve / rear support, back space to the q37 edge
   ['artillery', 32, 9], ['command', 32, 6],
 ];
