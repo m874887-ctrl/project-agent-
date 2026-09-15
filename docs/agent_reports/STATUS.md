@@ -9,19 +9,19 @@
 |---|---|---|
 | ゲーム仕様の正本 | `GAME_RULES.md` | **2026-09-10時点で未作成**。存在しない間は`DESIGN.md`（固定仕様・仮仕様・簡略化記録）が最も近い代替。`GAME_RULES.md`が作られたら以後はそちらを正本として扱うこと |
 | 環境・起動・技術構成の引き継ぎ | `docs/AI_HANDOFF.md` | pwd・git情報・依存関係・起動コマンド・テストコマンド・既知の問題を実環境確認済みの値でまとめたもの |
-| Codexの最新実装報告 | `docs/agent_reports/codex/latest.md` | 2026-09-16: Ammo Recovery AI v0.1。134/134 PASS、弾切→補給→通常復帰をSpectator確認済み |
+| Codexの最新実装報告 | `docs/agent_reports/codex/latest.md` | 2026-09-16: checkpoint＋通常観戦。134/134 PASS、自然発生なし（fixture確認とは区別） |
 | Claudeの最新QA報告 | `docs/agent_reports/claude/latest.md` | Claudeが直前に何を検証し、何を発見したか |
 
 ## 最新報告の整合状態（2026-09-16）
 
-- [Codex最新実装報告](codex/latest.md): Ammo Recovery AI v0.1。134/134 PASS。完全弾切れ時のみ既存補給源へ戻り、補給後は通常AIへ復帰。
-- [前回Medium配置報告](codex/2026-09-16_medium-contact-gap.md)はアーカイブとして保持。前回配置変更も未コミットのまま保持。
-- Claude最新報告は2026-09-13の過去QA。今回のAmmo Recoveryは未QA。
+- [Codex最新報告](codex/latest.md): Medium配置55c9b50、Ammo Recovery b6171e1として独立checkpoint化。134/134 PASS。
+- 通常Mediumを613 TUまでSpectator観察。完全弾切れは自然発生せず、通常射撃PPのみ枯渇する停滞を記録。観察中のコード修正なし。
+- Claude報告は過去QAであり、今回checkpointの独立QAは未実施。
 
 ## 現在のプロジェクト状態
 
 - Current branch: `experiment/managed-escalation-v0.6`
-- Current HEAD: `3b83e104fcff2522c4a3b39f9b559857833c2aef`
+- Current HEAD: `b6171e1a2fb7d71560732c85666f7a19eefccbde`（実装checkpoint。本観察報告の文書コミットはgit log参照）
 - 上記は今回確認時点（2026-09-16）の値。**必ず以下のコマンドで最新値を再確認すること**（このファイルの値は更新が追いつかず古くなる可能性がある）:
   ```bash
   git rev-parse --show-toplevel
