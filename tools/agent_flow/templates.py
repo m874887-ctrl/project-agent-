@@ -285,10 +285,15 @@ def render_codex_prompt(
     report_note = (
         f"作業完了時に `docs/agent_reports/codex/latest.md` を\n"
         f"`{report_template_rel}` の形式で更新すること。"
+        "このファイルは毎回全文が置き換わる前回runの報告であり、"
+        "今回の作業内容とは無関係なので、既存の中身を読む必要はない"
+        "（テンプレートの見出し構成に沿って新規に書けば十分）。"
         if report_template_exists else
         "作業完了時に `docs/agent_reports/codex/latest.md` へ、実施内容・"
         "変更ファイル・テスト結果を簡潔に記載すること"
         "（このリポジトリに報告テンプレートファイルは存在しません）。"
+        "このファイルは毎回全文が置き換わる前回runの報告であり、"
+        "今回の作業内容とは無関係なので、既存の中身を読む必要はない。"
     )
 
     return f"""# Codexへの実装依頼
