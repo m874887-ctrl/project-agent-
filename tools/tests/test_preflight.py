@@ -110,6 +110,36 @@ class PreflightRegressionTests(unittest.TestCase):
 
         self.assertIn("R11_missing_path", rule_ids(result))
 
+    def test_r11_creation_verb_exempts_missing_path(self):
+        dummy_path = "tools/tests/new_creation_verb_r11.py"
+        result = evaluate_packet(
+            goal="指定したテストファイルを新設する要求の判定を確認する。",
+            requirements=[f"{dummy_path} を新設する"],
+            do_not_change=["既存のテストファイルは変更しない"],
+        )
+
+        self.assertNotIn("R11_missing_path", rule_ids(result))
+
+    def test_r11_without_creation_verb_keeps_missing_path_detection(self):
+        dummy_path = "tools/agent_flow/missing_without_creation_verb_r11.py"
+        result = evaluate_packet(
+            goal="指定したモジュールを参照して動作を確認する。",
+            requirements=[f"{dummy_path} を参照して動作を確認する"],
+            do_not_change=["既存の実装ファイルは変更しない"],
+        )
+
+        self.assertIn("R11_missing_path", rule_ids(result))
+
+    def test_r11_ambiguous_reference_keeps_missing_path_detection(self):
+        dummy_path = "tools/agent_flow/ambiguous_reference_r11.py"
+        result = evaluate_packet(
+            goal="指定したモジュールに関する調査を行う。",
+            requirements=[f"{dummy_path} に関する調査を行う"],
+            do_not_change=["既存の実装ファイルは変更しない"],
+        )
+
+        self.assertIn("R11_missing_path", rule_ids(result))
+
 
 if __name__ == "__main__":
     unittest.main()
