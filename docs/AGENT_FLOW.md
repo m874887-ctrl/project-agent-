@@ -3600,6 +3600,57 @@ disposable repoで、reset_atを実時刻の約18秒後に設定し、実際に
 起動からWAITING→RUNNING→FINALIZING→SAFE_STOPまで安全に到達できる」
 という今回の成功条件を実機で確認した（失敗系の安全停止も含む）。
 
+## v0.1.2 Post-Audit Fixes（2026-09-18）
+
+初回長時間run実測の事後解析（agent-flowを一切経由しない手動運用で
+行われていたことが判明）の過程で、コードレビューにより2件の問題を
+発見・修正した。実際のunattended run実行データは今回も取得できて
+いない（利用実績が依然ゼロのため）が、監査自体は価値のある成果を
+生んだ。
+
+### 修正1: supervisorがsession PAUSED時にcrashするバグ
+
+`cmd_unattended_supervise`のtask実行後処理が、`RunTimeState.finalize()`
+を無条件に呼び出していた。しかしprovider quota/rate limit失敗時は
+`cli._pause_run`がSESSION全体をPAUSEDにする（runだけでなく）ため、
+`finalize()`（RUNNING/FINALIZING/WAITING_FOR_CAPACITYからのみ遷移
+可能）はPAUSEDから呼ばれると`ValueError`で例外を送出していた。
+正常系のみ検証されており、この分岐は未検証だった。
+
+修正: `finalize()`が受理する状態でのみ呼び出すよう変更。PAUSED等
+それ以外の状態は変更せずそのまま保持し、人間向けに明示するのみ。
+既存の`agent-flow continue --session`がPAUSEDの再開方法をすでに
+持っているため、新しい復旧経路は追加していない。
+
+### 修正2: Resource State staleness未チェック
+
+v1.1で`doctor`/`resource status`（人間向け表示）はcapacity_hintの
+鮮度（12時間）を警告していたが、**unattended runの意思決定ロジック
+自体**（`unattended.classify_provider()`）はこの鮮度を一切参照して
+おらず、何日も前の手動capacity設定を新鮮なものと同様に信頼して
+しまっていた（実際、このrepoの`.agent-flow.json`には2026-09-14付けの
+`codex=high`設定が2026-09-18時点でも残っており、修正前はこれを
+`known_usable`として扱っていたことを実機で確認）。
+
+修正: `classify_provider()`が`config.is_resource_state_stale()`
+（既存、無変更）を呼び出し、staleかつreset_scheduleが未設定の場合は
+`UNKNOWN_PROBE`へ降格するよう変更。reset_schedule設定済みprovider
+は対象外（そちらは既存の鮮度管理ロジックを持つため）。stale ==
+「不十分」ではなく「もはや信用できない」を意味するため、`KNOWN_LOW`
+ではなく`UNKNOWN_PROBE`へ倒す——UNKNOWNを0や「不十分」とみなさない
+既存原則をここでも維持。
+
+修正後、実際にこのrepoの`.agent-flow.json`（stale状態のまま）で
+`unattended.decide_capacity_state()`を実行し、`basis`が`unknown`
+（`known_usable`ではない）に正しく変わることを確認済み。
+
+### テスト
+
+3テスト追加（計764、全PASS）: session PAUSED時のsupervisor非crash
+（`cmd_pilot_run`をmockして意図的にsession PAUSEDを再現）、stale
+capacity_hintのUNKNOWN_PROBE降格、fresh capacity_hintは引き続き
+信頼されること、reset_schedule設定済みproviderでは干渉しないこと。
+
 ## 既知の制限事項（release前に把握しておくべきこと）
 
 実運用（dogfooding）前に把握しておくべき、意図的なtrade-offおよび

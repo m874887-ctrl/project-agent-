@@ -75,7 +75,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 
-from . import provider_health, reset_schedule, resource_rebalance, run_time
+from . import config as config_mod, provider_health, reset_schedule, resource_rebalance, run_time
 
 ISO_FMT = run_time.ISO_FMT
 _DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(h|d|m)$", re.IGNORECASE)
@@ -136,7 +136,9 @@ class CapacityDecision:
         }
 
 
-def classify_provider(pressure, health) -> str:
+def classify_provider(
+    config: dict, provider: str, pressure, health, *, now: Optional[str] = None,
+) -> str:
     """One of KNOWN_USABLE / KNOWN_LOW / UNKNOWN_PROBE -- the tri-state
     distinction v0.1's original binary "usable or not" collapsed
     (First Live Run Hardening, see module docstring). A provider with
@@ -148,9 +150,26 @@ def classify_provider(pressure, health) -> str:
     we are trying" (see UNKNOWN_PROBE's use in decide_capacity_state).
     UNKNOWN is still never treated as failure/insufficient (capacity 0)
     either -- it is its own third value, not silently coerced to
-    either KNOWN_USABLE or KNOWN_LOW."""
+    either KNOWN_USABLE or KNOWN_LOW.
+
+    v0.1.2 (First Live Run Hardening follow-up, found via audit): a
+    stale manual capacity_hint must not be trusted as if it were fresh
+    -- config.is_resource_state_stale()'s existing 12-hour rule already
+    flags this for human-facing display (`doctor`/`resource status`),
+    but nothing gated the *decision* logic on it before now. Only
+    applies when no reset_schedule is configured for `provider` -- a
+    schedule-managed provider already has its own freshness handling
+    (see reset_schedule.effective_resource_state's manual-vs-scheduled
+    priority rule), so the 12-hour manual-only staleness check would be
+    redundant/wrong there. A stale manual hint downgrades to
+    UNKNOWN_PROBE, never silently to KNOWN_LOW -- staleness means "we
+    can no longer trust this said anything," not "we now know it's
+    insufficient."""
     if health is not None and health.blocks_opportunistic_routing:
         return KNOWN_LOW
+    if config_mod.reset_schedule_config(config, provider) is None:
+        if config_mod.is_resource_state_stale(config, provider, now=now) is True:
+            return UNKNOWN_PROBE
     if pressure.capacity_hint == "low":
         return KNOWN_LOW
     if pressure.capacity_hint in ("medium", "high"):
@@ -158,8 +177,8 @@ def classify_provider(pressure, health) -> str:
     return UNKNOWN_PROBE
 
 
-def _is_usable(pressure, health) -> bool:
-    return classify_provider(pressure, health) != KNOWN_LOW
+def _is_usable(config: dict, provider: str, pressure, health, *, now: Optional[str] = None) -> bool:
+    return classify_provider(config, provider, pressure, health, now=now) != KNOWN_LOW
 
 
 def _hours_until_reset(config: dict, provider: str, *, now: Optional[str]) -> Optional[float]:
@@ -197,7 +216,8 @@ def capacity_now_usable(config: dict, *, now: Optional[str] = None) -> bool:
     claude_p = resource_rebalance.reset_pressure(config, "claude", now=now)
     codex_p = resource_rebalance.reset_pressure(config, "codex", now=now)
     healths = provider_health.health_map()
-    return _is_usable(claude_p, healths.get("claude")) or _is_usable(codex_p, healths.get("codex"))
+    return (_is_usable(config, "claude", claude_p, healths.get("claude"), now=now)
+            or _is_usable(config, "codex", codex_p, healths.get("codex"), now=now))
 
 
 def decide_capacity_state(
@@ -214,8 +234,8 @@ def decide_capacity_state(
     pressures = {"claude": claude_p, "codex": codex_p}
     healths = provider_health.health_map()
 
-    claude_class = classify_provider(claude_p, healths.get("claude"))
-    codex_class = classify_provider(codex_p, healths.get("codex"))
+    claude_class = classify_provider(config, "claude", claude_p, healths.get("claude"), now=now)
+    codex_class = classify_provider(config, "codex", codex_p, healths.get("codex"), now=now)
 
     if KNOWN_USABLE in (claude_class, codex_class):
         usable_names = [p for p, c in (("claude", claude_class), ("codex", codex_class)) if c == KNOWN_USABLE]

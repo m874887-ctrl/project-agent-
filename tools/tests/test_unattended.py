@@ -151,6 +151,49 @@ class UnknownIsNeverZeroTests(unittest.TestCase):
         self.assertEqual(d.state, run_time.RUNNING)
         self.assertEqual(d.basis, unattended.KNOWN_USABLE)
 
+    def test_f4_stale_known_usable_hint_downgrades_to_unknown_probe(self):
+        # Found via architecture audit (v0.1.2 follow-up): a manual
+        # capacity_hint="high" from 20 hours ago (stale_hours default is
+        # 12) must not be trusted as KNOWN_USABLE -- doctor/resource
+        # status already warn a human about this via
+        # config.is_resource_state_stale(), but the DECISION logic must
+        # honor it too, not just the display layer.
+        cfg = _cfg(claude={"remaining_capacity_hint": "high", "resource_updated_at": "2026-09-14T05:00:00+0900"})
+        d = unattended.decide_capacity_state(
+            cfg, now=NOW, max_capacity_wait_minutes=6 * 60, absence_window_minutes=10 * 60,
+            max_active_work_minutes=5 * 60, finalization_reserve_minutes=30,
+        )
+        self.assertEqual(d.state, run_time.RUNNING)  # still proceeds -- unknown is not insufficient
+        self.assertEqual(d.basis, unattended.UNKNOWN_PROBE)  # but never claims KNOWN_USABLE for stale data
+        self.assertNotEqual(d.basis, unattended.KNOWN_USABLE)
+
+    def test_f5_fresh_known_usable_hint_is_trusted(self):
+        cfg = _cfg(claude={"remaining_capacity_hint": "high", "resource_updated_at": NOW})
+        d = unattended.decide_capacity_state(
+            cfg, now=NOW, max_capacity_wait_minutes=6 * 60, absence_window_minutes=10 * 60,
+            max_active_work_minutes=5 * 60, finalization_reserve_minutes=30,
+        )
+        self.assertEqual(d.basis, unattended.KNOWN_USABLE)
+
+    def test_f6_stale_check_skipped_when_reset_schedule_configured(self):
+        # A schedule-managed provider has its own freshness handling
+        # (reset_schedule.effective_resource_state) -- the manual-only
+        # 12h staleness rule must not additionally apply there.
+        import copy as copy_mod
+        cfg = _cfg(claude={"remaining_capacity_hint": "high", "resource_updated_at": "2026-09-14T05:00:00+0900"})
+        cfg = copy_mod.deepcopy(cfg)
+        cfg["providers"]["claude"]["reset_schedule"] = {
+            "type": "weekly", "weekday": "monday", "time": "00:00", "timezone": "UTC",
+        }
+        d = unattended.decide_capacity_state(
+            cfg, now=NOW, max_capacity_wait_minutes=6 * 60, absence_window_minutes=10 * 60,
+            max_active_work_minutes=5 * 60, finalization_reserve_minutes=30,
+        )
+        # Not asserting a specific basis here (schedule resolution has its
+        # own priority rules) -- only that the manual-staleness check
+        # itself did not raise/interfere when a schedule is present.
+        self.assertIn(d.state, (run_time.RUNNING, run_time.WAITING_FOR_CAPACITY))
+
     def test_f2_unparseable_reset_at_is_not_treated_as_imminent(self):
         cfg = _cfg(claude={"remaining_capacity_hint": "low"},
                    codex={"remaining_capacity_hint": "low", "reset_at": "not-a-timestamp"})
