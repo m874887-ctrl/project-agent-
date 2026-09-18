@@ -504,6 +504,36 @@ class SupervisorTaskDedupTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.repo, ignore_errors=True)
 
+    def test_supervisor_does_not_crash_when_task_leaves_session_paused(self):
+        # Regression: a provider quota/rate-limit failure mid-task pauses
+        # the whole SESSION (see cli._pause_run), not just the run --
+        # RunTimeState.finalize() raises ValueError from PAUSED, so the
+        # supervisor's post-task cleanup must never call it blindly.
+        config = config_mod.load_config(self.repo)
+        with open(os.path.join(self.repo, "README.md"), "w", encoding="utf-8") as f:
+            f.write("x\n")
+
+        def fake_pilot_run_that_pauses_the_session(args):
+            rt = run_time.RunTimeState.start("2026-09-15T01:00:00+0900")
+            rt.pause(
+                "2026-09-15T01:05:00+0900", reason="codex quota exhausted",
+                category=run_time.PAUSE_PROVIDER_QUOTA,
+            )
+            runstore.save_session_time_control(self.repo, rt.to_dict())
+            return cli.PROVIDER_FALLBACK_EXIT_CODE
+
+        import argparse
+        args = argparse.Namespace(
+            request="do something", file=None, absence_window="10h", max_active_work="5h",
+            finalization_reserve=None, max_capacity_wait=None, force=False,
+        )
+        with mock.patch.object(cli, "find_repo_root", return_value=self.repo), \
+                mock.patch.object(cli, "cmd_pilot_run", side_effect=fake_pilot_run_that_pauses_the_session):
+            rc = cli.cmd_unattended_supervise(args)  # must not raise
+        self.assertEqual(rc, 0)
+        final = run_time.RunTimeState.from_dict(runstore.load_session_time_control(self.repo))
+        self.assertEqual(final.state, run_time.PAUSED)  # left exactly as the task execution set it
+
     def test_unattended_task_marker_round_trips(self):
         self.assertIsNone(runstore.load_unattended_task(self.repo))
         runstore.save_unattended_task(self.repo, {

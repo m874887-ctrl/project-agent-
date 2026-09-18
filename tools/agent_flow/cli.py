@@ -4030,9 +4030,24 @@ def cmd_unattended_supervise(args: argparse.Namespace) -> int:
                 _print("1 session = 1 taskのため、これ以上のtaskは開始しません。終了処理へ移行します。")
                 raw2 = runstore.load_session_time_control(repo_root)
                 rt2 = run_time.RunTimeState.from_dict(raw2)
-                if rt2.state not in (run_time.FINALIZING, run_time.DONE, run_time.FAILED):
-                    rt2.finalize()
-                    runstore.save_session_time_control(repo_root, rt2.to_dict())
+                # Only finalize from a state RunTimeState.finalize() actually
+                # accepts (RUNNING/FINALIZING/WAITING_FOR_CAPACITY). The one
+                # task's own execution may have already left the SESSION
+                # PAUSED (see cli._pause_run: a provider quota/rate-limit
+                # failure mid-task pauses the whole session, not just the
+                # run) -- calling finalize() there would raise ValueError
+                # and crash the supervisor right after a legitimate,
+                # already-recorded outcome. A PAUSED session is itself a
+                # meaningful, informative stop state (existing `agent-flow
+                # continue --session` already knows how to resume it) and
+                # is left exactly as the task execution set it.
+                if rt2.state in (run_time.RUNNING, run_time.WAITING_FOR_CAPACITY, run_time.FINALIZING):
+                    if rt2.state != run_time.FINALIZING:
+                        rt2.finalize()
+                        runstore.save_session_time_control(repo_root, rt2.to_dict())
+                else:
+                    _print(f"session状態は{human_labels.label_run_state(rt2.state)}のため、"
+                           f"そのまま保持します（自動でFINALIZINGへは変更しません）。")
                 exit_code = 0
                 break
             # ACTION_STOP
