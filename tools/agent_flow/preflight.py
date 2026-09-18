@@ -68,6 +68,8 @@ SECURITY_TERMS = (
 )
 ORCHESTRATOR_PATHS = ("tools/agent_flow", "tools/agents", ".agent-flow.json", ".github/")
 SPEC_EDIT_VERBS = ("変更", "修正", "更新", "書き換え", "edit", "change", "update", "rewrite")
+APPEND_ONLY_TERMS = ("追加", "追記", "append", "新規", "add ")
+EXISTING_SCOPE_TERMS = ("既存", "current", "existing")
 
 _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./]+\.[A-Za-z0-9]{1,6}|[A-Za-z0-9_\-]+/[A-Za-z0-9_\-./]*")
 
@@ -150,6 +152,43 @@ def _referenced_paths(req) -> set[str]:
     return {m.group(0).strip("`'\"") for m in _PATH_TOKEN_RE.finditer(text)}
 
 
+def _split_sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"[\n。]", text or "") if s.strip()]
+
+
+def _orchestrator_edit_target(req) -> Optional[str]:
+    """R07b should escalate only when an orchestrator path is named as an
+    actual *change target*, not merely referenced. A path mentioned only
+    in do_not_change means "protect it", never "modify it", so
+    do_not_change is deliberately excluded from this scan. A path
+    mentioned in goal/requirements without any edit verb nearby (same
+    sentence/bullet) is a read-only reference (e.g. describing existing
+    behaviour for context) -- only a path that co-occurs with an edit verb
+    in goal/requirements text counts as a genuine modification target.
+    """
+    candidate_lines = list(req.requirements or []) + _split_sentences(req.goal or "")
+    for line in candidate_lines:
+        if not _matching_term(line.lower(), SPEC_EDIT_VERBS):
+            continue
+        line_paths = _referenced_paths_of([line])
+        orchestrator_paths = [p for p in line_paths if any(p.startswith(o) or o in p for o in ORCHESTRATOR_PATHS)]
+        if orchestrator_paths:
+            return orchestrator_paths[0]
+    return None
+
+
+def _lines_mentioning(lines, path: str) -> list[str]:
+    return [line for line in (lines or []) if path in _referenced_paths_of([line])]
+
+
+def _is_append_only(lines: list[str]) -> bool:
+    return bool(lines) and all(_matching_term(line.lower(), APPEND_ONLY_TERMS) for line in lines)
+
+
+def _is_existing_scoped(lines: list[str]) -> bool:
+    return bool(lines) and all(_matching_term(line.lower(), EXISTING_SCOPE_TERMS) for line in lines)
+
+
 def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
     signals: list[Signal] = []
     unknowns: list[str] = []
@@ -207,8 +246,9 @@ def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
         if hit:
             add(rule_id, RISK_HIGH, label, hit)
 
-    # R07b: modifying the orchestrator itself.
-    orchestrator_hit = next((p for p in referenced if any(p.startswith(o) or o in p for o in ORCHESTRATOR_PATHS)), None)
+    # R07b: modifying the orchestrator itself (not merely referencing it --
+    # see _orchestrator_edit_target's docstring).
+    orchestrator_hit = _orchestrator_edit_target(req)
     if orchestrator_hit:
         add("R07b_orchestrator", RISK_HIGH, "オーケストレーター自身の改変", orchestrator_hit)
 
@@ -241,9 +281,23 @@ def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
             if spec_lower in low and _matching_term(low, SPEC_EDIT_VERBS):
                 add("R09b_spec_edit", RISK_HIGH, "canonical specの書き換え要求", line.strip()[:80])
                 break
+    # R09c: same-file mentions in both requirements and do_not_change are
+    # only a real contradiction when the scopes actually collide. "add a
+    # new test, don't touch the existing ones" is a normal, safe pattern --
+    # both sides talk about the same file but not the same content, so it
+    # is not flagged. Anything else involving the same path (a blanket
+    # do_not_change against non-append-only requirements) stays HIGH.
     overlap = {p for p in _referenced_paths_of(req.requirements)} & {p for p in _referenced_paths_of(req.do_not_change)}
-    if overlap:
-        add("R09c_self_contradiction", RISK_HIGH, "requirementsとdo_not_changeが同じ対象を指している", sorted(overlap)[0])
+    true_contradictions = set()
+    for path in overlap:
+        req_lines = _lines_mentioning(req.requirements, path)
+        dnc_lines = _lines_mentioning(req.do_not_change, path)
+        if _is_append_only(req_lines) and _is_existing_scoped(dnc_lines):
+            continue
+        true_contradictions.add(path)
+    if true_contradictions:
+        add("R09c_self_contradiction", RISK_HIGH, "requirementsとdo_not_changeが同じ対象を指している",
+            sorted(true_contradictions)[0])
 
     # R10: the request itself must be legible.
     goal = (req.goal or "").strip()

@@ -1,0 +1,88 @@
+"""Regression tests for preflight R07b and R09c risk classification.
+
+Run from ``tools/`` with::
+
+    python3 -m unittest tests.test_preflight -v
+"""
+from __future__ import annotations
+
+import os
+import unittest
+
+from agent_flow import config as config_mod
+from agent_flow import packet, preflight
+
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def evaluate_packet(*, goal: str, requirements: list[str], do_not_change: list[str]):
+    raw = "\n".join(
+        [
+            packet.REQUEST_START,
+            "title: preflight regression fixture",
+            "priority: low",
+            "goal:",
+            goal,
+            "requirements:",
+            *(f"- {item}" for item in requirements),
+            "do_not_change:",
+            *(f"- {item}" for item in do_not_change),
+            "design_status: confirmed",
+            "notes: deterministic unittest fixture",
+            packet.REQUEST_END,
+        ]
+    )
+    request = packet.parse_request_packet(raw)
+    config = config_mod.load_config(REPO_ROOT)
+    return preflight.evaluate(request, repo_root=REPO_ROOT, config=config)
+
+
+def rule_ids(result: preflight.PreflightResult) -> set[str]:
+    return {signal.rule_id for signal in result.signals}
+
+
+class PreflightRegressionTests(unittest.TestCase):
+    def test_r07b_does_not_escalate_protected_orchestrator_path(self):
+        result = evaluate_packet(
+            goal="既存の静的risk判定について回帰テストで現在の挙動を確認する。",
+            requirements=["tools/tests/test_preflight.py に回帰テストを追加する"],
+            do_not_change=["既存の tools/agent_flow/preflight.py は変更しない"],
+        )
+
+        self.assertNotEqual(preflight.RISK_HIGH, result.risk)
+        self.assertNotIn("R07b_orchestrator", rule_ids(result))
+
+    def test_r07b_escalates_orchestrator_edit_target(self):
+        result = evaluate_packet(
+            goal="オーケストレーターの静的risk判定を明示された要件どおりに保守する。",
+            requirements=["tools/agent_flow/preflight.py を修正する"],
+            do_not_change=["DESIGN.md の既存仕様は変更しない"],
+        )
+
+        self.assertEqual(preflight.RISK_HIGH, result.risk)
+        self.assertIn("R07b_orchestrator", rule_ids(result))
+
+    def test_r09c_allows_append_only_with_existing_scope_protection(self):
+        result = evaluate_packet(
+            goal="preflightの安全な追記要求が自己矛盾と誤判定されないことを確認する。",
+            requirements=["tools/tests/test_preflight.py に新規テストを追加する"],
+            do_not_change=["tools/tests/test_preflight.py の既存テストは変更しない"],
+        )
+
+        self.assertNotEqual(preflight.RISK_HIGH, result.risk)
+        self.assertNotIn("R09c_self_contradiction", rule_ids(result))
+
+    def test_r09c_escalates_same_path_without_safe_scopes(self):
+        result = evaluate_packet(
+            goal="同じ対象への相反する指示をHIGHへ昇格できることを確認する。",
+            requirements=["tools/tests/test_preflight.py を更新する"],
+            do_not_change=["tools/tests/test_preflight.py は変更しない"],
+        )
+
+        self.assertEqual(preflight.RISK_HIGH, result.risk)
+        self.assertIn("R09c_self_contradiction", rule_ids(result))
+
+
+if __name__ == "__main__":
+    unittest.main()
