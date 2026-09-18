@@ -90,5 +90,19 @@ class MediumRiskBudgetHintTests(unittest.TestCase):
         self.assertEqual(d["provider"], "codex")
 
 
+class RoutingDecisionMetadataTests(unittest.TestCase):
+    def test_low_risk_with_high_codex_hint_preserves_decision_metadata(self):
+        decision = routing.select_executor(preflight.RISK_LOW, _config(codex_hint="high"))
+        self.assertEqual(decision.provider, routing.PROVIDER_CODEX)
+        self.assertEqual(decision.risk, preflight.RISK_LOW)
+        self.assertEqual(decision.codex_budget_hint, "high")
+
+    def test_high_risk_with_low_claude_hint_preserves_decision_metadata(self):
+        decision = routing.select_executor(preflight.RISK_HIGH, _config(claude_hint="low"))
+        self.assertEqual(decision.provider, routing.PROVIDER_CLAUDE)
+        self.assertEqual(decision.risk, preflight.RISK_HIGH)
+        self.assertEqual(decision.claude_budget_hint, "low")
+
+
 if __name__ == "__main__":
     unittest.main()

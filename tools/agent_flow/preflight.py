@@ -47,8 +47,12 @@ VAGUE_DO_NOT_CHANGE = {
     "適宜", "基本的に", "なるべく", "たぶん", "おまかせ", "お任せ",
 }
 VAGUE_MARKERS = (
-    "など", "等", "適宜", "いい感じ", "よしなに", "たぶん", "かもしれない",
+    "適宜", "いい感じ", "よしなに", "たぶん", "かもしれない",
     "検討", "改善全般", "tbd", "どちらでも", "お任せ", "おまかせ",
+)
+VAGUE_ENUMERATION = ("等", "など")
+SCOPE_EXPANDING = (
+    "必要な", "関連する", "関連箇所", "その他", "必要に応じ",
 )
 PUBLIC_BEHAVIOR_TERMS = (
     "api", "インターフェース", "公開", "signature", "シグネチャ", "破壊的",
@@ -190,6 +194,24 @@ def _is_existing_scoped(lines: list[str]) -> bool:
     return bool(lines) and all(_matching_term(line.lower(), EXISTING_SCOPE_TERMS) for line in lines)
 
 
+def _vague_enumeration_in_expanding_scope(req) -> Optional[str]:
+    """Return the vague enumeration term (等/など) only when it co-occurs
+    with a scope-expanding expression on the same line/bullet, meaning the
+    combination genuinely opens up the task scope. A bare '等' in a fixed
+    enumeration like 'unit test、selftest等' is benign."""
+    candidate_lines = (
+        list(req.requirements or [])
+        + _split_sentences(req.goal or "")
+        + _split_sentences(req.notes or "")
+    )
+    for line in candidate_lines:
+        low = line.lower()
+        enum_term = _matching_term(low, VAGUE_ENUMERATION)
+        if enum_term and _matching_term(low, SCOPE_EXPANDING):
+            return enum_term
+    return None
+
+
 def _explicitly_new_paths(req) -> set[str]:
     """R11 should not escalate a path that goal/requirements explicitly
     name as something to *create* -- a missing path is exactly what "create
@@ -328,6 +350,10 @@ def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
     vague_hit = _matching_term(body, VAGUE_MARKERS)
     if vague_hit:
         add("R10c_vague_marker", RISK_MEDIUM, "曖昧な表現が含まれる", vague_hit)
+    elif not vague_hit:
+        enum_hit = _vague_enumeration_in_expanding_scope(req)
+        if enum_hit:
+            add("R10c_vague_marker", RISK_MEDIUM, "曖昧な表現が含まれる", enum_hit)
 
     # R11: a named file that does not exist means new-module creation, which
     # is exactly the kind of open-ended work a planner should scope first.

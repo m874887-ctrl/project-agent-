@@ -83,6 +83,42 @@ class PreflightRegressionTests(unittest.TestCase):
         self.assertEqual(preflight.RISK_HIGH, result.risk)
         self.assertIn("R09c_self_contradiction", rule_ids(result))
 
+    def test_r10c_allows_fixed_enumeration_in_goal(self):
+        result = evaluate_packet(
+            goal="unit test、selftest等の固定された検証項目を実行する。",
+            requirements=["既存のテスト結果を確認する"],
+            do_not_change=["既存の実装ファイルは変更しない"],
+        )
+
+        self.assertNotIn("R10c_vague_marker", rule_ids(result))
+
+    def test_r10c_allows_concrete_file_enumeration_in_goal(self):
+        result = evaluate_packet(
+            goal="README.md、DESIGN.md等の具体的なファイルを確認する。",
+            requirements=["指定されたファイルの内容を確認する"],
+            do_not_change=["既存のファイルは変更しない"],
+        )
+
+        self.assertNotIn("R10c_vague_marker", rule_ids(result))
+
+    def test_r10c_detects_required_scope_expansion_in_goal(self):
+        result = evaluate_packet(
+            goal="必要なファイル等を更新して動作を確認する。",
+            requirements=["対象範囲の判定結果を確認する"],
+            do_not_change=["既存の仕様は変更しない"],
+        )
+
+        self.assertIn("R10c_vague_marker", rule_ids(result))
+
+    def test_r10c_detects_related_scope_expansion_in_goal(self):
+        result = evaluate_packet(
+            goal="関連箇所などを修正して回帰を防止する。",
+            requirements=["対象範囲の判定結果を確認する"],
+            do_not_change=["既存の仕様は変更しない"],
+        )
+
+        self.assertIn("R10c_vague_marker", rule_ids(result))
+
     def test_r11_allows_explicitly_created_missing_path(self):
         result = evaluate_packet(
             goal="存在しないテストファイルを新規作成する要求の判定を確認する。",
