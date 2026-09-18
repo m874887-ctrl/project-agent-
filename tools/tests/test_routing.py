@@ -104,5 +104,51 @@ class RoutingDecisionMetadataTests(unittest.TestCase):
         self.assertEqual(decision.claude_budget_hint, "low")
 
 
+class SelectExecutorEdgeCaseRegressionTests(unittest.TestCase):
+    def test_low_risk_with_both_hints_unknown_uses_codex(self):
+        decision = routing.select_executor(
+            preflight.RISK_LOW,
+            _config(claude_hint="unknown", codex_hint="unknown"),
+        )
+        self.assertEqual(decision.provider, routing.PROVIDER_CODEX)
+
+    def test_high_risk_with_both_hints_high_uses_claude(self):
+        decision = routing.select_executor(
+            preflight.RISK_HIGH,
+            _config(claude_hint="high", codex_hint="high"),
+        )
+        self.assertEqual(decision.provider, routing.PROVIDER_CLAUDE)
+
+    def test_medium_risk_with_both_hints_high_uses_codex(self):
+        decision = routing.select_executor(
+            preflight.RISK_MEDIUM,
+            _config(claude_hint="high", codex_hint="high"),
+        )
+        self.assertEqual(decision.provider, routing.PROVIDER_CODEX)
+
+    def test_medium_risk_with_unknown_claude_and_low_codex_uses_codex(self):
+        decision = routing.select_executor(
+            preflight.RISK_MEDIUM,
+            _config(claude_hint="unknown", codex_hint="low"),
+        )
+        self.assertEqual(decision.provider, routing.PROVIDER_CODEX)
+
+    def test_decision_has_provider_risk_and_reason_attributes(self):
+        decision = routing.select_executor(preflight.RISK_MEDIUM, _config())
+        for attribute in ("provider", "risk", "reason"):
+            with self.subTest(attribute=attribute):
+                self.assertTrue(hasattr(decision, attribute))
+
+    def test_reason_is_nonempty_for_every_risk_level(self):
+        for risk in (
+            preflight.RISK_LOW,
+            preflight.RISK_MEDIUM,
+            preflight.RISK_HIGH,
+        ):
+            with self.subTest(risk=risk):
+                decision = routing.select_executor(risk, _config())
+                self.assertTrue(decision.reason)
+
+
 if __name__ == "__main__":
     unittest.main()

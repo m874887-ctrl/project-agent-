@@ -43,6 +43,54 @@ def rule_ids(result: preflight.PreflightResult) -> set[str]:
 
 
 class PreflightRegressionTests(unittest.TestCase):
+    def test_r04b_does_not_escalate_six_requirements_in_single_directory(self):
+        result = evaluate_packet(
+            goal="単一ディレクトリ内の変更要求数だけでは対象範囲を広いと判定しない。",
+            requirements=[
+                f"tools/tests/test_{name}.py に回帰テストを追加する"
+                for name in ("agent_flow", "benchmark", "dashboard", "doctor", "pilot", "routing")
+            ],
+            do_not_change=["tools/agent_flow/preflight.py は変更しない"],
+        )
+
+        self.assertNotIn("R04b_breadth_medium", rule_ids(result))
+
+    def test_r04b_escalates_scope_across_two_directories(self):
+        result = evaluate_packet(
+            goal="複数ディレクトリに跨る変更要求を対象範囲が広いと判定する。",
+            requirements=[
+                "tools/tests/test_preflight.py に回帰テストを追加する",
+                "docs/AI_HANDOFF.md を更新する",
+            ],
+            do_not_change=["DESIGN.md の既存仕様は変更しない"],
+        )
+
+        self.assertIn("R04b_breadth_medium", rule_ids(result))
+
+    def test_r04b_does_not_escalate_five_requirements(self):
+        result = evaluate_packet(
+            goal="限定された変更要求数では対象範囲を広いと判定しない。",
+            requirements=[
+                f"tools/tests/test_{name}.py に回帰テストを追加する"
+                for name in ("agent_flow", "benchmark", "dashboard", "doctor", "pilot")
+            ],
+            do_not_change=["tools/agent_flow/preflight.py は変更しない"],
+        )
+
+        self.assertNotIn("R04b_breadth_medium", rule_ids(result))
+
+    def test_r04a_escalates_ten_or_more_requirements(self):
+        result = evaluate_packet(
+            goal="要求数が高リスク閾値以上なら対象範囲が大きいと判定する。",
+            requirements=[
+                f"tools/tests/test_preflight.py に回帰テストケース{i}を追加する"
+                for i in range(10)
+            ],
+            do_not_change=["tools/agent_flow/preflight.py は変更しない"],
+        )
+
+        self.assertIn("R04a_breadth_high", rule_ids(result))
+
     def test_r07b_does_not_escalate_protected_orchestrator_path(self):
         result = evaluate_packet(
             goal="既存の静的risk判定について回帰テストで現在の挙動を確認する。",

@@ -266,13 +266,16 @@ def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
             gates.append(f"R02: do_not_changeが{len(dnc)}件、いずれも具体的")
 
     # R04: breadth. Distinct existing top-level dirs mentioned, and sheer
-    # requirement count, both proxy for blast radius.
+    # requirement count, both proxy for blast radius. When all work stays
+    # within a single top-level dir, requirement count alone is a weak
+    # complexity signal — other rules (R05–R11) catch genuine risk — so
+    # req_count triggers R04b only when it co-occurs with multi-dir scope.
     top_dirs = _top_level_dirs(repo_root)
     touched = {p.split("/")[0] for p in referenced if "/" in p} & top_dirs
     req_count = len(req.requirements or [])
     if len(touched) >= 3 or req_count >= 10:
         add("R04a_breadth_high", RISK_HIGH, "複数モジュールに大きく跨る", f"dirs={sorted(touched)} requirements={req_count}")
-    elif len(touched) == 2 or req_count >= 6 or len(req.goal or "") > 1200:
+    elif len(touched) >= 2 or (req_count >= 6 and len(touched) >= 2) or len(req.goal or "") > 1200:
         add("R04b_breadth_medium", RISK_MEDIUM, "対象範囲がやや広い", f"dirs={sorted(touched)} requirements={req_count}")
     else:
         gates.append(f"R04: 対象範囲が限定的（dirs={sorted(touched) or '単一/不明'} requirements={req_count}）")
