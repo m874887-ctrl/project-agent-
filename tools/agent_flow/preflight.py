@@ -70,6 +70,7 @@ ORCHESTRATOR_PATHS = ("tools/agent_flow", "tools/agents", ".agent-flow.json", ".
 SPEC_EDIT_VERBS = ("変更", "修正", "更新", "書き換え", "edit", "change", "update", "rewrite")
 APPEND_ONLY_TERMS = ("追加", "追記", "append", "新規", "add ")
 EXISTING_SCOPE_TERMS = ("既存", "current", "existing")
+CREATION_TERMS = ("新規作成", "新規に作成", "を作成する", "を新規", "create", "新設する")
 
 _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./]+\.[A-Za-z0-9]{1,6}|[A-Za-z0-9_\-]+/[A-Za-z0-9_\-./]*")
 
@@ -187,6 +188,25 @@ def _is_append_only(lines: list[str]) -> bool:
 
 def _is_existing_scoped(lines: list[str]) -> bool:
     return bool(lines) and all(_matching_term(line.lower(), EXISTING_SCOPE_TERMS) for line in lines)
+
+
+def _explicitly_new_paths(req) -> set[str]:
+    """R11 should not escalate a path that goal/requirements explicitly
+    name as something to *create* -- a missing path is exactly what "create
+    a new file" means, not an anomaly. do_not_change is excluded (naming a
+    path there is never a creation instruction). Only a path that
+    co-occurs with a creation term (as opposed to merely being nearby in
+    the same packet) is treated as an intentional new-file target; a path
+    mentioned without one still counts as missing, same as before, so a
+    typo'd or wrongly-assumed-to-exist reference is still caught.
+    """
+    new_paths: set[str] = set()
+    candidate_lines = list(req.requirements or []) + _split_sentences(req.goal or "")
+    for line in candidate_lines:
+        if not _matching_term(line.lower(), CREATION_TERMS):
+            continue
+        new_paths |= _referenced_paths_of([line])
+    return new_paths
 
 
 def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
@@ -318,8 +338,10 @@ def evaluate(req, *, repo_root: str, config: dict) -> PreflightResult:
         if ("/" in p or "." in p) and not os.path.exists(os.path.join(repo_root, p))
     )
     repo_relative_missing = [p for p in missing if p.split("/")[0] in top_dirs or "/" in p]
-    if repo_relative_missing:
-        add("R11_missing_path", RISK_MEDIUM, "要求が名指しするパスが存在しない", repo_relative_missing[0])
+    explicitly_new = _explicitly_new_paths(req)
+    unexplained_missing = [p for p in repo_relative_missing if p not in explicitly_new]
+    if unexplained_missing:
+        add("R11_missing_path", RISK_MEDIUM, "要求が名指しするパスが存在しない", unexplained_missing[0])
 
     # R12: opt-in dirty-worktree gate (disabled by default; hex-front is
     # permanently dirty by design, so this would otherwise never allow LOW).

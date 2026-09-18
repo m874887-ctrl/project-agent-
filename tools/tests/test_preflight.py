@@ -83,6 +83,33 @@ class PreflightRegressionTests(unittest.TestCase):
         self.assertEqual(preflight.RISK_HIGH, result.risk)
         self.assertIn("R09c_self_contradiction", rule_ids(result))
 
+    def test_r11_allows_explicitly_created_missing_path(self):
+        result = evaluate_packet(
+            goal="存在しないテストファイルを新規作成する要求の判定を確認する。",
+            requirements=["tools/tests/test_example_r11.py を新規作成する"],
+            do_not_change=["既存のテストファイルは変更しない"],
+        )
+
+        self.assertNotIn("R11_missing_path", rule_ids(result))
+
+    def test_r11_escalates_missing_path_referenced_without_creation_term(self):
+        result = evaluate_packet(
+            goal="存在しないモジュールを参照して動作を確認する。",
+            requirements=["tools/agent_flow/nonexistent_module_r11.py を参照して動作を確認する"],
+            do_not_change=["既存の実装ファイルは変更しない"],
+        )
+
+        self.assertIn("R11_missing_path", rule_ids(result))
+
+    def test_r11_escalates_ambiguous_missing_path(self):
+        result = evaluate_packet(
+            goal="存在しないモジュールに関する調査を行う。",
+            requirements=["tools/agent_flow/ambiguous_module_r11.py に関する調査を行う"],
+            do_not_change=["既存の実装ファイルは変更しない"],
+        )
+
+        self.assertIn("R11_missing_path", rule_ids(result))
+
 
 if __name__ == "__main__":
     unittest.main()
