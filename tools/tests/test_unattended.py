@@ -547,6 +547,69 @@ class SupervisorTaskDedupTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.repo, ignore_errors=True)
 
+    def test_supervisor_reloads_config_each_iteration_mid_wait(self):
+        # Regression: found via architecture audit. A human waking up
+        # mid-WAITING_FOR_CAPACITY to manually raise a provider's
+        # capacity_hint must be noticed on the very next re-check, not
+        # only after the supervisor process restarts -- config must be
+        # reloaded from .agent-flow.json every loop iteration, not
+        # captured once at startup.
+        import json as json_mod
+        from datetime import datetime, timedelta
+        # Reset ~2 hours from the real current time (within the default
+        # 3h max_capacity_wait, so the initial decision is genuinely
+        # WAITING_FOR_CAPACITY) -- but longer than
+        # unattended.MAX_SLEEP_SECONDS (600s), so without the reload fix
+        # the first sleep alone could never reach capacity_wait_expired()
+        # either; only the config edit below can explain a transition to
+        # RUNNING within this test's lifetime.
+        future_reset = (datetime.now().astimezone() + timedelta(hours=2)).strftime(run_time.ISO_FMT)
+        with open(os.path.join(self.repo, ".agent-flow.json"), "w", encoding="utf-8") as f:
+            json_mod.dump({
+                "commands": {"test": "true"},
+                "providers": {
+                    "claude": {"remaining_capacity_hint": "low"},
+                    "codex": {"remaining_capacity_hint": "low", "reset_at": future_reset},
+                },
+            }, f)
+
+        call_count = {"n": 0}
+        real_sleep = cli._sleep_interruptible
+
+        def fake_sleep(seconds, stop_flag, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                # Simulate a human intervening during the wait.
+                with open(os.path.join(self.repo, ".agent-flow.json"), "w", encoding="utf-8") as f:
+                    json_mod.dump({
+                        "commands": {"test": "true"},
+                        "providers": {"codex": {"remaining_capacity_hint": "high"}},
+                    }, f)
+            # Safety bound: if a future regression reintroduces the
+            # stale-config bug, this must fail fast (assertion below)
+            # rather than spin for up to the real 2 real hours until
+            # wait_until naturally elapses -- never let a test hang.
+            if call_count["n"] >= 5:
+                stop_flag["stop"] = True
+            real_sleep(0.01, stop_flag, chunk_seconds=0.01)  # don't actually wait real seconds in the test
+
+        import argparse
+        args = argparse.Namespace(
+            request="do something", file=None, absence_window="10h", max_active_work="5h",
+            finalization_reserve=None, max_capacity_wait=None, force=False,
+        )
+        with mock.patch.object(cli, "find_repo_root", return_value=self.repo), \
+                mock.patch.object(cli, "_sleep_interruptible", side_effect=fake_sleep), \
+                mock.patch.object(cli, "cmd_pilot_run", return_value=0):
+            cli.cmd_unattended_supervise(args)
+
+        # Reached RUNNING (and attempted the task) within a couple of
+        # loop iterations, proving the config edit was picked up rather
+        # than waiting out the full 2-hour-away reset_at.
+        self.assertGreaterEqual(call_count["n"], 1)
+        task = runstore.load_unattended_task(self.repo)
+        self.assertTrue(task["task_attempted"])
+
     def test_supervisor_does_not_crash_when_task_leaves_session_paused(self):
         # Regression: a provider quota/rate-limit failure mid-task pauses
         # the whole SESSION (see cli._pause_run), not just the run --

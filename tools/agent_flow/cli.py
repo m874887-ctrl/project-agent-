@@ -4004,6 +4004,15 @@ def cmd_unattended_supervise(args: argparse.Namespace) -> int:
                 exit_code = 1
                 break
             step_rt = run_time.RunTimeState.from_dict(raw)
+            # Reload .agent-flow.json fresh on every iteration (found via
+            # architecture audit): a human waking up mid-wait to manually
+            # bump a provider's capacity_hint (`agent-flow resource set`)
+            # must be noticed on the very next re-check, not only after
+            # the supervisor process is restarted -- this foreground
+            # process can legitimately run for hours, so a config
+            # snapshot taken once at startup would silently ignore any
+            # such intervention for its entire remaining lifetime.
+            config = _load_config(repo_root)
             result = unattended.supervise_step(step_rt, config)
             runstore.save_session_time_control(repo_root, result.rt.to_dict())
             _print(result.message)
