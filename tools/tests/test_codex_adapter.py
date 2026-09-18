@@ -68,6 +68,55 @@ class CodexAdapterArgvTests(unittest.TestCase):
             ],
         )
 
+    def test_argv_contains_reasoning_effort_flag_when_specified(self):
+        with mock.patch("agents.codex_adapter.shutil.which", return_value="/usr/bin/codex"), \
+             mock.patch("agents.codex_adapter.run_logged", return_value=self._fake_result()) as run_logged_mock:
+            codex_adapter.invoke(
+                prompt="dummy", repo_root=self.tmp,
+                log_path=os.path.join(self.tmp, "log.txt"),
+                last_message_path=os.path.join(self.tmp, "last.md"),
+                reasoning_effort="low",
+            )
+        argv = run_logged_mock.call_args.args[0]
+        self.assertIn("-c", argv)
+        self.assertIn('model_reasoning_effort="low"', argv)
+
+    def test_argv_contains_model_and_reasoning_effort_in_correct_order(self):
+        with mock.patch("agents.codex_adapter.shutil.which", return_value="/usr/bin/codex"), \
+             mock.patch("agents.codex_adapter.run_logged", return_value=self._fake_result()) as run_logged_mock:
+            codex_adapter.invoke(
+                prompt="dummy", repo_root=self.tmp,
+                log_path=os.path.join(self.tmp, "log.txt"),
+                last_message_path=os.path.join(self.tmp, "last.md"),
+                model="gpt-5.6-sol",
+                reasoning_effort="low",
+            )
+        argv = run_logged_mock.call_args.args[0]
+        self.assertEqual(
+            argv,
+            [
+                "codex", "exec",
+                "--json",
+                "-C", self.tmp,
+                "-s", "workspace-write",
+                "-o", os.path.join(self.tmp, "last.md"),
+                "-m", "gpt-5.6-sol",
+                "-c", 'model_reasoning_effort="low"',
+            ],
+        )
+
+    def test_argv_omits_reasoning_effort_flag_when_none(self):
+        with mock.patch("agents.codex_adapter.shutil.which", return_value="/usr/bin/codex"), \
+             mock.patch("agents.codex_adapter.run_logged", return_value=self._fake_result()) as run_logged_mock:
+            codex_adapter.invoke(
+                prompt="dummy", repo_root=self.tmp,
+                log_path=os.path.join(self.tmp, "log.txt"),
+                last_message_path=os.path.join(self.tmp, "last.md"),
+            )
+        argv = run_logged_mock.call_args.args[0]
+        self.assertNotIn("-c", argv)
+        self.assertFalse(any("model_reasoning_effort" in a for a in argv))
+
 
 class CodexUsageJsonlParsingTests(unittest.TestCase):
     """parse_usage_jsonl() against the real `codex exec --json` JSONL shape
