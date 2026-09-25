@@ -7,6 +7,7 @@
 
 | 目的 | ファイル | 備考 |
 |---|---|---|
+| **設計方針の正本** | `docs/GAME_DESIGN_CURRENT.md` | **2026-09-26新設**。Accepted Design / Design Candidates / DESIGN REQUIRED / Known Limitationsを分離した設計正本。設計判断を伴うtask・複数システムを跨ぐtask・DESIGN REQUIREDに近いtaskで参照すること |
 | ゲーム仕様の正本 | `GAME_RULES.md` | **2026-09-10時点で未作成**。存在しない間は`DESIGN.md`（固定仕様・仮仕様・簡略化記録）が最も近い代替。`GAME_RULES.md`が作られたら以後はそちらを正本として扱うこと |
 | 環境・起動・技術構成の引き継ぎ | `docs/AI_HANDOFF.md` | pwd・git情報・依存関係・起動コマンド・テストコマンド・既知の問題を実環境確認済みの値でまとめたもの |
 | Codexの最新実装報告 | `docs/agent_reports/codex/latest.md` | 2026-09-16: checkpoint＋通常観戦。134/134 PASS、自然発生なし（fixture確認とは区別） |
