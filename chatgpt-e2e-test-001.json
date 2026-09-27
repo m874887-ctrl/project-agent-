@@ -1,0 +1,26 @@
+{
+  "schema_version": "1",
+  "proposal": {
+    "title": "ChatGPT Git Bridge E2E Test",
+    "goal": "ChatGPTからWorkとGitを経由して投入されたExchange Envelope v1をAgent-Flowが正常に受理できることを確認する",
+    "requirements": [
+      "既存のExchange Envelope v1受理経路を使用する",
+      "TaskProposalへの変換成功を確認する",
+      "Agent-Flowの既存テストを破壊しない"
+    ],
+    "do_not_change": [
+      "ゲーム実装",
+      "既存設計仕様",
+      "Agent-Flowのソースコード"
+    ],
+    "acceptance": [
+      "Envelopeが正常にimportされる",
+      "TaskProposalが生成される",
+      "既存working treeのdirty stateが変化しない",
+      "結果がAgent-Flowの既存レポート機構から確認できる"
+    ],
+    "risk_hint": "low",
+    "open_questions": [],
+    "notes": "ChatGPT → Work → Git → Agent-Flow の初回E2E疎通試験。機能追加ではない。"
+  }
+}
