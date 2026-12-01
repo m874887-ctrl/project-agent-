@@ -39,3 +39,6 @@ Node.js 20以降で `npm test`。Python 3で `npm start` を実行し http://loc
 
 ## 移動確認UI（2026-09-11）
 部隊選択で移動・攻撃範囲を自動表示。移動先クリック→経路とゴースト→予定Facing→移動確定。取消ではゲーム状態を変更しません。射撃・工兵作業の地点指定には「クリック用途：行動対象を指定」を使用してください。移動＋射撃も1つの予定として確認できます。詳細な変更ファイル・計算元・81件のテスト結果・ブラウザ実機確認は [UI_PREVIEW_QA.md](docs/UI_PREVIEW_QA.md) を参照してください。
+
+## 別PCとのデータ共有
+家庭内LANで、git管理外のデータ（`.agent-flow.json`・arma-bridgeの立ち絵／キャラクター設定など）を別PCへ引っ張るには `tools/lan_share.py` を使います。手順は [docs/LAN_SHARE.md](docs/LAN_SHARE.md)。
