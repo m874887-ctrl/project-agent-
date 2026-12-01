@@ -1,3 +1,4 @@
 __pycache__/
 *.pyc
 .agent-flow.lock
+.lan_share_backup/
